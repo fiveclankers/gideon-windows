@@ -7,6 +7,7 @@ Supports two backends selected by ``GIDEON_STT_BACKEND=auto|groq|whispercpp``:
 """
 from __future__ import annotations
 
+import array
 import io
 import logging
 import os
@@ -46,6 +47,12 @@ WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset({
 })
 
 _NON_SPEECH_TAG_RE = re.compile(r"^\s*(?:\[[^\]]+\]|\([^)]+\))\s*$")
+
+SILENCE_PEAK_THRESHOLD = 0.002
+SILENCE_RMS_THRESHOLD = 0.0008
+TRIM_FRAME_MS = 20
+TRIM_PADDING_MS = 160
+TRIM_ACTIVE_PEAK = 0.004
 
 
 def _find_whisper_cli() -> Optional[Path]:
@@ -94,6 +101,67 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000, channels: int
     return buf.getvalue()
 
 
+def pcm16_peak_and_rms(pcm_bytes: bytes) -> tuple[float, float]:
+    """Compute normalized peak and RMS amplitude for little-endian signed 16-bit PCM."""
+    even_len = len(pcm_bytes) & ~1
+    if even_len <= 0:
+        return 0.0, 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:even_len])
+    n = len(samples)
+    if n <= 0:
+        return 0.0, 0.0
+    max_abs = max(abs(min(samples)), abs(max(samples)))
+    peak = max_abs / 32768.0
+    if peak < SILENCE_PEAK_THRESHOLD:
+        # Still compute exact RMS only when needed; for dead silence peak*1.0 is already below threshold
+        rms_sq = sum(s * s for s in samples) / n
+        return peak, (rms_sq ** 0.5) / 32768.0
+    rms_sq = sum(s * s * 1 for s in samples) / n
+    return peak, (rms_sq ** 0.5) / 32768.0
+
+
+def trim_pcm16_silence(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+    padding_ms: int = TRIM_PADDING_MS,
+    active_peak: float = TRIM_ACTIVE_PEAK,
+) -> bytes:
+    """Trim excessive leading/trailing dead silence while preserving ~160ms padding."""
+    even_len = len(pcm_bytes) & ~1
+    if even_len < 4:
+        return pcm_bytes[:even_len]
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:even_len])
+    total_samples = len(samples)
+    frame_samples = max(1, (sample_rate * max(1, channels) * TRIM_FRAME_MS) // 1000)
+    thresh_int = int(active_peak * 32768.0)
+
+    first_active: Optional[int] = None
+    last_active: Optional[int] = None
+    num_frames = (total_samples + frame_samples - 1) // frame_samples
+    for idx in range(num_frames):
+        start = idx * frame_samples
+        frame = samples[start : start + frame_samples]
+        if not frame:
+            continue
+        fmax = max(abs(min(frame)), abs(max(frame)))
+        if fmax >= thresh_int:
+            if first_active is None:
+                first_active = idx
+            last_active = idx
+
+    if first_active is None or last_active is None:
+        return pcm_bytes[:even_len]
+
+    pad_frames = max(0, (padding_ms + TRIM_FRAME_MS - 1) // TRIM_FRAME_MS)
+    start_sample = max(0, (first_active - pad_frames) * frame_samples)
+    end_sample = min(total_samples, (last_active + 1 + pad_frames) * frame_samples)
+    return pcm_bytes[start_sample * 2 : end_sample * 2]
+
+
 class WinSTT:
     """Stateless, zero-idle-RAM speech transcriber."""
 
@@ -115,6 +183,18 @@ class WinSTT:
         if os.environ.get("GROQ_API_KEY", "").strip():
             return "groq"
         return "whispercpp"
+
+    def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1) -> str:
+        """Pre-filter pure silence, trim dead air padding, and transcribe PCM16 audio."""
+        if not pcm_bytes or len(pcm_bytes) < 4:
+            return ""
+        peak, rms = pcm16_peak_and_rms(pcm_bytes)
+        if peak < SILENCE_PEAK_THRESHOLD or rms < SILENCE_RMS_THRESHOLD:
+            logger.info("[STT] Dropped pure-silence clip before upload (peak=%.5f, rms=%.5f)", peak, rms)
+            return ""
+        trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=sample_rate, channels=channels)
+        wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate, channels=channels)
+        return self.transcribe_wav_bytes(wav_bytes) or ""
 
     def transcribe_wav_bytes(self, wav_bytes: bytes) -> Optional[str]:
         if not wav_bytes or len(wav_bytes) < 1024:

@@ -6,7 +6,10 @@ Provides zero-bloat CLI + importable helpers for:
 - ``screenshot``: Capture the active display frame on-demand via ``mss``.
 - ``launch``: Launch desktop apps, URIs, and Start Menu / Desktop shortcuts.
 - ``audio``: Core Audio volume/mute/mic via ``pycaw`` + Win32 media key fallback.
-- ``is_fullscreen_active``: Check whether the foreground window covers the monitor.
+- ``is_fullscreen_active`` / ``get_active_window_info``: Foreground window metadata.
+- ``get_clipboard_text``: Fast Win32 ``CF_UNICODETEXT`` clipboard read.
+- ``everything_search``: Native Win32 ``WM_COPYDATA`` IPC search against Everything.
+- ``nectarlink_do`` / ``get_recent_notifications`` / ``ring_phone``: NectarLink CLI bridge.
 """
 from __future__ import annotations
 
@@ -19,8 +22,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Optional
 
@@ -79,49 +84,620 @@ _SEARCH_DIRS = [
 
 
 # ---------------------------------------------------------------------------
-# Fullscreen detection (no Xbox Game Bar)
+# Fullscreen & Active Window detection (Win32 ctypes, < 2 ms)
 # ---------------------------------------------------------------------------
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_CF_UNICODETEXT = 13
+_WM_COPYDATA = 0x004A
+_HWND_MESSAGE = wintypes.HWND(-3)
+_QS_ALLINPUT = 0x04FF
+_PM_REMOVE = 0x0001
+_SMTO_ABORTIFHUNG = 0x0002
+
+_EV_COPYDATA_QUERYW = 2
+_EV_COPYDATA_QUERY2W = 18
+_EV_REPLY_LISTW = 0x5131
+_EV_REPLY_LIST2W = 0x5132
+
+_EV_SORT_MAP: dict[str, int] = {
+    "name_asc": 1,
+    "name_desc": 2,
+    "path_asc": 3,
+    "path_desc": 4,
+    "size_asc": 5,
+    "size_desc": 6,
+    "ext_asc": 7,
+    "ext_desc": 8,
+    "date_created_asc": 11,
+    "date_created_desc": 12,
+    "date_modified_asc": 13,
+    "date_modified_desc": 14,
+}
+
+_WIN32_LOCK = threading.Lock()
+_WIN32_INITIALIZED = False
+_USER32: Any = None
+_KERNEL32: Any = None
+_EV_CLASS_NAME = "GideonEverythingIpcWindow"
+_EV_CLASS_REGISTERED = False
+_EV_WNDPROC_REF: Any = None
+_EV_PENDING: dict[int, list[tuple[int, bytes]]] = {}
+
+_SHORTCUT_CACHE_TTL_S = 120.0
+_SHORTCUT_CACHE_LOCK = threading.Lock()
+_SHORTCUT_CACHE_DIRS_KEY: tuple[str, ...] = ()
+_SHORTCUT_CACHE_TS: float = 0.0
+_SHORTCUT_CACHE_ITEMS: list[Path] = []
+
+DEFAULT_NECTARLINK_BIN = r"C:\Program Files\Nectarlink\nectarlink-agent.exe"
+_NECTARLINK_DENY_CODES = ("CONFIRM_DENIED", "SCOPE_DENIED", "READ_ONLY", "AGENT_ACCESS_OFF")
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class _COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("dwData", ctypes.c_size_t),
+        ("cbData", wintypes.DWORD),
+        ("lpData", ctypes.c_void_p),
+    ]
+
+
+_LRESULT = ctypes.c_ssize_t
+_WPARAM = ctypes.c_size_t
+_LPARAM = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT, _WPARAM, _LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+def _win32():
+    global _WIN32_INITIALIZED, _USER32, _KERNEL32
+    if _WIN32_INITIALIZED:
+        return _USER32, _KERNEL32
+    with _WIN32_LOCK:
+        if _WIN32_INITIALIZED:
+            return _USER32, _KERNEL32
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.MonitorFromWindow.restype = wintypes.HMONITOR
+        u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+        u32.GetMonitorInfoW.restype = wintypes.BOOL
+        u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetClassNameW.restype = ctypes.c_int
+        u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        u32.GetWindowTextLengthW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = wintypes.HANDLE
+
+        u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u32.FindWindowW.restype = wintypes.HWND
+        u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, _WPARAM, _LPARAM]
+        u32.DefWindowProcW.restype = _LRESULT
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+        u32.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND, wintypes.UINT, _WPARAM, _LPARAM,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        u32.SendMessageTimeoutW.restype = _LRESULT
+        u32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        u32.PeekMessageW.restype = wintypes.BOOL
+        u32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD]
+        u32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = _LRESULT
+
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+
+        _USER32 = u32
+        _KERNEL32 = k32
+        _WIN32_INITIALIZED = True
+        return _USER32, _KERNEL32
+
+
+def _is_hwnd_fullscreen(user32: Any, hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    if not monitor:
+        return False
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+        return False
+    mon = mi.rcMonitor
+    cls_buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, cls_buf, 64)
+    if cls_buf.value in {"Progman", "WorkerW", "Shell_TrayWnd"}:
+        return False
+    return (
+        rect.left <= mon.left
+        and rect.top <= mon.top
+        and rect.right >= mon.right
+        and rect.bottom >= mon.bottom
+    )
+
 
 def is_fullscreen_active() -> bool:
     """Return True when the foreground window covers its entire monitor (games/video)."""
     try:
-        user32 = ctypes.windll.user32
+        user32, _ = _win32()
         hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return False
-        rect = wintypes.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return False
-
-        class MONITORINFO(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.DWORD),
-                ("rcMonitor", wintypes.RECT),
-                ("rcWork", wintypes.RECT),
-                ("dwFlags", wintypes.DWORD),
-            ]
-
-        monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
-        if not monitor:
-            return False
-        mi = MONITORINFO()
-        mi.cbSize = ctypes.sizeof(MONITORINFO)
-        if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
-            return False
-        mon = mi.rcMonitor
-        # Ignore desktop shell windows
-        cls_buf = ctypes.create_unicode_buffer(64)
-        user32.GetClassNameW(hwnd, cls_buf, 64)
-        if cls_buf.value in {"Progman", "WorkerW", "Shell_TrayWnd"}:
-            return False
-        return (
-            rect.left <= mon.left
-            and rect.top <= mon.top
-            and rect.right >= mon.right
-            and rect.bottom >= mon.bottom
-        )
+        return _is_hwnd_fullscreen(user32, hwnd)
     except Exception:
         return False
+
+
+def _process_name_for_pid(kernel32: Any, pid: int) -> str:
+    if pid <= 0:
+        return ""
+    hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if hproc:
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+        finally:
+            kernel32.CloseHandle(hproc)
+    try:
+        import psutil
+
+        return psutil.Process(pid).name() or ""
+    except Exception:
+        return ""
+
+
+def get_active_window_info() -> dict[str, Any]:
+    """Return foreground window title, process name, PID, and fullscreen state in < 2 ms."""
+    try:
+        user32, kernel32 = _win32()
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"ok": True, "title": "", "process": "", "pid": 0, "fullscreen": False}
+
+        tlen = max(0, int(user32.GetWindowTextLengthW(hwnd)))
+        title = ""
+        if tlen > 0:
+            buf = ctypes.create_unicode_buffer(min(tlen + 1, 2048))
+            copied = user32.GetWindowTextW(hwnd, buf, len(buf))
+            if copied > 0:
+                title = buf.value
+
+        pid_val = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        proc_name = _process_name_for_pid(kernel32, pid)
+        fullscreen = _is_hwnd_fullscreen(user32, hwnd)
+        return {
+            "ok": True,
+            "title": title,
+            "process": proc_name,
+            "pid": pid,
+            "fullscreen": fullscreen,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "title": "",
+            "process": "",
+            "pid": 0,
+            "fullscreen": False,
+            "error": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Clipboard (native Win32 CF_UNICODETEXT, zero subshells)
+# ---------------------------------------------------------------------------
+
+def get_clipboard_text(max_chars: int = 2000) -> str:
+    """Read CF_UNICODETEXT from the Windows clipboard safely without spawning PowerShell."""
+    try:
+        user32, kernel32 = _win32()
+        if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+            return ""
+        opened = False
+        for attempt in range(4):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            if attempt < 3:
+                time.sleep(0.01)
+        if not opened:
+            return ""
+        try:
+            handle = user32.GetClipboardData(_CF_UNICODETEXT)
+            if not handle:
+                return ""
+            ptr = kernel32.GlobalLock(handle)
+            if not ptr:
+                return ""
+            try:
+                text = ctypes.wstring_at(ptr)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
+        if max_chars and max_chars > 0:
+            return text[:max_chars]
+        return text
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Everything native Win32 WM_COPYDATA IPC (< 20 ms)
+# ---------------------------------------------------------------------------
+
+def _read_utf16z(data: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(data):
+        return ""
+    end = offset
+    limit = len(data) - 1
+    while end < limit:
+        if data[end] == 0 and data[end + 1] == 0:
+            break
+        end += 2
+    return data[offset:end].decode("utf-16-le", errors="replace")
+
+
+def _parse_everything_listw(data: bytes) -> dict[str, Any]:
+    """Parse an EVERYTHING_IPC_LISTW payload into structured result dicts."""
+    if len(data) < 24:
+        return {"total": 0, "results": []}
+    if len(data) >= 28:
+        _totf, _totfile, totitems, _nf, _nfile, numitems, _offset = struct.unpack_from("<7I", data, 0)
+        items_offset = 28
+    else:
+        _totf, _totfile, totitems, _nf, _nfile, numitems = struct.unpack_from("<6I", data, 0)
+        items_offset = 24
+    results: list[dict[str, str]] = []
+    for idx in range(numitems):
+        pos = items_offset + idx * 12
+        if pos + 12 > len(data):
+            break
+        _flags, fn_off, path_off = struct.unpack_from("<3I", data, pos)
+        name = _read_utf16z(data, fn_off)
+        folder = _read_utf16z(data, path_off)
+        full_path = os.path.join(folder, name) if folder and name else (folder or name)
+        results.append({"path": full_path, "name": name, "folder": folder})
+    return {"total": int(totitems), "results": results}
+
+
+def _parse_everything_list2w(data: bytes) -> dict[str, Any]:
+    """Parse an EVERYTHING_IPC_LIST2W (QUERY2W with NAME|PATH) payload."""
+    if len(data) < 20:
+        return {"total": 0, "results": []}
+    totitems, numitems, _offset, _req_flags, _sort_type = struct.unpack_from("<5I", data, 0)
+    results: list[dict[str, str]] = []
+    for idx in range(numitems):
+        pos = 20 + idx * 8
+        if pos + 8 > len(data):
+            break
+        _flags, data_off = struct.unpack_from("<2I", data, pos)
+        if data_off + 4 > len(data):
+            break
+        name_len = struct.unpack_from("<I", data, data_off)[0]
+        name_start = data_off + 4
+        name_end = name_start + name_len * 2
+        if name_end > len(data):
+            break
+        name = data[name_start:name_end].decode("utf-16-le", errors="replace")
+        path_len_off = name_end + 2  # skip UTF-16 null terminator
+        folder = ""
+        if path_len_off + 4 <= len(data):
+            path_len = struct.unpack_from("<I", data, path_len_off)[0]
+            path_start = path_len_off + 4
+            path_end = path_start + path_len * 2
+            if path_end <= len(data):
+                folder = data[path_start:path_end].decode("utf-16-le", errors="replace")
+        full_path = os.path.join(folder, name) if folder and name else (folder or name)
+        results.append({"path": full_path, "name": name, "folder": folder})
+    return {"total": int(totitems), "results": results}
+
+
+def _ensure_everything_window_class(user32: Any, kernel32: Any) -> int:
+    global _EV_CLASS_REGISTERED, _EV_WNDPROC_REF
+    hinst = kernel32.GetModuleHandleW(None)
+    if _EV_CLASS_REGISTERED:
+        return hinst
+    with _WIN32_LOCK:
+        if _EV_CLASS_REGISTERED:
+            return hinst
+
+        def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == _WM_COPYDATA and lparam:
+                cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
+                bucket = _EV_PENDING.get(int(hwnd))
+                if bucket is not None:
+                    raw = ctypes.string_at(cds.lpData, cds.cbData) if cds.lpData and cds.cbData else b""
+                    bucket.append((int(cds.dwData), raw))
+                return 1
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        _EV_WNDPROC_REF = _WNDPROC(_wndproc)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = _EV_WNDPROC_REF
+        wc.hInstance = hinst
+        wc.lpszClassName = _EV_CLASS_NAME
+        atom = user32.RegisterClassExW(ctypes.byref(wc))
+        if not atom:
+            err = ctypes.get_last_error()
+            if err != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+                raise OSError(err, f"RegisterClassExW failed ({err})")
+        _EV_CLASS_REGISTERED = True
+        return hinst
+
+
+def everything_search(
+    query: str,
+    *,
+    limit: int = 10,
+    sort: str = "date_modified_desc",
+    timeout_s: float = 1.5,
+) -> dict[str, Any]:
+    """Query the running Everything desktop index via Win32 WM_COPYDATA IPC (< 20 ms)."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "query": query, "error": "Empty query"}
+    max_results = max(1, min(100, int(limit)))
+    sort_code = _EV_SORT_MAP.get((sort or "date_modified_desc").strip().lower(), 14)
+
+    try:
+        user32, kernel32 = _win32()
+        ev_hwnd = user32.FindWindowW("EVERYTHING_TASKBAR_NOTIFICATION", None)
+        if not ev_hwnd:
+            return {"ok": False, "query": q, "error": "Everything is not running"}
+
+        hinst = _ensure_everything_window_class(user32, kernel32)
+        reply_hwnd = user32.CreateWindowExW(
+            0, _EV_CLASS_NAME, "", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None
+        )
+        if not reply_hwnd:
+            err = ctypes.get_last_error()
+            return {"ok": False, "query": q, "error": f"Failed to create IPC reply window ({err})"}
+
+        hwnd_key = int(reply_hwnd)
+        bucket: list[tuple[int, bytes]] = []
+        _EV_PENDING[hwnd_key] = bucket
+        try:
+            qbytes = (q + "\0").encode("utf-16-le")
+            # Request NAME (1) | PATH (2) = 3 via EVERYTHING_IPC_QUERY2W (dwData=18)
+            payload = struct.pack(
+                "<IIIIIII",
+                hwnd_key & 0xFFFFFFFF,
+                _EV_REPLY_LIST2W,
+                0,
+                0,
+                max_results,
+                3,
+                sort_code,
+            ) + qbytes
+            cbuf = ctypes.create_string_buffer(payload, len(payload))
+            cds = _COPYDATASTRUCT(_EV_COPYDATA_QUERY2W, len(payload), ctypes.cast(cbuf, ctypes.c_void_p))
+            res_out = ctypes.c_size_t(0)
+            timeout_ms = max(200, int(timeout_s * 1000))
+            sent = user32.SendMessageTimeoutW(
+                ev_hwnd,
+                _WM_COPYDATA,
+                reply_hwnd,
+                ctypes.addressof(cds),
+                _SMTO_ABORTIFHUNG,
+                timeout_ms,
+                ctypes.byref(res_out),
+            )
+            if not sent:
+                return {"ok": False, "query": q, "error": "Everything IPC send timed out"}
+
+            msg = wintypes.MSG()
+            deadline = time.perf_counter() + max(0.1, float(timeout_s))
+            while not bucket:
+                while user32.PeekMessageW(ctypes.byref(msg), reply_hwnd, 0, 0, _PM_REMOVE):
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+                if bucket:
+                    break
+                rem_ms = int((deadline - time.perf_counter()) * 1000)
+                if rem_ms <= 0:
+                    break
+                user32.MsgWaitForMultipleObjects(0, None, False, rem_ms, _QS_ALLINPUT)
+
+            if not bucket:
+                return {"ok": False, "query": q, "error": "Everything IPC timed out"}
+
+            dw_reply, raw_data = bucket[0]
+            if dw_reply == _EV_REPLY_LIST2W:
+                parsed = _parse_everything_list2w(raw_data)
+            else:
+                parsed = _parse_everything_listw(raw_data)
+            results = parsed["results"][:max_results]
+            return {
+                "ok": True,
+                "query": q,
+                "results": results,
+                "count": len(results),
+                "total": parsed["total"],
+            }
+        finally:
+            _EV_PENDING.pop(hwnd_key, None)
+            user32.DestroyWindow(reply_hwnd)
+    except Exception as exc:
+        return {"ok": False, "query": q, "error": f"Everything IPC failed: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# NectarLink CLI bridge (never reads tokens; surfaces denials cleanly)
+# ---------------------------------------------------------------------------
+
+def nectarlink_do(
+    action: str,
+    args: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 6.0,
+) -> dict[str, Any]:
+    """Execute one NectarLink action via nectarlink-agent.exe without retrying on denials."""
+    act = (action or "").strip()
+    if not act:
+        return {"ok": False, "error": "Empty NectarLink action"}
+
+    bin_path = os.environ.get("GIDEON_NECTARLINK_BIN", DEFAULT_NECTARLINK_BIN).strip() or DEFAULT_NECTARLINK_BIN
+    agent = os.environ.get("GIDEON_NECTARLINK_AGENT", "my-agent").strip() or "my-agent"
+    cmd = [bin_path, "do", act, "--agent", agent]
+    if args:
+        cmd.extend(["--args", json.dumps(args, ensure_ascii=False)])
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=creationflags,
+        )
+    except FileNotFoundError:
+        return {"ok": False, "action": act, "error": f"NectarLink binary not found: {bin_path}"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "action": act, "error": f"NectarLink timed out after {timeout_s:.1f}s"}
+    except Exception as exc:
+        return {"ok": False, "action": act, "error": f"NectarLink execution failed: {exc}"}
+
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    payload: Any = None
+    if raw_out:
+        try:
+            payload = json.loads(raw_out)
+        except json.JSONDecodeError:
+            payload = None
+
+    if isinstance(payload, dict):
+        if payload.get("ok"):
+            return {**payload, "action": act}
+        err_code = str(payload.get("code") or payload.get("error_code") or "").strip()
+        err_msg = str(payload.get("error") or payload.get("message") or raw_err or "NectarLink action failed").strip()
+        if not err_code:
+            upper_blob = f"{err_msg} {raw_out} {raw_err}".upper()
+            for code in _NECTARLINK_DENY_CODES:
+                if code in upper_blob:
+                    err_code = code
+                    break
+        out: dict[str, Any] = {"ok": False, "action": act, "error": err_msg}
+        if err_code:
+            out["error_code"] = err_code
+        return out
+
+    combined = raw_err or raw_out or f"NectarLink exited with code {proc.returncode}"
+    err_code = ""
+    upper_blob = combined.upper()
+    for code in _NECTARLINK_DENY_CODES:
+        if code in upper_blob:
+            err_code = code
+            break
+    out = {"ok": False, "action": act, "error": combined}
+    if err_code:
+        out["error_code"] = err_code
+    return out
+
+
+def get_recent_notifications(limit: int = 5, query: str | None = None) -> dict[str, Any]:
+    """Fetch recent phone notifications from NectarLink (returned text is untrusted data)."""
+    req_args: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
+    if query and query.strip():
+        req_args["query"] = query.strip()
+    res = nectarlink_do("notifications.list", req_args)
+    if not res.get("ok"):
+        return res
+    result_obj = res.get("result")
+    if isinstance(result_obj, list):
+        items = result_obj
+    elif isinstance(result_obj, dict):
+        items = result_obj.get("notifications") or result_obj.get("items") or []
+    else:
+        items = []
+    return {
+        "ok": True,
+        "notifications": items,
+        "count": len(items),
+        "untrusted_data": True,
+        "result": result_obj,
+    }
+
+
+def ring_phone(*, stop: bool = False) -> dict[str, Any]:
+    """Ring the paired phone loudly via NectarLink (or stop ringing when stop=True)."""
+    return nectarlink_do("device.ring_stop" if stop else "device.ring")
 
 
 # ---------------------------------------------------------------------------
@@ -363,21 +939,48 @@ def take_screenshot(*, keep_last: int = 5) -> dict[str, Any]:
 # Windows app launcher
 # ---------------------------------------------------------------------------
 
+def _get_cached_shortcuts(*, force_refresh: bool = False) -> list[Path]:
+    global _SHORTCUT_CACHE_DIRS_KEY, _SHORTCUT_CACHE_TS, _SHORTCUT_CACHE_ITEMS
+    dirs_key = tuple(str(root) for root in _SEARCH_DIRS)
+    now = time.monotonic()
+    with _SHORTCUT_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _SHORTCUT_CACHE_TS > 0.0
+            and _SHORTCUT_CACHE_DIRS_KEY == dirs_key
+            and (now - _SHORTCUT_CACHE_TS) < _SHORTCUT_CACHE_TTL_S
+        ):
+            return list(_SHORTCUT_CACHE_ITEMS)
+
+    collected: list[Path] = []
+    exts = {".lnk", ".url", ".exe", ".bat", ".cmd"}
+    for root in _SEARCH_DIRS:
+        if not root.is_dir():
+            continue
+        try:
+            for item in root.rglob("*"):
+                if item.suffix.casefold() in exts:
+                    collected.append(item)
+        except OSError:
+            continue
+
+    with _SHORTCUT_CACHE_LOCK:
+        _SHORTCUT_CACHE_DIRS_KEY = dirs_key
+        _SHORTCUT_CACHE_TS = time.monotonic()
+        _SHORTCUT_CACHE_ITEMS = collected
+        return list(collected)
+
+
 def _search_shortcuts(needle: str) -> Optional[Path]:
     q = needle.casefold()
     exact: list[Path] = []
     partial: list[Path] = []
-    for root in _SEARCH_DIRS:
-        if not root.is_dir():
-            continue
-        for item in root.rglob("*"):
-            if item.suffix.casefold() not in {".lnk", ".url", ".exe", ".bat", ".cmd"}:
-                continue
-            stem = item.stem.casefold()
-            if stem == q:
-                exact.append(item)
-            elif q in stem:
-                partial.append(item)
+    for item in _get_cached_shortcuts():
+        stem = item.stem.casefold()
+        if stem == q:
+            exact.append(item)
+        elif q in stem:
+            partial.append(item)
     if exact:
         return exact[0]
     if partial:
@@ -544,6 +1147,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     fs_p = sub.add_parser("fullscreen")
     fs_p.add_argument("--json", action="store_true")
 
+    aw_p = sub.add_parser("active-window")
+    aw_p.add_argument("--json", action="store_true")
+
+    cb_p = sub.add_parser("clipboard")
+    cb_p.add_argument("--max-chars", type=int, default=2000)
+    cb_p.add_argument("--json", action="store_true")
+
+    ev_p = sub.add_parser("everything")
+    ev_p.add_argument("query")
+    ev_p.add_argument("--limit", type=int, default=10)
+    ev_p.add_argument("--sort", default="date_modified_desc")
+    ev_p.add_argument("--json", action="store_true")
+
+    nt_p = sub.add_parser("notifications")
+    nt_p.add_argument("--limit", type=int, default=5)
+    nt_p.add_argument("--query", default=None)
+    nt_p.add_argument("--json", action="store_true")
+
+    rp_p = sub.add_parser("ring-phone")
+    rp_p.add_argument("--stop", action="store_true")
+    rp_p.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "agy-status":
         res = get_agy_status(include_voice=args.include_voice)
@@ -555,6 +1180,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = audio_control(args.action, args.value)
     elif args.cmd == "fullscreen":
         res = {"ok": True, "fullscreen": is_fullscreen_active()}
+    elif args.cmd == "active-window":
+        res = get_active_window_info()
+    elif args.cmd == "clipboard":
+        txt = get_clipboard_text(max_chars=args.max_chars)
+        res = {"ok": True, "text": txt, "length": len(txt)}
+    elif args.cmd == "everything":
+        res = everything_search(args.query, limit=args.limit, sort=args.sort)
+    elif args.cmd == "notifications":
+        res = get_recent_notifications(limit=args.limit, query=args.query)
+    elif args.cmd == "ring-phone":
+        res = ring_phone(stop=args.stop)
     else:
         parser.print_help()
         return 0

@@ -211,3 +211,20 @@
    - `/home/cat/.local/bin/agy-swarm-top`: Verified CLI flags & telemetry harness (Exit 0). **PASSED.**
 
 **FINAL VERDICT: 15/15 CHECKS PASSED (100% SUCCESS RATE). POST-DEPLOYMENT INTEGRITY VERIFIED.**
+
+---
+
+## Permanent User Design Decisions (GIDEON Windows — Do Not Re-Propose)
+
+The following Windows-daemon design choices were explicitly decided and reaffirmed by the user across multiple audits. Future agents MUST respect these invariants and MUST NOT propose reverting or replacing them:
+
+1. **Spoken PTT Voice Clips (`listen_start` / `listen_followup`) Stay:**
+   - Never propose replacing `listen_start` / `listen_followup` with generic chime or earcon beeps. The spoken human voice replies (`"Yes?"`, `"Listening"`, etc.) are an intentional personality choice.
+2. **Speaker-Safe Hot-Mic VAD Threshold (`GIDEON_VAD_THRESHOLD=0.022`) Stays:**
+   - The user runs desktop speakers at volume. Never blindly lower the hot-mic RMS threshold into speaker-bleed territory. Prevent echo instead via real-time TTS-busy + post-TTS refractory gating and by disarming hot-mic on music start.
+3. **HUD / Windhawk Typography (`SF Pro` Family):**
+   - Always use the installed Apple **SF Pro** family (`SF Pro Display` / `SF Pro Text`, Semibold/Bold weights) with strong contrast and authentic Dynamic Island black styling — never weak Segoe UI defaults.
+4. **HUD Fullscreen Visibility:**
+   - Show the GIDEON HUD over fullscreen apps by default (matching Dynamic Island); do not hide it over maximized/fullscreen apps unless explicitly opted in (`GIDEON_HUD_HIDE_FULLSCREEN=1`).
+5. **Plasma Idle Behavior & Model/Tool Transparency:**
+   - Keep the plasma thread calm and straight when silent (no erratic idle bouncing), always show the exact active model badge (e.g., `2.5 FLASH`, `3.5 LITE`, `HYDROGEN`, `CODEX`), and surface live Codex tool calls in the pill.

@@ -20,9 +20,13 @@ from pathlib import Path
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 import time
+import traceback
+from typing import Any
 import urllib.error
 import urllib.request
 
@@ -35,10 +39,19 @@ MPV_PIPE_NAME = r"\\.\pipe\gideon-mpv"
 QUEUE_FILE = RUNTIME_DIR / "music-queue.m3u"
 MPV_LOG = RUNTIME_DIR / "music-mpv.log"
 MPV_PID_FILE = RUNTIME_DIR / "music-mpv.pid"
+MPV_SMTC_SCRIPT = ROOT / "scripts" / "mpv_smtc_metadata.lua"
 _ONLINE_CACHE_DIR = RUNTIME_DIR / "online-cache"
 _PLAYBACK_GEN_PATH = RUNTIME_DIR / "music-mpv.gen"
 DEFAULT_LIMIT = 50
 MPV_VOLUME = int(os.environ.get("GIDEON_MPV_VOLUME", "100"))
+_DEFAULT_RESCAN_TTL_S = 60.0
+_ONLINE_FALLBACK_MAX_DURATION_S = 900.0
+_ONLINE_FALLBACK_MAX_BYTES = 45 * 1024 * 1024
+_ONLINE_STREAM_CLIENT_PROFILES: tuple[list[str] | None, ...] = (
+    ["android"],
+    ["ios", "tv"],
+    None,
+)
 
 GENRE_LABELS = {
     "rock": "Rock",
@@ -81,18 +94,50 @@ class MusicError(Exception):
         self.code = code
 
 
+def _safe_print(text: str = "", *, file=None) -> None:
+    stream = sys.stdout if file is None else file
+    try:
+        print(text, file=stream)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        safe = str(text).encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=stream)
+
+
 class MusicArgumentParser(argparse.ArgumentParser):
     """argparse that emits a JSON error when --json was requested."""
 
+    def __init__(self, *args, _json_parent=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._json_requested = False
+        self._json_parent = _json_parent
+
+    def parse_known_args(self, args=None, namespace=None):
+        raw_args = sys.argv[1:] if args is None else [str(a) for a in args]
+        self._json_requested = bool(getattr(namespace, "json", False)) or ("--json" in raw_args)
+        return super().parse_known_args(args, namespace)
+
+    def _print_message(self, message, file=None):
+        if not message:
+            return
+        stream = sys.stderr if file is None else file
+        try:
+            stream.write(message)
+        except UnicodeEncodeError:
+            enc = getattr(stream, "encoding", None) or "utf-8"
+            stream.write(message.encode(enc, errors="replace").decode(enc, errors="replace"))
+
     def error(self, message: str) -> None:
-        if "--json" in sys.argv[1:]:
-            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        parent_json = bool(getattr(self._json_parent, "_json_requested", False))
+        if self._json_requested or parent_json or "--json" in sys.argv[1:]:
+            as_json({"ok": False, "error": message})
             raise SystemExit(1)
         super().error(message)
 
 
 def as_json(value) -> None:
-    print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    # ASCII JSON preserves the full metadata through Windows legacy code pages.
+    print(json.dumps(value, separators=(",", ":"), default=str), flush=True)
 
 
 def number(value):
@@ -202,23 +247,224 @@ def _build_disk_track(p: Path) -> dict:
     }
 
 
-def _scan_music_dir_fallback(exclude_keys: set[str] | None = None) -> list[dict]:
+_LIB_CACHE_LOCK = threading.Lock()
+_FALLBACK_SCAN_CACHE: dict[str, Any] = {
+    "key": None,
+    "checked_at": 0.0,
+    "dir_sig": None,
+    "tracks": None,
+}
+
+
+def _rescan_ttl_s() -> float:
+    raw = os.environ.get("GIDEON_MUSIC_RESCAN_TTL_S", "").strip()
+    if not raw:
+        return _DEFAULT_RESCAN_TTL_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_RESCAN_TTL_S
+
+
+def _iter_audio_files_fast(root: Path) -> list[Path]:
+    found: list[Path] = []
+    stack = [str(root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".music-meta":
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            _, ext = os.path.splitext(name)
+                            if ext.casefold() in _AUDIO_EXTS:
+                                found.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    found.sort()
+    return found
+
+
+def _scan_music_dir_fallback(
+    exclude_keys: set[str] | None = None,
+    *,
+    force_refresh: bool = False,
+) -> list[dict]:
     if not MUSIC_DIR.is_dir():
         return []
-    tracks: list[dict] = []
     seen = exclude_keys or set()
-    for p in sorted(MUSIC_DIR.rglob("*")):
-        if not p.is_file() or p.suffix.casefold() not in _AUDIO_EXTS:
-            continue
-        if ".music-meta" in p.parts:
-            continue
+    cache_key = (str(MUSIC_DIR), frozenset(seen))
+    now = time.monotonic()
+    ttl = _rescan_ttl_s()
+    with _LIB_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _FALLBACK_SCAN_CACHE["key"] == cache_key
+            and _FALLBACK_SCAN_CACHE["tracks"] is not None
+            and (now - _FALLBACK_SCAN_CACHE["checked_at"]) < ttl
+        ):
+            return list(_FALLBACK_SCAN_CACHE["tracks"])
+
+    tracks: list[dict] = []
+    for p in _iter_audio_files_fast(MUSIC_DIR):
         if seen and path_key(str(p)) in seen:
             continue
         tracks.append(_build_disk_track(p))
-    return tracks
+
+    with _LIB_CACHE_LOCK:
+        _FALLBACK_SCAN_CACHE["key"] = cache_key
+        _FALLBACK_SCAN_CACHE["checked_at"] = time.monotonic()
+        _FALLBACK_SCAN_CACHE["tracks"] = tracks
+    return list(tracks)
 
 
-def load_library() -> tuple[dict, list[dict]]:
+_LIB_CACHE: dict[str, Any] = {
+    "idx_sig": None,
+    "dir_sig": None,
+    "dir_checked_at": 0.0,
+    "data": None,
+    "tracks": None,
+    "find_rows": None,
+    "find_index": None,
+}
+
+
+def _dir_tree_signature(root: Path) -> tuple:
+    if not root.is_dir():
+        return (str(root), False, ())
+    dirs: list[tuple[str, int]] = []
+    stack = [str(root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            st = os.stat(cur)
+            dirs.append((cur, st.st_mtime_ns))
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name == ".music-meta":
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            continue
+    dirs.sort()
+    return (str(root), True, tuple(dirs))
+
+
+def _index_signature() -> tuple:
+    try:
+        st = INDEX_PATH.stat()
+        if stat.S_ISREG(st.st_mode):
+            return (str(INDEX_PATH), str(MUSIC_DIR), True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
+    return (str(INDEX_PATH), str(MUSIC_DIR), False, 0, 0)
+
+
+def _library_signature() -> tuple:
+    return (_index_signature(), _dir_tree_signature(MUSIC_DIR))
+
+
+def _token_trigrams(text: str) -> set[str]:
+    grams: set[str] = set()
+    if len(text) >= 3:
+        for i in range(len(text) - 2):
+            grams.add(text[i : i + 3])
+    return grams
+
+
+def _build_find_rows(tracks: list[dict]) -> list[tuple]:
+    rows: list[tuple] = []
+    for track in tracks:
+        artist = track.get("artist") or ""
+        title = track.get("title") or ""
+        album = track.get("album") or ""
+        raw_genres = " ".join(str(g) for g in (track.get("raw_genres") or []))
+        fields = tuple(
+            fld
+            for fld in (
+                _norm_find_text(f"{artist} {title}"),
+                _norm_find_text(f"{title} {artist}"),
+                _norm_find_text(title),
+                _norm_find_text(artist),
+                _norm_find_text(album),
+                _norm_find_text(f"{title} {artist} {album}"),
+            )
+            if fld
+        )
+        c_tokens = _norm_find_text(f"{artist} {title} {album} {raw_genres}").split()
+        rows.append((track, fields, c_tokens))
+    return rows
+
+
+def _build_find_index(rows: list[tuple]) -> dict[str, Any]:
+    token_index: dict[str, set[int]] = {}
+    trigram_index: dict[str, set[int]] = {}
+    c_token_sets: list[frozenset[str]] = []
+    field_sets: list[frozenset[str]] = []
+
+    for idx, (_, fields, c_tokens) in enumerate(rows):
+        tset = frozenset(c_tokens)
+        c_token_sets.append(tset)
+        field_sets.append(frozenset(fields))
+
+        all_toks = set(c_tokens)
+        for fld in fields:
+            all_toks.update(fld.split())
+        for tok in all_toks:
+            bucket = token_index.get(tok)
+            if bucket is None:
+                token_index[tok] = {idx}
+            else:
+                bucket.add(idx)
+            for tri in _token_trigrams(tok):
+                tbucket = trigram_index.get(tri)
+                if tbucket is None:
+                    trigram_index[tri] = {idx}
+                else:
+                    tbucket.add(idx)
+
+    return {
+        "token_index": token_index,
+        "trigram_index": trigram_index,
+        "vocab_tokens": tuple(sorted(token_index.keys())),
+        "c_token_sets": c_token_sets,
+        "field_sets": field_sets,
+    }
+
+
+def load_library(*, force_refresh: bool = False) -> tuple[dict, list[dict]]:
+    idx_sig = _index_signature()
+    now = time.monotonic()
+    ttl = _rescan_ttl_s()
+
+    with _LIB_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _LIB_CACHE["idx_sig"] == idx_sig
+            and _LIB_CACHE["tracks"] is not None
+        ):
+            if (now - _LIB_CACHE["dir_checked_at"]) < ttl:
+                return _LIB_CACHE["data"], list(_LIB_CACHE["tracks"])
+
+    dir_sig = _dir_tree_signature(MUSIC_DIR)
+    if not force_refresh:
+        with _LIB_CACHE_LOCK:
+            if (
+                _LIB_CACHE["idx_sig"] == idx_sig
+                and _LIB_CACHE["dir_sig"] == dir_sig
+                and _LIB_CACHE["tracks"] is not None
+            ):
+                _LIB_CACHE["dir_checked_at"] = time.monotonic()
+                return _LIB_CACHE["data"], list(_LIB_CACHE["tracks"])
+
     if INDEX_PATH.is_file():
         try:
             data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
@@ -237,13 +483,24 @@ def load_library() -> tuple[dict, list[dict]]:
             k = path_key(copy["path"])
             if k:
                 existing_keys.add(k)
-        tracks.extend(_scan_music_dir_fallback(exclude_keys=existing_keys))
-        return data, tracks
+        tracks.extend(_scan_music_dir_fallback(exclude_keys=existing_keys, force_refresh=force_refresh))
+    else:
+        scanned = _scan_music_dir_fallback(force_refresh=force_refresh)
+        if not scanned:
+            raise MusicError(f"Index not found ({INDEX_PATH}) and no audio files in {MUSIC_DIR}")
+        data, tracks = {"genres": [], "moods": MOODS, "tracks": scanned}, scanned
 
-    scanned = _scan_music_dir_fallback()
-    if not scanned:
-        raise MusicError(f"Index not found ({INDEX_PATH}) and no audio files in {MUSIC_DIR}")
-    return {"genres": [], "moods": MOODS, "tracks": scanned}, scanned
+    find_rows = _build_find_rows(tracks)
+    find_index = _build_find_index(find_rows)
+    with _LIB_CACHE_LOCK:
+        _LIB_CACHE["idx_sig"] = idx_sig
+        _LIB_CACHE["dir_sig"] = dir_sig
+        _LIB_CACHE["dir_checked_at"] = time.monotonic()
+        _LIB_CACHE["data"] = data
+        _LIB_CACHE["tracks"] = tracks
+        _LIB_CACHE["find_rows"] = find_rows
+        _LIB_CACHE["find_index"] = find_index
+    return data, list(tracks)
 
 
 def path_map(tracks: list[dict]) -> dict[str, dict]:
@@ -545,6 +802,69 @@ def _kill_orphan_bundled_mpv() -> None:
             _kernel32.CloseHandle(hproc)
 
 
+def _build_mpv_launch_command(mpv_bin: str) -> list[str]:
+    rg_preamp = os.environ.get("GIDEON_MPV_RG_PREAMP", "4").strip() or "4"
+    rg_fallback = os.environ.get("GIDEON_MPV_RG_FALLBACK", "-2").strip() or "-2"
+    command = [
+        mpv_bin,
+        "--idle=yes",
+        "--no-video",
+        # Skip hidden/system Folder.jpg & AlbumArtSmall.jpg sidecars so win32-smtc
+        # extracts embedded FLAC cover art via Windows Shell instead of failing 0x80070005.
+        "--cover-art-auto=no",
+        "--force-window=no",
+        "--no-terminal",
+        "--ytdl=yes",
+        "--replaygain=track",
+        f"--replaygain-preamp={rg_preamp}",
+        "--replaygain-clip=no",
+        f"--replaygain-fallback={rg_fallback}",
+        "--volume-max=150",
+        f"--input-ipc-server={MPV_PIPE_NAME}",
+        f"--volume={MPV_VOLUME}",
+    ]
+    if MPV_SMTC_SCRIPT.is_file():
+        command.append(f"--script={MPV_SMTC_SCRIPT}")
+    return command
+
+
+def _sync_dynamic_island_lyrics_best_effort(
+    tracks: list[dict],
+    *,
+    active_track: dict | None = None,
+    background_rest: bool = False,
+) -> None:
+    """Populate Dynamic Island's disk lyrics cache for the active track immediately.
+
+    Remaining tracks are synced on a daemon thread only when ``background_rest=True``
+    (in-process daemon calls) so short-lived CLI commands never block 150-1500ms
+    scanning dozens of FLACs before returning JSON.
+    """
+    if not tracks:
+        return
+    try:
+        import lyrics_sync_win
+
+        cache_dir = lyrics_sync_win.resolve_cache_dir()
+        if not cache_dir.is_dir() and not cache_dir.parent.is_dir():
+            return
+        first = active_track or tracks[0]
+        lyrics_sync_win.sync_tracks_lyrics([first], cache_dir=cache_dir, force=False, purge_deezer=False)
+        if background_rest and len(tracks) > 1:
+            first_key = path_key(first.get("path"))
+            rest = [t for t in tracks if t is not first and path_key(t.get("path")) != first_key]
+            if rest:
+                threading.Thread(
+                    target=lyrics_sync_win.sync_tracks_lyrics,
+                    args=(rest,),
+                    kwargs={"cache_dir": cache_dir, "force": False, "purge_deezer": False},
+                    daemon=True,
+                    name="gideon-lyrics-sync",
+                ).start()
+    except Exception:
+        pass
+
+
 def ensure_mpv() -> None:
     if mpv_is_available():
         return
@@ -571,23 +891,7 @@ def ensure_mpv() -> None:
         _kill_orphan_bundled_mpv()
 
         MPV_LOG.parent.mkdir(parents=True, exist_ok=True)
-        rg_preamp = os.environ.get("GIDEON_MPV_RG_PREAMP", "4").strip() or "4"
-        rg_fallback = os.environ.get("GIDEON_MPV_RG_FALLBACK", "-2").strip() or "-2"
-        command = [
-            mpv_bin,
-            "--idle=yes",
-            "--no-video",
-            "--force-window=no",
-            "--no-terminal",
-            "--ytdl=yes",
-            "--replaygain=track",
-            f"--replaygain-preamp={rg_preamp}",
-            "--replaygain-clip=no",
-            f"--replaygain-fallback={rg_fallback}",
-            "--volume-max=150",
-            f"--input-ipc-server={MPV_PIPE_NAME}",
-            f"--volume={MPV_VOLUME}",
-        ]
+        command = _build_mpv_launch_command(mpv_bin)
         creationflags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
@@ -861,32 +1165,100 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
     if not q:
         return []
     _, tracks = load_library()
-    q_tokens = [tok for tok in q.split() if len(tok) >= 2]
+    if not tracks:
+        return []
+
+    with _LIB_CACHE_LOCK:
+        cached_tracks = _LIB_CACHE.get("tracks")
+        cached_rows = _LIB_CACHE.get("find_rows")
+        cached_index = _LIB_CACHE.get("find_index")
+    if (
+        cached_rows is not None
+        and cached_index is not None
+        and cached_tracks is not None
+        and len(cached_tracks) == len(tracks)
+        and (tracks[0] is cached_tracks[0] and tracks[-1] is cached_tracks[-1])
+    ):
+        rows = cached_rows
+        fidx = cached_index
+    else:
+        rows = _build_find_rows(tracks)
+        fidx = _build_find_index(rows)
+
+    token_index: dict[str, set[int]] = fidx["token_index"]
+    trigram_index: dict[str, set[int]] = fidx["trigram_index"]
+    vocab_tokens: tuple[str, ...] = fidx["vocab_tokens"]
+    c_token_sets: list[frozenset[str]] = fidx["c_token_sets"]
+    field_sets: list[frozenset[str]] = fidx["field_sets"]
+
+    q_words = q.split()
+    q_tokens = [tok for tok in q_words if len(tok) >= 2]
+    max_limit = max(1, limit)
+    max_candidates = max(20, max_limit * 3)
+
+    cand_scores: Counter[int] = Counter()
+    for tok in q_words:
+        postings = token_index.get(tok)
+        if postings:
+            weight = max(2, 20 // (1 + len(postings) // 4))
+            for idx in postings:
+                cand_scores[idx] += weight
+        if len(tok) >= 3:
+            for vtok in vocab_tokens:
+                if vtok != tok and (tok in vtok or vtok in tok):
+                    vpost = token_index.get(vtok)
+                    if vpost and len(vpost) <= 80:
+                        for idx in vpost:
+                            cand_scores[idx] += 3
+
+    gram_sources = [tok for tok in q_words if len(tok) >= 3]
+    if not gram_sources and len(q) >= 3:
+        gram_sources = [q]
+    for src in gram_sources:
+        for tri in _token_trigrams(src):
+            tpost = trigram_index.get(tri)
+            if tpost and len(tpost) <= 120:
+                for idx in tpost:
+                    cand_scores[idx] += 1
+
+    if cand_scores:
+        candidate_indices = [idx for idx, _ in cand_scores.most_common(max_candidates)]
+    elif len(q_words) <= 6:
+        candidate_indices = list(range(len(rows)))
+    else:
+        return []
+
+    field_sm = difflib.SequenceMatcher(None, "", q)
+    tok_matchers = [(qt, max(1, int(len(qt) * 0.35)), difflib.SequenceMatcher(None, "", qt)) for qt in q_tokens]
     scored: list[tuple[float, float, dict]] = []
+    for idx in candidate_indices:
+        track, fields, c_tokens = rows[idx]
+        if q in field_sets[idx]:
+            best_ratio = 1.0
+        else:
+            best_ratio = 0.0
+            for fld in fields:
+                field_sm.set_seq1(fld)
+                if field_sm.real_quick_ratio() > best_ratio and field_sm.quick_ratio() > best_ratio:
+                    ratio = field_sm.ratio()
+                    if ratio > best_ratio:
+                        best_ratio = ratio
 
-    for track in tracks:
-        artist = track.get("artist") or ""
-        title = track.get("title") or ""
-        album = track.get("album") or ""
-        raw_genres = " ".join(str(g) for g in (track.get("raw_genres") or []))
-
-        fields = [
-            _norm_find_text(f"{artist} {title}"),
-            _norm_find_text(title),
-            _norm_find_text(artist),
-            _norm_find_text(album),
-            _norm_find_text(f"{title} {artist} {album}"),
-        ]
-        best_ratio = max((difflib.SequenceMatcher(None, q, fld).ratio() for fld in fields if fld), default=0.0)
-
-        c_tokens = _norm_find_text(f"{artist} {title} {album} {raw_genres}").split()
-        if q_tokens and c_tokens:
-            hits = sum(
-                1
-                for qt in q_tokens
-                if any(qt in ct or difflib.SequenceMatcher(None, qt, ct).ratio() >= 0.8 for ct in c_tokens)
-            )
-            token_score = hits / len(q_tokens)
+        if tok_matchers and c_tokens:
+            tset = c_token_sets[idx]
+            hits = 0
+            for qt, max_diff, tsm in tok_matchers:
+                if qt in tset or any(qt in ct for ct in c_tokens):
+                    hits += 1
+                    continue
+                qt_len = len(qt)
+                for ct in c_tokens:
+                    if abs(qt_len - len(ct)) <= max_diff:
+                        tsm.set_seq1(ct)
+                        if tsm.quick_ratio() >= 0.8 and tsm.ratio() >= 0.8:
+                            hits += 1
+                            break
+            token_score = hits / len(tok_matchers)
         else:
             token_score = 0.0
 
@@ -894,7 +1266,125 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
         scored.append((score, best_ratio, track))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [dict(track_summary(t), score=round(sc, 3)) for sc, _, t in scored[: max(1, limit)]]
+    return [dict(track_summary(t), score=round(sc, 3)) for sc, _, t in scored[:max_limit]]
+
+
+_WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis)\s*[,:]?\s*", re.I)
+_POLITE_PREFIX_RE = re.compile(r"^(?:can|could|would|will)\s+you\s+(?:please\s+)?|^please\s+", re.I)
+_MUSIC_VERB_RE = re.compile(
+    r"^(?:(?:go\s+ahead\s+and|just)\s+)?"
+    r"(?:play|put\s+on|listen\s+to|spin|throw\s+on|start)"
+    r"(?:\s+(?:the\s+(?:song|track|album)|some(?:thing)?|a\s+(?:song|track)))?"
+    r"(?:\s+called|\s+named|\s+titled)?\s*",
+    re.I,
+)
+_TRAILING_FILLER_RE = re.compile(
+    r"\s+(?:please|for\s+me|right\s+now|now|on\s+local|locally)$",
+    re.I,
+)
+_QUESTION_START_RE = re.compile(
+    r"^(?:what|which|who|where|when|why|how|do|does|did|is|are|have|has|tell|list|show|analyze|suggest|recommend)\b",
+    re.I,
+)
+_COMPLEX_MUSIC_RE = re.compile(
+    r"\b(?:queue|enqueue|add\s+to\s+queue|up\s+next|next\s+up|tracks|songs|playlist|mix|vibe)\b",
+    re.I,
+)
+
+
+def analyze_local_music_query(text: str, *, min_score: float = 0.72, limit: int = 5) -> dict:
+    """Parse a natural music request and check local mood, genre, artist, or track matches."""
+    raw = (text or "").strip()
+    cleaned = _WAKE_PREFIX_RE.sub("", raw).strip()
+    cleaned = _POLITE_PREFIX_RE.sub("", cleaned).strip()
+    cleaned_no_punct = re.sub(r"[.!?,\s]+$", "", cleaned).strip()
+
+    is_question = bool(_QUESTION_START_RE.match(cleaned_no_punct))
+    verb_match = _MUSIC_VERB_RE.match(cleaned_no_punct)
+    has_music_verb = bool(verb_match)
+    if "?" in raw and not has_music_verb:
+        is_question = True
+    is_complex = bool(_COMPLEX_MUSIC_RE.search(cleaned_no_punct))
+
+    query = cleaned_no_punct[verb_match.end() :].strip() if verb_match else cleaned_no_punct
+    query = _TRAILING_FILLER_RE.sub("", query).strip(" \"'")
+    if query.lower().startswith("by "):
+        artist_only = query[3:].strip()
+        query = artist_only
+        explicit_by_artist = True
+    else:
+        explicit_by_artist = False
+
+    result: dict = {
+        "has_music_verb": has_music_verb,
+        "is_question": is_question,
+        "is_complex": is_complex,
+        "query": query,
+        "kind": None,
+        "value": None,
+        "track": None,
+        "matches": [],
+    }
+    if not query:
+        return result
+
+    # Strip trailing generic nouns ("chill music" -> "chill") for mood/genre checks
+    facet_raw = re.sub(r"\s+(?:music|vibes?|songs?|tracks?|tunes?|stuff)$", "", query, flags=re.I).strip()
+    facet_slug = facet_raw.casefold().replace("_", "-").replace(" ", "-")
+    if facet_slug in MOODS:
+        result["kind"] = "mood"
+        result["value"] = facet_slug
+        return result
+    if facet_raw.casefold() in GENRE_ALIASES or facet_slug in GENRE_LABELS:
+        genre_slug = GENRE_ALIASES.get(facet_raw.casefold(), facet_slug)
+        result["kind"] = "genre"
+        result["value"] = genre_slug
+        return result
+
+    search_query = query
+    if " by " in query.casefold():
+        parts = re.split(r"\s+by\s+", query, maxsplit=1, flags=re.I)
+        if len(parts) == 2:
+            title_part, artist_part = parts[0].strip(), parts[1].strip()
+            if title_part.casefold() in {"", "something", "some", "anything", "a song", "a track"}:
+                search_query = artist_part
+                explicit_by_artist = True
+            else:
+                search_query = f"{title_part} {artist_part}".strip()
+
+    matches = find_tracks(search_query, limit=limit)
+    result["matches"] = matches
+    if not matches:
+        return result
+
+    top = matches[0]
+    norm_q = _norm_find_text(search_query)
+    norm_artist = _norm_find_text(top.get("artist"))
+    norm_title = _norm_find_text(top.get("title"))
+
+    artist_ratio = difflib.SequenceMatcher(None, norm_q, norm_artist).ratio() if norm_artist else 0.0
+    title_ratio = difflib.SequenceMatcher(None, norm_q, norm_title).ratio() if norm_title else 0.0
+
+    if explicit_by_artist or (artist_ratio >= 0.88 and title_ratio < 0.80):
+        result["kind"] = "artist"
+        result["value"] = top.get("artist") or search_query
+        result["track"] = top
+    elif top.get("score", 0.0) >= min_score:
+        result["kind"] = "track"
+        result["value"] = f"{top.get('artist', '')} - {top.get('title', '')}".strip(" -")
+        result["track"] = top
+
+    return result
+
+
+def match_local_music_request(text: str, *, min_score: float = 0.72) -> dict | None:
+    """Return a high-confidence local playback target, or ``None`` to fall back."""
+    info = analyze_local_music_query(text, min_score=min_score, limit=5)
+    if info["is_question"] or info["is_complex"]:
+        return None
+    if info["kind"] is None:
+        return None
+    return info
 
 
 def select_tracks(args) -> tuple[list[dict], dict]:
@@ -1262,10 +1752,43 @@ def _ytm_parse_items(data: dict) -> list[dict]:
     return items
 
 
+_YTM_HTTP_LOCK = threading.Lock()
+_YTM_HTTP_CLIENT: Any = None
+
+
+def _get_ytm_http_client():
+    global _YTM_HTTP_CLIENT
+    if _YTM_HTTP_CLIENT is not None:
+        return _YTM_HTTP_CLIENT
+    with _YTM_HTTP_LOCK:
+        if _YTM_HTTP_CLIENT is not None:
+            return _YTM_HTTP_CLIENT
+        try:
+            import httpx
+
+            _YTM_HTTP_CLIENT = httpx.Client(
+                timeout=6.0,
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                follow_redirects=True,
+            )
+        except Exception:
+            _YTM_HTTP_CLIENT = False
+        return _YTM_HTTP_CLIENT
+
+
 def _ytm_post_search(query: str, params: str | None) -> list[dict]:
     payload: dict = {"context": {"client": _YTM_CLIENT}, "query": query}
     if params:
         payload["params"] = params
+    http_client = _get_ytm_http_client()
+    if http_client:
+        try:
+            resp = http_client.post(_YTM_SEARCH_URL, json=payload)
+            resp.raise_for_status()
+            return _ytm_parse_items(resp.json())
+        except Exception:
+            return []
+
     req = urllib.request.Request(
         _YTM_SEARCH_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -1385,7 +1908,78 @@ def _cleanup_online_cache(max_age_s: float = 3600.0) -> None:
             pass
 
 
+def _build_online_loadfile_options(track_info: dict) -> dict[str, str]:
+    display = str(
+        track_info.get("display")
+        or track_info.get("title")
+        or track_info.get("watch_url")
+        or ""
+    ).strip()
+    opts: dict[str, str] = {"force-media-title": display}
+    artist = str(track_info.get("artist") or "").strip()
+    title = str(track_info.get("title") or "").strip()
+    script_opts: list[str] = []
+    if artist:
+        script_opts.append(f"gideon_online_artist_hex={artist.encode('utf-8').hex()}")
+    if title:
+        script_opts.append(f"gideon_online_title_hex={title.encode('utf-8').hex()}")
+    if script_opts:
+        opts["script-opts"] = ",".join(script_opts)
+    return opts
+
+
+def _extract_online_stream_with_fallbacks(item: dict) -> dict:
+    last_err: Exception | None = None
+    for client_list in _ONLINE_STREAM_CLIENT_PROFILES:
+        try:
+            return _extract_online_stream(item, client_list=client_list)
+        except Exception as exc:
+            last_err = exc
+    if isinstance(last_err, MusicError):
+        raise last_err
+    raise MusicError(f"Online stream extraction failed: {last_err}")
+
+
+def _unwrap_ytdlp_info(info: Any) -> dict:
+    if isinstance(info, dict) and "entries" in info:
+        entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+        if not entries:
+            return {}
+        return entries[0]
+    return info if isinstance(info, dict) else {}
+
+
+def _check_fallback_limits(info: dict, watch_url: str) -> None:
+    duration = info.get("duration")
+    if duration is not None:
+        try:
+            dur_s = float(duration)
+            if dur_s > _ONLINE_FALLBACK_MAX_DURATION_S:
+                raise MusicError(
+                    f"Skipping full-file download for {watch_url}: duration {int(dur_s)}s exceeds {int(_ONLINE_FALLBACK_MAX_DURATION_S)}s limit"
+                )
+        except (TypeError, ValueError):
+            pass
+
+    filesize = info.get("filesize") or info.get("filesize_approx")
+    if filesize is not None:
+        try:
+            size_b = int(filesize)
+            if size_b > _ONLINE_FALLBACK_MAX_BYTES:
+                mb = size_b / (1024 * 1024)
+                max_mb = _ONLINE_FALLBACK_MAX_BYTES / (1024 * 1024)
+                raise MusicError(
+                    f"Skipping full-file download for {watch_url}: size {mb:.1f} MB exceeds {max_mb:.0f} MB limit"
+                )
+        except (TypeError, ValueError):
+            pass
+
+
 def _download_fallback_audio(item: dict) -> dict:
+    item_dur = item.get("duration")
+    if item_dur is not None:
+        _check_fallback_limits({"duration": item_dur}, item.get("watch_url", ""))
+
     try:
         import yt_dlp
     except ImportError as exc:
@@ -1403,25 +1997,29 @@ def _download_fallback_audio(item: dict) -> dict:
         "outtmpl": out_tpl,
         "overwrites": True,
         "socket_timeout": 10,
+        "max_filesize": _ONLINE_FALLBACK_MAX_BYTES,
     }
+    watch_url = item["watch_url"]
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(item["watch_url"], download=True)
-        file_path = ydl.prepare_filename(info)
+        probe = _unwrap_ytdlp_info(ydl.extract_info(watch_url, download=False))
+        _check_fallback_limits(probe, watch_url)
+        info = _unwrap_ytdlp_info(ydl.extract_info(watch_url, download=True))
+        file_path = ydl.prepare_filename(info) if info else ""
     if not file_path or not Path(file_path).exists():
         matches = sorted(_ONLINE_CACHE_DIR.glob(f"{vid}.*"))
         if not matches:
-            raise MusicError(f"Fallback download produced no file for {item['watch_url']}")
+            raise MusicError(f"Fallback download produced no file for {watch_url}")
         file_path = str(matches[0])
 
     artist = item.get("artist") or str((info or {}).get("artist") or (info or {}).get("uploader") or "").strip()
     title = item.get("title") or str((info or {}).get("title") or "").strip()
     return {
         "id": vid,
-        "watch_url": item["watch_url"],
+        "watch_url": watch_url,
         "stream_url": file_path,
         "artist": artist or None,
         "title": title or None,
-        "display": _format_display_title(artist, title, item["watch_url"]),
+        "display": _format_display_title(artist, title, watch_url),
         "duration": (info or {}).get("duration"),
     }
 
@@ -1462,35 +2060,44 @@ def _verify_mpv_online_playback(
 
 
 def _load_and_verify_online(item: dict, *, append: bool = False, expected_gen: int | None = None) -> dict:
-    extracted: dict | None = None
     last_err: Exception | None = None
     superseded = False
+    tried_urls: set[str] = set()
 
     def _is_superseded() -> bool:
         return expected_gen is not None and _read_playback_gen() != expected_gen
 
     client = mpv_client()
     try:
-        if _is_superseded():
-            raise MusicError("Playback stopped or superseded")
-        try:
-            extracted = _extract_online_stream(item, client_list=["android"])
+        for client_list in _ONLINE_STREAM_CLIENT_PROFILES:
             if _is_superseded():
                 superseded = True
                 raise MusicError("Playback stopped or superseded")
-            was_idle = bool(client.get("idle-active", True))
-            mode = "append-play" if append else "replace"
-            client.command("loadfile", extracted["stream_url"], mode, -1, {"force-media-title": extracted["display"]})
-            if not append or was_idle:
-                client.set("pause", False)
-            status = _verify_mpv_online_playback(client, extracted["stream_url"], timeout_s=4.0, append=append, expected_gen=expected_gen)
-            if status == "ok":
-                return extracted
-            if status == "superseded":
-                superseded = True
-                raise MusicError("Playback stopped or superseded")
-        except Exception as exc:
-            last_err = exc
+            try:
+                extracted = _extract_online_stream(item, client_list=client_list)
+                if _is_superseded():
+                    superseded = True
+                    raise MusicError("Playback stopped or superseded")
+                stream_url = extracted["stream_url"]
+                if stream_url in tried_urls:
+                    continue
+                tried_urls.add(stream_url)
+                was_idle = bool(client.get("idle-active", True))
+                mode = "append-play" if append else "replace"
+                client.command("loadfile", stream_url, mode, -1, _build_online_loadfile_options(extracted))
+                if not append or was_idle:
+                    client.set("pause", False)
+                status = _verify_mpv_online_playback(client, stream_url, timeout_s=4.0, append=append, expected_gen=expected_gen)
+                if status == "ok":
+                    return extracted
+                if status == "superseded":
+                    superseded = True
+                    raise MusicError("Playback stopped or superseded")
+            except Exception as exc:
+                last_err = exc
+                if superseded or _is_superseded():
+                    superseded = True
+                    raise MusicError("Playback stopped or superseded")
 
         if superseded or _is_superseded():
             raise MusicError("Playback stopped or superseded")
@@ -1501,7 +2108,7 @@ def _load_and_verify_online(item: dict, *, append: bool = False, expected_gen: i
                 raise MusicError("Playback stopped or superseded")
             was_idle = bool(client.get("idle-active", True))
             mode = "append-play" if append else "replace"
-            client.command("loadfile", downloaded["stream_url"], mode, -1, {"force-media-title": downloaded["display"]})
+            client.command("loadfile", downloaded["stream_url"], mode, -1, _build_online_loadfile_options(downloaded))
             if not append or was_idle:
                 client.set("pause", False)
             status = _verify_mpv_online_playback(client, downloaded["stream_url"], timeout_s=2.5, append=append, expected_gen=expected_gen)
@@ -1571,7 +2178,7 @@ def _play_online(queries: list[str], *, count: int = 1, append: bool = False) ->
             if proc.stdin is not None:
                 proc.stdin.write(payload_bytes)
                 proc.stdin.close()
-        except OSError:
+        except (OSError, ValueError, TypeError):
             pass
 
     return first_started, 1 + len(remaining)
@@ -1599,12 +2206,17 @@ def cmd_online(args) -> int:
         as_json(payload)
     else:
         extra = f" (+{total_count - 1} queued)" if total_count > 1 else ""
-        print(f"Playing online: {started['display']}{extra}")
+        _safe_print(f"Playing online: {started['display']}{extra}")
     return 0
 
 
 def cmd__append_online(args) -> int:
-    raw = getattr(args, "items_json", None) or sys.stdin.read()
+    raw = getattr(args, "items_json", None)
+    if raw is None:
+        if hasattr(sys.stdin, "buffer"):
+            raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+        else:
+            raw = sys.stdin.read()
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
@@ -1619,7 +2231,7 @@ def cmd__append_online(args) -> int:
         if not isinstance(item, dict) or not item.get("watch_url"):
             continue
         try:
-            extracted = _extract_online_stream(item, client_list=["android"])
+            extracted = _extract_online_stream_with_fallbacks(item)
         except Exception:
             if expected_gen is not None and _read_playback_gen() != expected_gen:
                 break
@@ -1636,7 +2248,7 @@ def cmd__append_online(args) -> int:
         try:
             if (expected_gen is not None and _read_playback_gen() != expected_gen) or bool(client.get("idle-active", True)):
                 break
-            client.command("loadfile", extracted["stream_url"], "append-play", -1, {"force-media-title": extracted["display"]})
+            client.command("loadfile", extracted["stream_url"], "append-play", -1, _build_online_loadfile_options(extracted))
         except MusicError:
             pass
         finally:
@@ -1654,11 +2266,21 @@ def _online_query_from_play_args(args) -> str:
     return " ".join(p for p in parts if p)
 
 
-def cmd_play(args) -> int:
+def _opt_arg_list(value) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if stripped else None
+    items = [str(v).strip() for v in value if v is not None and str(v).strip()]
+    return items or None
+
+
+def _execute_play(args, *, background_lyrics: bool = False) -> tuple[dict, str]:
     append = bool(getattr(args, "append", False))
     try:
         selected, meta = select_tracks(args)
-        if not args.dry_run:
+        if not getattr(args, "dry_run", False):
             selected = [t for t in selected if Path(str(t.get("path") or "")).is_file()]
             if not selected:
                 raise MusicError("No playable local files found on disk", code=2)
@@ -1666,7 +2288,7 @@ def cmd_play(args) -> int:
         if getattr(args, "online", False) and not getattr(args, "dry_run", False) and exc.code == 2:
             fallback_query = _online_query_from_play_args(args)
             if fallback_query:
-                limit = args.limit if args.limit and args.limit > 0 else (1 if args.track or args.search else 3)
+                limit = args.limit if args.limit and args.limit > 0 else (1 if getattr(args, "track", None) or getattr(args, "search", None) else 3)
                 started, total_count = _play_online([fallback_query], count=limit, append=append)
                 payload = {
                     "ok": True,
@@ -1679,25 +2301,18 @@ def cmd_play(args) -> int:
                     "watch_url": started.get("watch_url"),
                     "queued_count": total_count,
                 }
-                if args.json:
-                    as_json(payload)
-                else:
-                    extra = f" (+{total_count - 1} queued)" if total_count > 1 else ""
-                    print(f"Playing online: {started['display']}{extra}")
-                return 0
+                extra = f" (+{total_count - 1} queued)" if total_count > 1 else ""
+                return payload, f"Playing online: {started['display']}{extra}"
         raise
 
-    payload = selection_payload(selected, meta, dry_run=bool(args.dry_run))
-    if args.dry_run:
-        if args.json:
-            as_json(payload)
-        else:
-            print(describe_selection(selected, meta, True))
-        return 0
+    payload = selection_payload(selected, meta, dry_run=bool(getattr(args, "dry_run", False)))
+    if getattr(args, "dry_run", False):
+        return payload, describe_selection(selected, meta, True)
 
     if not append:
         _bump_playback_gen()
     client = mpv_client()
+    started_track = None
     active_path = None
     idle_active = True
     try:
@@ -1710,32 +2325,81 @@ def cmd_play(args) -> int:
             idle_active = bool(client.get("idle-active", True))
         else:
             write_queue(selected)
-            client.command("loadfile", str(QUEUE_FILE), "replace")
+            client.command("loadlist", str(QUEUE_FILE), "replace")
             client.set("pause", False)
+            selected_by_path = path_map(selected)
             deadline = time.monotonic() + 2.5
             queue_count = 0
             while time.monotonic() < deadline:
                 queue_count = int(client.get("playlist-count", 0) or 0)
                 active_path = client.get("path", None)
-                idle_active = bool(client.get("idle-active", True))
-                if queue_count >= len(selected) and active_path and not idle_active:
+                candidate = selected_by_path.get(path_key(active_path))
+                if (
+                    queue_count == len(selected)
+                    and candidate
+                    and not client.get("pause", True)
+                    and client.get("time-pos", None) is not None
+                ):
+                    started_track = candidate
                     break
                 time.sleep(0.05)
-            client.set("pause", False)
-            active_path = client.get("path", None)
-            idle_active = bool(client.get("idle-active", True))
+            if not started_track:
+                raise MusicError("mpv did not start the requested queue", code=2)
+            payload["active_track"] = track_summary(started_track)
     finally:
         client.close()
 
     if queue_count == 0:
         raise MusicError("mpv did not load the queue")
-    if not active_path or idle_active:
+    if append and (not active_path or idle_active):
         raise MusicError("mpv loaded the queue but could not start playback", code=2)
+    _sync_dynamic_island_lyrics_best_effort(
+        selected,
+        active_track=started_track or selected[0],
+        background_rest=background_lyrics,
+    )
     payload["queue_count"] = queue_count
+    return payload, describe_selection(selected, meta, False)
+
+
+def play_local_inprocess(
+    *,
+    path=None,
+    search=None,
+    artist=None,
+    genre=None,
+    mood=None,
+    playlist=None,
+    shuffle: bool = False,
+    limit: int = DEFAULT_LIMIT,
+    append: bool = False,
+) -> dict:
+    """Select and play local tracks in-process without spawning a CLI subprocess."""
+    ns = argparse.Namespace(
+        path=_opt_arg_list(path),
+        search=_opt_arg_list(search),
+        artist=_opt_arg_list(artist),
+        genre=_opt_arg_list(genre),
+        mood=_opt_arg_list(mood),
+        playlist=playlist,
+        track=None,
+        album=None,
+        shuffle=shuffle,
+        limit=limit,
+        dry_run=False,
+        online=False,
+        append=append,
+    )
+    payload, _ = _execute_play(ns, background_lyrics=True)
+    return payload
+
+
+def cmd_play(args) -> int:
+    payload, human_text = _execute_play(args, background_lyrics=False)
     if args.json:
         as_json(payload)
     else:
-        print(describe_selection(selected, meta, False))
+        _safe_print(human_text)
     return 0
 
 
@@ -1749,7 +2413,7 @@ def cmd_enqueue(args) -> int:
         if args.json:
             as_json(payload)
         else:
-            print(f"Queued online: {started.get('display')}")
+            _safe_print(f"Queued online: {started.get('display')}")
         return 0
 
     _, tracks = load_library()
@@ -1764,7 +2428,7 @@ def cmd_enqueue(args) -> int:
         if args.json:
             as_json(payload)
         else:
-            print(f"Queued online: {started.get('display')}")
+            _safe_print(f"Queued online: {started.get('display')}")
         return 0
 
     client = mpv_client()
@@ -1775,6 +2439,7 @@ def cmd_enqueue(args) -> int:
         qcount = int(client.get("playlist-count", 0) or 0)
     finally:
         client.close()
+    _sync_dynamic_island_lyrics_best_effort(matched)
     payload = {"ok": True, "action": "enqueue", "source": "local", "queued_count": len(matched), "queue_count": qcount, "tracks": [track_summary(t) for t in matched]}
     if args.json:
         as_json(payload)
@@ -1892,6 +2557,93 @@ def cmd_stop(args) -> int:
     return 0
 
 
+def _is_mpv_loop_enabled(value) -> bool:
+    if value is True:
+        return True
+    if value in (None, False, "", 0, "0"):
+        return False
+    text = str(value).strip().casefold()
+    if text in {"inf", "force", "yes", "true"}:
+        return True
+    if text in {"no", "false", "off"}:
+        return False
+    try:
+        return float(text) > 0
+    except ValueError:
+        return False
+
+
+def _normalize_loop_mode(mode: str | None) -> str:
+    raw = (mode or "toggle").strip().casefold()
+    aliases = {
+        "track": "track",
+        "one": "track",
+        "single": "track",
+        "song": "track",
+        "file": "track",
+        "playlist": "playlist",
+        "queue": "playlist",
+        "all": "playlist",
+        "off": "off",
+        "none": "off",
+        "disable": "off",
+        "disabled": "off",
+        "false": "off",
+        "toggle": "toggle",
+    }
+    normalized = aliases.get(raw)
+    if normalized is None:
+        raise MusicError(f"Unknown loop mode {mode!r}. Expected track, playlist, off, or toggle", code=2)
+    return normalized
+
+
+def control_loop_inprocess(mode: str = "toggle") -> dict:
+    """Control mpv's loop-file and loop-playlist properties in-process."""
+    target = _normalize_loop_mode(mode)
+    client = mpv_client()
+    try:
+        if target == "toggle":
+            cur_file = _is_mpv_loop_enabled(client.get("loop-file", "no"))
+            cur_playlist = _is_mpv_loop_enabled(client.get("loop-playlist", "no"))
+            target = "off" if (cur_file or cur_playlist) else "track"
+
+        if target == "track":
+            client.set("loop-file", "inf")
+            client.set("loop-playlist", "no")
+            loop_file, loop_playlist = True, False
+            reply = "Looping the current track."
+        elif target == "playlist":
+            client.set("loop-file", "no")
+            client.set("loop-playlist", "inf")
+            loop_file, loop_playlist = False, True
+            reply = "Looping the current playlist."
+        else:
+            client.set("loop-file", "no")
+            client.set("loop-playlist", "no")
+            loop_file, loop_playlist = False, False
+            reply = "Looping turned off."
+    finally:
+        client.close()
+
+    return {
+        "ok": True,
+        "action": "loop",
+        "mode": target,
+        "loop_file": loop_file,
+        "loop_playlist": loop_playlist,
+        "reply": reply,
+    }
+
+
+def cmd_loop(args) -> int:
+    payload = control_loop_inprocess(getattr(args, "mode", "toggle"))
+    if args.json:
+        as_json(payload)
+    else:
+        _safe_print(payload["reply"])
+    return 0
+
+
 def cmd_shuffle(args) -> int:
     client = mpv_client()
     try:
@@ -1962,7 +2714,7 @@ def cmd_status(args) -> int:
     if args.json:
         as_json(status)
     else:
-        print(status_line(status))
+        _safe_print(status_line(status))
     return 0
 
 
@@ -1979,7 +2731,7 @@ def cmd_now(args) -> int:
         payload["now"] = text
         as_json(payload)
     else:
-        print(text)
+        _safe_print(text)
     return 0
 
 
@@ -1988,10 +2740,10 @@ def cmd_queue(args) -> int:
     if args.json:
         as_json(queue)
     elif not queue:
-        print("Queue is empty")
+        _safe_print("Queue is empty")
     else:
         for item in queue:
-            print(f"{item['index']}. {item['artist']} - {item['title']}")
+            _safe_print(f"{item['index']}. {item['artist']} - {item['title']}")
     return 0
 
 
@@ -2002,7 +2754,7 @@ def cmd_genres(args) -> int:
     if args.json:
         as_json({"ok": True, "genres": items, "total": len(tracks)})
     else:
-        print("Genres: " + ", ".join(f"{i['label']} ({i['count']})" for i in items))
+        _safe_print("Genres: " + ", ".join(f"{i['label']} ({i['count']})" for i in items))
     return 0
 
 
@@ -2012,7 +2764,7 @@ def cmd_moods(args) -> int:
     if args.json:
         as_json({"ok": True, "moods": MOODS, "counts": {m: int(counts.get(m, 0)) for m in MOODS}, "total": len(tracks)})
     else:
-        print("Moods: " + ", ".join(f"{m} ({counts.get(m, 0)})" for m in MOODS))
+        _safe_print("Moods: " + ", ".join(f"{m} ({counts.get(m, 0)})" for m in MOODS))
     return 0
 
 
@@ -2021,7 +2773,7 @@ def cmd_playlists(args) -> int:
     if args.json:
         as_json({"ok": True, "playlists": names})
     else:
-        print("Playlists: " + (", ".join(names) if names else "(none)"))
+        _safe_print("Playlists: " + (", ".join(names) if names else "(none)"))
     return 0
 
 
@@ -2030,10 +2782,32 @@ def cmd_find(args) -> int:
     if args.json:
         as_json({"ok": True, "query": args.query, "matches": matches})
     elif not matches:
-        print("No matching tracks")
+        _safe_print("No matching tracks")
     else:
         for m in matches:
-            print(f"{m['score']:.3f}  {m['artist']} - {m['title']}  ({m['album']})")
+            _safe_print(f"{m['score']:.3f}  {m['artist']} - {m['title']}  ({m['album']})")
+    return 0
+
+
+def cmd_sync_lyrics(args) -> int:
+    import lyrics_sync_win
+
+    _, tracks = load_library()
+    result = lyrics_sync_win.sync_tracks_lyrics(
+        tracks,
+        cache_dir=getattr(args, "cache_dir", None),
+        force=bool(getattr(args, "force", False)),
+        purge_deezer=True,
+    )
+    if args.json:
+        as_json(result)
+    else:
+        _safe_print(
+            f"Synced local lyrics for Dynamic Island: {result['written']} written "
+            f"({result['synced_written']} synced, {result['plain_written']} plain), "
+            f"{result['up_to_date']} up-to-date, {result['no_lyrics']} without lyrics, "
+            f"{result['purged_deezer']} poisoned Deezer entries removed."
+        )
     return 0
 
 
@@ -2053,10 +2827,10 @@ def cmd_tastes(args) -> int:
     if args.json:
         as_json(payload)
     else:
-        print(f"Library: {len(tracks)} tracks")
-        print("Top genres: " + ", ".join(f"{x['label']} ({x['count']})" for x in payload["top_genres"]))
-        print("Top moods: " + ", ".join(f"{x['mood']} ({x['count']})" for x in payload["top_moods"]))
-        print("Top artists: " + ", ".join(f"{x['artist']} ({x['count']})" for x in payload["top_artists"][:10]))
+        _safe_print(f"Library: {len(tracks)} tracks")
+        _safe_print("Top genres: " + ", ".join(f"{x['label']} ({x['count']})" for x in payload["top_genres"]))
+        _safe_print("Top moods: " + ", ".join(f"{x['mood']} ({x['count']})" for x in payload["top_moods"]))
+        _safe_print("Top artists: " + ", ".join(f"{x['artist']} ({x['count']})" for x in payload["top_artists"][:10]))
     return 0
 
 
@@ -2073,7 +2847,11 @@ def build_parser():
 
     parser = MusicArgumentParser(prog="music_win", description="Windows FLAC + YouTube Music controller via mpv Named Pipe IPC.")
     parser.add_argument("--json", action="store_true", help="emit JSON")
-    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub = parser.add_subparsers(
+        dest="command",
+        metavar="COMMAND",
+        parser_class=lambda *a, **kw: MusicArgumentParser(*a, _json_parent=parser, **kw),
+    )
 
     play = sub.add_parser("play", parents=[common], help="select and play local tracks")
     play.add_argument("--mood", action="append")
@@ -2116,48 +2894,82 @@ def build_parser():
     vol.add_argument("value", nargs="?")
     seek = sub.add_parser("seek", parents=[common])
     seek.add_argument("value", nargs="?")
+    loop_p = sub.add_parser("loop", aliases=["repeat"], parents=[common], help="loop track, playlist, off, or toggle")
+    loop_p.add_argument("mode", nargs="?", default="toggle")
+    sync_lyr = sub.add_parser("sync-lyrics", parents=[common], help="sync embedded/local lyrics to Dynamic Island cache")
+    sync_lyr.add_argument("--force", action="store_true")
+    sync_lyr.add_argument("--cache-dir", default=None)
 
     return parser
 
 
-def main(argv=None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command is None:
-        parser.print_help()
-        return 0
-    handlers = {
-        "play": cmd_play,
-        "find": cmd_find,
-        "online": cmd_online,
-        "enqueue": cmd_enqueue,
-        "_append-online": cmd__append_online,
-        "pause": cmd_pause,
-        "resume": cmd_resume,
-        "toggle": cmd_toggle,
-        "next": cmd_next,
-        "previous": cmd_previous,
-        "stop": cmd_stop,
-        "clear": cmd_stop,
-        "shuffle": cmd_shuffle,
-        "status": cmd_status,
-        "now": cmd_now,
-        "queue": cmd_queue,
-        "genres": cmd_genres,
-        "moods": cmd_moods,
-        "playlists": cmd_playlists,
-        "tastes": cmd_tastes,
-        "volume": cmd_volume,
-        "seek": cmd_seek,
-    }
+def _log_unexpected_exception(exc: Exception, argv_list: list[str]) -> Path | None:
+    log_path = RUNTIME_DIR / "music-win.log"
     try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        tb = traceback.format_exc()
+        entry = f"[{timestamp}] argv={argv_list!r} error={type(exc).__name__}: {exc}\n{tb}\n"
+        with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(entry)
+        return log_path
+    except OSError:
+        return None
+
+
+def main(argv=None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else [str(a) for a in argv]
+    json_mode = "--json" in raw_argv
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        json_mode = bool(getattr(args, "json", False)) or json_mode
+        args.json = json_mode
+        if args.command is None:
+            parser.print_help()
+            return 0
+        handlers = {
+            "play": cmd_play,
+            "find": cmd_find,
+            "online": cmd_online,
+            "enqueue": cmd_enqueue,
+            "_append-online": cmd__append_online,
+            "pause": cmd_pause,
+            "resume": cmd_resume,
+            "toggle": cmd_toggle,
+            "next": cmd_next,
+            "previous": cmd_previous,
+            "stop": cmd_stop,
+            "clear": cmd_stop,
+            "shuffle": cmd_shuffle,
+            "loop": cmd_loop,
+            "repeat": cmd_loop,
+            "status": cmd_status,
+            "now": cmd_now,
+            "queue": cmd_queue,
+            "genres": cmd_genres,
+            "moods": cmd_moods,
+            "playlists": cmd_playlists,
+            "tastes": cmd_tastes,
+            "volume": cmd_volume,
+            "seek": cmd_seek,
+            "sync-lyrics": cmd_sync_lyrics,
+        }
         return handlers[args.command](args) or 0
     except MusicError as exc:
-        if getattr(args, "json", False):
+        if json_mode:
             as_json({"ok": False, "error": exc.message})
         else:
-            print(f"music_win: {exc.message}", file=sys.stderr)
+            _safe_print(f"music_win: {exc.message}", file=sys.stderr)
         return exc.code
+    except Exception as exc:
+        _log_unexpected_exception(exc, raw_argv)
+        msg = "The music command could not finish."
+        if json_mode:
+            as_json({"ok": False, "error": msg})
+        else:
+            _safe_print(f"music_win: {msg}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

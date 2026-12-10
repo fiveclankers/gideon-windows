@@ -46,3 +46,10 @@ When asked to send an Instagram DM:
 ## Web Component & Modern SPA Interaction Directives
 - Modern web frameworks (Polymer, React/Lexical, Lit, Angular, Shadow DOM components) often attach listeners to Pointer/Mouse events rather than basic DOM clicks.
 - Never rely on simple synthetic `.click()` or raw text injection on dynamic modern apps (YouTube, Meta/Instagram, GitHub, etc.). Always dispatch the complete pointer/mouse sequence (`pointerdown`, `mousedown`, `pointerup`, `mouseup`, `click`) or use driver-level hardware typing (`browser_type` with key events) to ensure actions penetrate shadow roots and trigger framework state changes.
+
+## GIDEON Windows — Permanent User Decisions (Do Not Re-Propose)
+1. **Spoken PTT Voice Clips (`listen_start` / `listen_followup`) Stay:** Never propose replacing them with generic chime/earcon beeps; the human voice replies ("Yes?", "Listening", etc.) are an intentional personality choice.
+2. **Speaker-Safe Hot-Mic VAD Threshold (`GIDEON_VAD_THRESHOLD=0.022`) Stays:** The user runs speakers at volume; never blindly lower the hot-mic RMS threshold into speaker-bleed territory. Prevent echo via real-time TTS-busy + post-TTS refractory gating and disarming hot-mic on music start instead.
+3. **HUD / Windhawk Typography:** Always use the installed Apple **SF Pro** family (`SF Pro Display` / `SF Pro Text`, Semibold/Bold weights) with strong contrast and authentic Dynamic Island black styling — never weak Segoe UI defaults.
+4. **HUD Fullscreen Visibility:** Show the GIDEON HUD over fullscreen apps by default (matching Dynamic Island); do not hide it over maximized/fullscreen apps unless explicitly opted in (`GIDEON_HUD_HIDE_FULLSCREEN=1`).
+5. **Plasma Idle Behavior & Model/Tool Transparency:** Keep the plasma thread calm and straight when silent (no erratic idle bouncing), always show the exact active model badge (e.g., `2.5 FLASH`, `3.5 LITE`, `HYDROGEN`, `CODEX`), and surface live Codex tool calls in the pill.

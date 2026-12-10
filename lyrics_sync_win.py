@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Sync embedded audio lyrics and .lrc sidecars into Windhawk Dynamic Island's cache.
+
+Windhawk's Dynamic Island for Windows reads track metadata from Windows SMTC
+(which has no lyrics or file-path field) and looks up lyrics first in its disk
+cache (``DIWLC 1`` ``.lrc`` files keyed by 64-bit FNV-1a hashes of normalized
+``artist|title`` and ``artist|title|album|durationSec``) before querying LRCLIB.
+
+By populating that cache directly from the user's embedded FLAC/audio tags and
+``.lrc`` sidecars, local playback immediately gets the user's curated lyrics
+(including stripping enhanced-LRC inline ``<mm:ss.xx>`` word timestamps cleanly
+into Dynamic Island's line-synced format) with zero network latency.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any, Iterable
+
+DEFAULT_DYNAMIC_ISLAND_LYRICS_DIR = Path(
+    r"C:\ProgramData\Windhawk\Engine\ModsWritable\mod-storage\dynamic-island-for-windows\lyrics"
+)
+CACHE_REFRESH_AFTER_SEC = 30 * 24 * 3600  # refresh well ahead of Dynamic Island's 90-day TTL
+GIDEON_SOURCE_TAG = "gideon-local"
+
+_LRC_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_OFFSET_RE = re.compile(r"^\[offset\s*:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
+_LRC_META_LINE_RE = re.compile(
+    r"^\[(?:ar|ti|al|au|by|re|ve|length|copyright|id|la|tool|offset)\s*:[^\]]*\]$",
+    re.IGNORECASE,
+)
+_INLINE_WORD_TS_RE = re.compile(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
+
+
+@dataclass(frozen=True)
+class LyricsKeys:
+    duration_sec: int
+    loose: str
+    full: str
+    loose_hash: int
+    full_hash: int
+
+    @property
+    def filename(self) -> str:
+        return f"{self.loose_hash:016x}-{self.full_hash:016x}.lrc"
+
+
+@dataclass(frozen=True)
+class ParsedLyrics:
+    synced: bool
+    has_word_sync: bool
+    lines: tuple[tuple[int, str], ...]
+    source_kind: str  # "embedded" or "sidecar"
+
+    @property
+    def non_empty_count(self) -> int:
+        return sum(1 for _, text in self.lines if text.strip())
+
+    def rank(self) -> tuple[int, int, int, int]:
+        return (
+            1 if self.synced else 0,
+            1 if self.has_word_sync else 0,
+            self.non_empty_count,
+            1 if self.source_kind == "embedded" else 0,
+        )
+
+
+def resolve_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir)
+    env_dir = os.environ.get("GIDEON_DYNAMIC_ISLAND_LYRICS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return DEFAULT_DYNAMIC_ISLAND_LYRICS_DIR
+
+
+def normalize_part(text: str | None) -> str:
+    """Match Dynamic Island's LyricsCache::NormalizePart exactly."""
+    out: list[str] = []
+    pending_space = False
+    for ch in str(text or ""):
+        if ch.isspace() or ch == "|":
+            pending_space = bool(out)
+            continue
+        if pending_space:
+            out.append(" ")
+            pending_space = False
+        out.append(ch.lower())
+    return "".join(out)
+
+
+def fnv1a_64(text: str) -> int:
+    """64-bit FNV-1a over UTF-8 bytes, matching LyricsCache::Fnv1a64."""
+    h = 14695981039346656037
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def build_keys(
+    title: str,
+    artist: str,
+    album: str = "",
+    duration_sec: float | int | None = None,
+) -> LyricsKeys:
+    dur = int(float(duration_sec) + 0.5) if (duration_sec is not None and float(duration_sec) > 0) else 0
+    loose = f"{normalize_part(artist)}|{normalize_part(title)}"
+    full = f"{loose}|{normalize_part(album)}|{dur}"
+    return LyricsKeys(
+        duration_sec=dur,
+        loose=loose,
+        full=full,
+        loose_hash=fnv1a_64(loose),
+        full_hash=fnv1a_64(full),
+    )
+
+
+def _single_line(text: str) -> str:
+    return text.replace("\r", "").replace("\n", " ")
+
+
+def _clean_lyric_text(raw: str) -> str:
+    cleaned = _INLINE_WORD_TS_RE.sub("", raw)
+    cleaned = cleaned.replace("\r", "").replace("\n", " ").replace("\t", " ")
+    cleaned = re.sub(r"[ ]{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def _parse_ts_ms(minutes_s: str, seconds_s: str, frac_s: str | None) -> int:
+    mins = int(minutes_s)
+    secs = int(seconds_s)
+    if not frac_s:
+        ms = 0
+    elif len(frac_s) == 1:
+        ms = int(frac_s) * 100
+    elif len(frac_s) == 2:
+        ms = int(frac_s) * 10
+    else:
+        ms = int(frac_s[:3])
+    return mins * 60000 + secs * 1000 + ms
+
+
+def parse_lyrics_text(raw_text: str | None, *, source_kind: str = "embedded") -> ParsedLyrics | None:
+    if not raw_text:
+        return None
+    text = str(raw_text).lstrip("\ufeff")
+    if not text.strip():
+        return None
+
+    has_word_sync = bool(_INLINE_WORD_TS_RE.search(text))
+    offset_ms = 0
+    synced_entries: list[tuple[int, int, str]] = []
+    plain_lines: list[tuple[int, str]] = []
+
+    for seq, raw_line in enumerate(text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        off_match = _LRC_OFFSET_RE.match(stripped)
+        if off_match:
+            try:
+                offset_ms = int(off_match.group(1))
+            except ValueError:
+                pass
+            continue
+        if _LRC_META_LINE_RE.match(stripped):
+            continue
+
+        matches = list(_LRC_TS_RE.finditer(stripped))
+        if matches and matches[0].start() == 0:
+            # Consume consecutive leading [mm:ss.xx] tags on this line.
+            end_pos = 0
+            ts_list: list[int] = []
+            for m in matches:
+                if m.start() != end_pos:
+                    break
+                ts_list.append(_parse_ts_ms(m.group(1), m.group(2), m.group(3)))
+                end_pos = m.end()
+            if ts_list:
+                body = _clean_lyric_text(stripped[end_pos:])
+                for ts in ts_list:
+                    adjusted = max(0, ts - offset_ms)
+                    synced_entries.append((adjusted, seq, body))
+                continue
+
+        cleaned_plain = _clean_lyric_text(stripped)
+        if cleaned_plain:
+            plain_lines.append((-1, cleaned_plain))
+
+    if synced_entries:
+        synced_entries.sort(key=lambda item: (item[0], item[1]))
+        # Drop leading empty instrumental markers at t=0 and collapse consecutive empty lines.
+        normalized: list[tuple[int, str]] = []
+        for ts, _, body in synced_entries:
+            if not body:
+                if not normalized or not normalized[-1][1]:
+                    continue
+            normalized.append((ts, body))
+        if any(body for _, body in normalized):
+            return ParsedLyrics(
+                synced=True,
+                has_word_sync=has_word_sync,
+                lines=tuple(normalized),
+                source_kind=source_kind,
+            )
+
+    if plain_lines:
+        return ParsedLyrics(
+            synced=False,
+            has_word_sync=False,
+            lines=tuple(plain_lines),
+            source_kind=source_kind,
+        )
+    return None
+
+
+def _tag_first_str(tags: Any, *keys: str) -> str:
+    if not tags or not hasattr(tags, "items"):
+        return ""
+    lowered: dict[str, Any] = {}
+    for k, v in tags.items():
+        kl = str(k).casefold()
+        if kl not in lowered:
+            lowered[kl] = v
+    for wanted in keys:
+        val = lowered.get(wanted.casefold())
+        if val is None:
+            continue
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                s = _tag_value_to_str(item)
+                if s:
+                    return s
+        else:
+            s = _tag_value_to_str(val)
+            if s:
+                return s
+    return ""
+
+
+def _tag_value_to_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if hasattr(val, "text"):
+        inner = getattr(val, "text")
+        if isinstance(inner, (list, tuple)):
+            return "\n".join(str(x) for x in inner if x is not None).strip()
+        return str(inner).strip()
+    return str(val).strip()
+
+
+def _extract_embedded_lyrics(mf: Any) -> str:
+    tags = getattr(mf, "tags", None)
+    if not tags or not hasattr(tags, "items"):
+        return ""
+
+    direct = _tag_first_str(tags, "lyrics", "syncedlyrics", "unsyncedlyrics", "©lyr")
+    if direct:
+        return direct
+
+    # ID3 USLT/SYLT frames (e.g. MP3 files)
+    for k, v in tags.items():
+        kl = str(k).casefold()
+        if kl.startswith(("uslt", "lyrics")):
+            txt = _tag_value_to_str(v)
+            if txt:
+                return txt
+    return ""
+
+
+def _find_sidecar_lrc(audio_path: Path) -> Path | None:
+    for candidate in (audio_path.with_suffix(".lrc"), Path(f"{audio_path}.lrc")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def extract_track_lyrics_and_meta(
+    audio_path: Path | str,
+    fallback_meta: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], ParsedLyrics | None, float]:
+    """Read SMTC-matching metadata and best local lyrics from an audio file + sidecar."""
+    p = Path(audio_path)
+    fb = fallback_meta or {}
+    title = str(fb.get("title") or "").strip()
+    artist = str(fb.get("artist") or "").strip()
+    album = str(fb.get("album") or "").strip()
+    duration = fb.get("length_sec") or fb.get("duration")
+
+    latest_mtime = 0.0
+    try:
+        latest_mtime = max(latest_mtime, p.stat().st_mtime)
+    except OSError:
+        pass
+
+    embedded_raw = ""
+    try:
+        import mutagen
+
+        mf = mutagen.File(str(p))
+        if mf is not None:
+            tags = getattr(mf, "tags", None)
+            # Prefer the file's actual tags because mpv's win32-smtc publishes those directly.
+            t_title = _tag_first_str(tags, "title", "tit2", "©nam")
+            t_artist = _tag_first_str(tags, "artist", "tpe1", "©art")
+            t_album = _tag_first_str(tags, "album", "talb", "©alb")
+            if t_title:
+                title = t_title
+            if t_artist:
+                artist = t_artist
+            if t_album:
+                album = t_album
+            info = getattr(mf, "info", None)
+            if info is not None and getattr(info, "length", None):
+                duration = float(info.length)
+            embedded_raw = _extract_embedded_lyrics(mf)
+    except Exception:
+        pass
+
+    if not title:
+        title = re.sub(r"^\d+[\s.\-_]+", "", p.stem).strip() or p.stem
+
+    candidates: list[ParsedLyrics] = []
+    parsed_emb = parse_lyrics_text(embedded_raw, source_kind="embedded")
+    if parsed_emb is not None:
+        candidates.append(parsed_emb)
+
+    sidecar = _find_sidecar_lrc(p)
+    if sidecar is not None:
+        try:
+            latest_mtime = max(latest_mtime, sidecar.stat().st_mtime)
+            sc_raw = sidecar.read_text(encoding="utf-8", errors="replace")
+            parsed_sc = parse_lyrics_text(sc_raw, source_kind="sidecar")
+            if parsed_sc is not None:
+                candidates.append(parsed_sc)
+        except OSError:
+            pass
+
+    best = max(candidates, key=lambda c: c.rank()) if candidates else None
+    meta = {
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "duration": duration,
+        "path": str(p),
+    }
+    return meta, best, latest_mtime
+
+
+def serialize_diwlc_entry(
+    keys: LyricsKeys,
+    lyrics: ParsedLyrics,
+    *,
+    title: str,
+    artist: str,
+    saved_at: int | None = None,
+) -> str:
+    """Serialize a DIWLC 1 cache file matching Dynamic Island's SerializeEntry."""
+    ts = int(time.time()) if saved_at is None else int(saved_at)
+    lines = [
+        "DIWLC 1",
+        f"saved={ts}",
+        "status=found",
+        f"synced={'1' if lyrics.synced else '0'}",
+        f"dur={keys.duration_sec}",
+        f"lkey={keys.loose}",
+        f"fkey={keys.full}",
+        f"title={_single_line(title)}",
+        f"artist={_single_line(artist)}",
+        f"source={GIDEON_SOURCE_TAG}",
+        "---",
+    ]
+    for time_ms, text in lyrics.lines:
+        clean = _single_line(text)
+        if lyrics.synced:
+            lines.append(f"{int(time_ms)}\t{clean}")
+        else:
+            lines.append(clean)
+    return "\n".join(lines) + "\n"
+
+
+def _read_existing_header(path: Path) -> dict[str, str] | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline().rstrip("\r\n")
+            if first != "DIWLC 1":
+                return None
+            hdr: dict[str, str] = {}
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    return None
+                s = line.rstrip("\r\n")
+                if s == "---":
+                    return hdr
+                if "=" in s:
+                    k, v = s.split("=", 1)
+                    hdr[k] = v
+    except OSError:
+        return None
+    return None
+
+
+def _atomic_write_utf8_lf(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    try:
+        tmp.write_bytes(content.encode("utf-8"))
+        os.replace(tmp, target)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def purge_deezer_cache_entries(cache_dir: Path | str | None = None) -> int:
+    """Delete poisoned Dynamic Island cache entries created when mpv reported title='Deezer'."""
+    directory = resolve_cache_dir(cache_dir)
+    if not directory.is_dir():
+        return 0
+    removed = 0
+    for p in directory.glob("*.lrc"):
+        hdr = _read_existing_header(p)
+        if not hdr:
+            continue
+        lkey = hdr.get("lkey", "")
+        title = hdr.get("title", "").strip().casefold()
+        if lkey.endswith("|deezer") or title == "deezer":
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def sync_track_lyrics(
+    audio_path: Path | str,
+    *,
+    fallback_meta: dict[str, Any] | None = None,
+    cache_dir: Path | str | None = None,
+    force: bool = False,
+    now_unix: int | None = None,
+) -> dict[str, Any]:
+    """Sync one local audio track's best lyrics into Dynamic Island's disk cache."""
+    p = Path(audio_path)
+    if not p.is_file():
+        return {"status": "missing_file", "path": str(p)}
+
+    directory = resolve_cache_dir(cache_dir)
+    meta, lyrics, src_mtime = extract_track_lyrics_and_meta(p, fallback_meta=fallback_meta)
+    if lyrics is None:
+        return {"status": "no_lyrics", "path": str(p), "title": meta["title"], "artist": meta["artist"]}
+    if not meta["title"]:
+        return {"status": "missing_title", "path": str(p)}
+
+    keys = build_keys(meta["title"], meta["artist"], meta["album"], meta["duration"])
+    target = directory / keys.filename
+    now = int(time.time()) if now_unix is None else int(now_unix)
+
+    if not force and target.is_file():
+        hdr = _read_existing_header(target)
+        if hdr and hdr.get("fkey") == keys.full and hdr.get("source") == GIDEON_SOURCE_TAG:
+            try:
+                saved = int(hdr.get("saved", "0"))
+                target_mtime = target.stat().st_mtime
+                if (now - saved) < CACHE_REFRESH_AFTER_SEC and target_mtime >= src_mtime:
+                    return {
+                        "status": "up_to_date",
+                        "path": str(p),
+                        "cache_file": str(target),
+                        "synced": lyrics.synced,
+                        "source_kind": lyrics.source_kind,
+                    }
+            except (ValueError, OSError):
+                pass
+
+    # Remove stale cache entries for the same artist|title with a different album/duration hash
+    # so Dynamic Island's exact or loose lookup always picks our fresh local lyrics.
+    if directory.is_dir():
+        prefix = f"{keys.loose_hash:016x}-"
+        for existing in directory.glob(f"{prefix}*.lrc"):
+            if existing.name == target.name:
+                continue
+            ehdr = _read_existing_header(existing)
+            if ehdr and ehdr.get("lkey") == keys.loose:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
+
+    payload = serialize_diwlc_entry(
+        keys,
+        lyrics,
+        title=meta["title"],
+        artist=meta["artist"],
+        saved_at=now,
+    )
+    _atomic_write_utf8_lf(target, payload)
+    return {
+        "status": "written",
+        "path": str(p),
+        "cache_file": str(target),
+        "synced": lyrics.synced,
+        "has_word_sync": lyrics.has_word_sync,
+        "source_kind": lyrics.source_kind,
+        "line_count": len(lyrics.lines),
+    }
+
+
+def sync_tracks_lyrics(
+    tracks: Iterable[dict[str, Any] | Path | str],
+    *,
+    cache_dir: Path | str | None = None,
+    force: bool = False,
+    purge_deezer: bool = True,
+) -> dict[str, Any]:
+    """Sync a batch of local tracks into Dynamic Island's disk lyrics cache."""
+    directory = resolve_cache_dir(cache_dir)
+    purged = purge_deezer_cache_entries(directory) if purge_deezer else 0
+
+    counts = {
+        "written": 0,
+        "up_to_date": 0,
+        "no_lyrics": 0,
+        "synced_written": 0,
+        "plain_written": 0,
+        "errors": 0,
+        "purged_deezer": purged,
+    }
+    now = int(time.time())
+    for item in tracks:
+        if isinstance(item, dict):
+            raw_path = item.get("path")
+            fb = item
+        else:
+            raw_path = item
+            fb = None
+        if not raw_path:
+            continue
+        path_str = str(raw_path)
+        if path_str.startswith(("http://", "https://")):
+            continue
+        try:
+            res = sync_track_lyrics(
+                path_str,
+                fallback_meta=fb,
+                cache_dir=directory,
+                force=force,
+                now_unix=now,
+            )
+        except Exception:
+            counts["errors"] += 1
+            continue
+        st = res.get("status")
+        if st == "written":
+            counts["written"] += 1
+            if res.get("synced"):
+                counts["synced_written"] += 1
+            else:
+                counts["plain_written"] += 1
+        elif st == "up_to_date":
+            counts["up_to_date"] += 1
+        elif st == "no_lyrics":
+            counts["no_lyrics"] += 1
+        else:
+            counts["errors"] += 1
+
+    return {
+        "ok": True,
+        "cache_dir": str(directory),
+        **counts,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="lyrics_sync_win",
+        description="Sync local audio embedded lyrics and .lrc sidecars into Dynamic Island's cache.",
+    )
+    parser.add_argument("--force", action="store_true", help="overwrite existing cache files")
+    parser.add_argument("--cache-dir", default=None, help="override Dynamic Island lyrics cache directory")
+    parser.add_argument("--json", action="store_true", help="emit JSON output")
+    args = parser.parse_args(argv)
+
+    import music_win
+
+    _, tracks = music_win.load_library()
+    result = sync_tracks_lyrics(tracks, cache_dir=args.cache_dir, force=args.force, purge_deezer=True)
+    if args.json:
+        print(json.dumps(result, separators=(",", ":")))
+    else:
+        print(
+            f"Dynamic Island lyrics sync: {result['written']} written "
+            f"({result['synced_written']} synced, {result['plain_written']} plain), "
+            f"{result['up_to_date']} up-to-date, {result['no_lyrics']} without lyrics, "
+            f"{result['purged_deezer']} poisoned Deezer entries removed -> {result['cache_dir']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

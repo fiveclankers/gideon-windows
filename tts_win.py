@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import array
 import asyncio
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass, field
 import io
 import logging
@@ -16,9 +18,10 @@ import os
 from pathlib import Path
 import random
 import re
+import struct
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import wave
 import winsound
 
@@ -34,6 +37,144 @@ FISH_REF_ID = os.environ.get("FISH_REF_ID", "98655a12fa944e26b274c535e5e03842")
 FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro-free")
 WARM_WS_TTL_S = 25.0
 TTS_GAIN = float(os.environ.get("GIDEON_TTS_GAIN", "2.6"))
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute normalized RMS amplitude (0.0..1.0) for signed 16-bit LE PCM."""
+    n = len(pcm) // 2
+    if n <= 0:
+        return 0.0
+    arr = array.array("h")
+    arr.frombytes(pcm[: n * 2])
+    acc = sum(s * s for s in arr)
+    return (acc / n) ** 0.5 / 32768.0
+
+
+def audio_level_file_path() -> Path:
+    """Return the binary audio-level feed path for the 60 FPS plasma HUD/Island."""
+    env_path = os.environ.get("GIDEON_AUDIO_LEVEL_FILE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+    return base / "gideon-win" / "audio_level.bin"
+
+
+_AUDIO_K32: Any = None
+_AUDIO_LEVEL_LOCK = threading.Lock()
+_AUDIO_LEVEL_PATH: Optional[str] = None
+_AUDIO_LEVEL_HANDLE: Optional[int] = None
+_AUDIO_LEVEL_BUF = bytearray(16)
+_AUDIO_LEVEL_CBUF = (ctypes.c_ubyte * 16).from_buffer(_AUDIO_LEVEL_BUF)
+_AUDIO_LEVEL_WRITTEN = wintypes.DWORD(0)
+_AUDIO_LEVEL_WRITTEN_PTR = ctypes.byref(_AUDIO_LEVEL_WRITTEN)
+_GENERIC_READ_WRITE = 0x80000000 | 0x40000000
+_FILE_SHARE_ALL = 0x01 | 0x02 | 0x04  # READ | WRITE | DELETE
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+def _get_audio_k32() -> Any:
+    global _AUDIO_K32
+    if _AUDIO_K32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.SetFilePointerEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetFilePointerEx.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _AUDIO_K32 = k32
+    return _AUDIO_K32
+
+
+def write_audio_level(level: float, *, path: Optional[Path] = None) -> None:
+    """Write ``<dd`` (level 0..1, unix_ts) in-place to ``audio_level.bin`` (<0.02ms)."""
+    global _AUDIO_LEVEL_PATH, _AUDIO_LEVEL_HANDLE
+    target = Path(path) if path is not None else audio_level_file_path()
+    target_str = str(target)
+    clamped = max(0.0, min(1.0, float(level)))
+    ts = time.time()
+
+    with _AUDIO_LEVEL_LOCK:
+        struct.pack_into("<dd", _AUDIO_LEVEL_BUF, 0, clamped, ts)
+        if os.name != "nt":
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(target_str, os.O_RDWR | os.O_CREAT, 0o666)
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, _AUDIO_LEVEL_BUF)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            return
+
+        k32 = _get_audio_k32()
+        for attempt in range(2):
+            handle = _AUDIO_LEVEL_HANDLE
+            if handle is None or _AUDIO_LEVEL_PATH != target_str:
+                if handle is not None:
+                    try:
+                        k32.CloseHandle(handle)
+                    except Exception:
+                        pass
+                    _AUDIO_LEVEL_HANDLE = None
+                    _AUDIO_LEVEL_PATH = None
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    return
+                handle = k32.CreateFileW(
+                    target_str,
+                    _GENERIC_READ_WRITE,
+                    _FILE_SHARE_ALL,
+                    None,
+                    _OPEN_ALWAYS,
+                    _FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+                if not handle or handle == _INVALID_HANDLE:
+                    return
+                _AUDIO_LEVEL_HANDLE = handle
+                _AUDIO_LEVEL_PATH = target_str
+
+            if k32.SetFilePointerEx(handle, 0, None, 0) and k32.WriteFile(
+                handle, _AUDIO_LEVEL_CBUF, 16, _AUDIO_LEVEL_WRITTEN_PTR, None
+            ):
+                return
+
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+            _AUDIO_LEVEL_HANDLE = None
+            _AUDIO_LEVEL_PATH = None
+            if attempt == 1:
+                return
 
 
 def apply_pcm16_gain(pcm: bytes, gain: float) -> bytes:
@@ -53,6 +194,19 @@ def apply_pcm16_gain(pcm: bytes, gain: float) -> bytes:
             scaled = -32768
         arr[i] = scaled
     return arr.tobytes()
+
+
+_HUD_TAG_BEFORE_PUNCT_RE = re.compile(r"(?:\s*\[[A-Za-z][A-Za-z\s_-]{1,28}\](?!\())+(?=[.,!?;:])")
+_HUD_STAGE_TAG_RE = re.compile(r"\[[A-Za-z][A-Za-z\s_-]{1,28}\](?!\()")
+
+
+def clean_text_for_hud(text: str) -> str:
+    """Strip Fish Audio inline stage/emotion tags and collapse whitespace for HUD display."""
+    if not text:
+        return ""
+    cleaned = _HUD_TAG_BEFORE_PUNCT_RE.sub("", str(text))
+    cleaned = _HUD_STAGE_TAG_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
 
 
 def clean_text_for_tts(raw: str) -> Optional[str]:
@@ -91,14 +245,29 @@ class AckPlayer:
         self.acks_dir = acks_dir
         self.sounds_dir = sounds_dir
         self._last_pick: dict[str, Path] = {}
+        self._bags: dict[str, list[Path]] = {}
+        self._pick_lock = threading.Lock()
         self._gen_lock = threading.Lock()
         self._play_gen = 0
+        self._is_playing = False
         self._active_stream: Optional[Any] = None
 
-    def _play_wav_path(self, path: Path, *, async_play: bool = True) -> None:
+    @property
+    def is_playing(self) -> bool:
+        with self._gen_lock:
+            return bool(self._is_playing or self._active_stream is not None)
+
+    def _play_wav_path(
+        self,
+        path: Path,
+        *,
+        async_play: bool = True,
+        on_finished: Optional[Callable[[], None]] = None,
+    ) -> None:
         with self._gen_lock:
             self._play_gen += 1
             my_gen = self._play_gen
+            self._is_playing = True
             old_stream = self._active_stream
         if old_stream is not None:
             try:
@@ -125,33 +294,47 @@ class AckPlayer:
                         out.close()
                         return
                     self._active_stream = out
-                out.start()
                 try:
+                    out.start()
                     chunk_bytes = max(4096, sr * ch * 2 // 10)
                     for idx in range(0, len(pcm), chunk_bytes):
                         if my_gen != self._play_gen:
                             break
                         out.write(pcm[idx : idx + chunk_bytes])
                 finally:
-                    with self._gen_lock:
-                        if self._active_stream is out:
-                            self._active_stream = None
                     try:
                         out.stop()
-                        out.close()
                     except Exception:
                         pass
+                    try:
+                        out.close()
+                    finally:
+                        with self._gen_lock:
+                            if self._active_stream is out:
+                                self._active_stream = None
             except Exception as exc:
                 logger.debug("sounddevice ack fallback (%s): %s", path.name, exc)
+                if my_gen != self._play_gen:
+                    return
                 try:
                     winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
                 except Exception:
                     pass
 
+        def _play() -> None:
+            try:
+                _worker()
+            finally:
+                with self._gen_lock:
+                    if my_gen == self._play_gen:
+                        self._is_playing = False
+                if on_finished is not None:
+                    on_finished()
+
         if async_play:
-            threading.Thread(target=_worker, name="gideon-ack-play", daemon=True).start()
+            threading.Thread(target=_play, name="gideon-ack-play", daemon=True).start()
         else:
-            _worker()
+            _play()
 
     def play_earcon(self, sound_name: str, *, async_play: bool = True) -> None:
         path = self.sounds_dir / sound_name
@@ -159,29 +342,52 @@ class AckPlayer:
             return
         self._play_wav_path(path, async_play=async_play)
 
-    def pick_clip(self, category: str) -> Optional[Path]:
+    def _list_clips(self, category: str) -> list[Path]:
         cat_dir = self.acks_dir / category
         if not cat_dir.is_dir():
-            return None
-        clips = sorted(p for p in cat_dir.glob("*.wav") if p.is_file() and p.stat().st_size > 1024)
+            return []
+        return sorted(p for p in cat_dir.glob("*.wav") if p.is_file() and p.stat().st_size > 1024)
+
+    def has_clips(self, category: str) -> bool:
+        return bool(self._list_clips(category))
+
+    def pick_clip(self, category: str) -> Optional[Path]:
+        clips = self._list_clips(category)
         if not clips:
             return None
-        last = self._last_pick.get(category)
-        pool = [c for c in clips if c != last] if len(clips) > 1 and last in clips else clips
-        chosen = random.choice(pool)
-        self._last_pick[category] = chosen
-        return chosen
+        with self._pick_lock:
+            valid = set(clips)
+            bag = [c for c in self._bags.get(category, []) if c in valid]
+            if not bag:
+                bag = list(clips)
+                random.shuffle(bag)
+                last = self._last_pick.get(category)
+                if len(bag) > 1 and last is not None and bag[-1] == last:
+                    bag[-1], bag[0] = bag[0], bag[-1]
+            chosen = bag.pop()
+            self._bags[category] = bag
+            self._last_pick[category] = chosen
+            return chosen
 
-    def play_ack(self, category: str, *, async_play: bool = True) -> Optional[Path]:
+    def play_ack(
+        self,
+        category: str,
+        *,
+        async_play: bool = True,
+        on_finished: Optional[Callable[[], None]] = None,
+    ) -> Optional[Path]:
         clip = self.pick_clip(category)
         if clip is None:
+            if on_finished is not None:
+                on_finished()
             return None
-        self._play_wav_path(clip, async_play=async_play)
+        self._play_wav_path(clip, async_play=async_play, on_finished=on_finished)
         return clip
 
     def stop(self) -> None:
         with self._gen_lock:
             self._play_gen += 1
+            self._is_playing = False
             stream = self._active_stream
             self._active_stream = None
         if stream is not None:
@@ -203,6 +409,9 @@ class _FishStream:
     fallback_wav: Optional[bytes] = None
     error: Optional[str] = None
     received_audio: bool = False
+    created_ts: float = field(default_factory=time.monotonic)
+    ws_reused: bool = False
+    ttfa_s: Optional[float] = None
 
 
 class WinTTSPlayer:
@@ -222,6 +431,22 @@ class WinTTSPlayer:
         self._closed = False
         self._cancel_playback = False
         self._active_stream: Optional[Any] = None
+        self._out_stream_sr: int = 0
+        self._out_stream_ch: int = 0
+        self.last_speech_finished_ts: float = 0.0
+
+    def is_busy(self) -> bool:
+        """Return True while speaking, queued, synthesizing, or playing an ack clip."""
+        return bool(
+            self._is_speaking
+            or not self._queue.empty()
+            or self._current_synth_tasks
+            or self.acks.is_playing
+        )
+
+    @staticmethod
+    def _fish_ws_latency() -> str:
+        return os.environ.get("GIDEON_FISH_WS_LATENCY", "low").strip() or "low"
 
     @staticmethod
     def _api_key() -> str:
@@ -255,7 +480,7 @@ class WinTTSPlayer:
             task = asyncio.create_task(self._queued_synthesis(text))
             self._current_synth_tasks.add(task)
             task.add_done_callback(lambda t: self._current_synth_tasks.discard(t))
-            self._queue.put_nowait(task)
+            self._queue.put_nowait((text, task))
 
     def speak(self, text: str) -> None:
         self.queue_sentence(text)
@@ -267,26 +492,56 @@ class WinTTSPlayer:
                 return
             await asyncio.sleep(0.05)
 
-    def abort_active_speech(self) -> None:
-        """Synchronously abort live Fish TTS playback without stopping an ack clip."""
-        self._cancel_playback = True
+    def _ensure_output_stream(self, sd: Any, samplerate: int = 44100, channels: int = 1) -> Any:
         stream = self._active_stream
         if stream is not None:
+            if self._out_stream_sr == samplerate and self._out_stream_ch == channels:
+                return stream
+            self._close_output_stream(abort=False)
+        out_stream = sd.RawOutputStream(samplerate=samplerate, channels=channels, dtype="int16")
+        out_stream.start()
+        self._active_stream = out_stream
+        self._out_stream_sr = samplerate
+        self._out_stream_ch = channels
+        return out_stream
+
+    def _close_output_stream(self, *, abort: bool = False) -> None:
+        stream = self._active_stream
+        self._active_stream = None
+        self._out_stream_sr = 0
+        self._out_stream_ch = 0
+        if stream is not None:
             try:
-                stream.abort()
+                if abort:
+                    stream.abort()
+                else:
+                    stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
             except Exception:
                 pass
 
-    async def interrupt(self, *, stop_acks: bool = True) -> None:
+    def abort_active_speech(self) -> None:
+        """Synchronously abort live Fish TTS playback without stopping an ack clip."""
         self._cancel_playback = True
-        if stop_acks:
-            self.acks.stop()
+        write_audio_level(0.0)
         stream = self._active_stream
         if stream is not None:
             try:
                 stream.abort()
             except Exception:
                 pass
+            if not self._is_speaking:
+                self._close_output_stream(abort=True)
+
+    async def interrupt(self, *, stop_acks: bool = True) -> None:
+        was_speaking = self._is_speaking
+        self._cancel_playback = True
+        if stop_acks:
+            self.acks.stop()
+        self._close_output_stream(abort=True)
         for t in list(self._current_synth_tasks):
             t.cancel()
         if self._current_synth_tasks:
@@ -296,10 +551,16 @@ class WinTTSPlayer:
             item = self._queue.get_nowait()
             if isinstance(item, _FishStream) and item.task and not item.task.done():
                 item.task.cancel()
+            elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], asyncio.Task) and not item[1].done():
+                item[1].cancel()
             elif isinstance(item, asyncio.Task) and not item.done():
                 item.cancel()
             self._queue.task_done()
         self._is_speaking = False
+        write_audio_level(0.0)
+        if was_speaking:
+            self.last_speech_finished_ts = time.monotonic()
+        self.bus.set_state("idle")
 
     async def close(self) -> None:
         self._closed = True
@@ -308,6 +569,7 @@ class WinTTSPlayer:
             self._worker_task.cancel()
             await asyncio.gather(self._worker_task, return_exceptions=True)
         self._worker_task = None
+        self._close_output_stream(abort=True)
         if self._warm_ws is not None:
             await self._close_ws_quiet(self._warm_ws)
             self._warm_ws = None
@@ -419,13 +681,13 @@ class WinTTSPlayer:
                 except Exception:
                     pass
 
-    async def _ws_session(self, ws: Any, stream: _FishStream, msgpack: Any) -> tuple[bool, bool]:
+    async def _ws_session(self, ws: Any, stream: _FishStream, msgpack: Any, *, t_start: float) -> tuple[bool, bool]:
         start_req = {
             "text": "",
             "reference_id": FISH_REF_ID,
             "format": "pcm",
             "sample_rate": 44100,
-            "latency": "balanced",
+            "latency": self._fish_ws_latency(),
             "temperature": 0.7,
             "top_p": 0.7,
             "chunk_length": 100,
@@ -459,6 +721,14 @@ class WinTTSPlayer:
                 else:
                     odd_byte = b""
                 if combined:
+                    if not received_audio:
+                        stream.ttfa_s = time.monotonic() - t_start
+                        logger.info(
+                            "Fish WS audio ready: tts_ttfa_s=%.3f ws_reused=%s chars=%d",
+                            stream.ttfa_s,
+                            stream.ws_reused,
+                            len(stream.text),
+                        )
                     received_audio = True
                     stream.received_audio = True
                     await stream.chunk_queue.put(combined)
@@ -477,6 +747,7 @@ class WinTTSPlayer:
         ws = None
         cm = None
         reused = False
+        t_start = time.monotonic()
         try:
             import msgpack
             import websockets
@@ -487,8 +758,9 @@ class WinTTSPlayer:
             else:
                 cm = websockets.connect(FISH_WS_URL, additional_headers=headers, open_timeout=8, close_timeout=2)
                 ws = await cm.__aenter__()
+            stream.ws_reused = reused
             try:
-                finished, _ = await self._ws_session(ws, stream, msgpack)
+                finished, _ = await self._ws_session(ws, stream, msgpack, t_start=t_start)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -499,7 +771,8 @@ class WinTTSPlayer:
                 cm = websockets.connect(FISH_WS_URL, additional_headers=headers, open_timeout=8, close_timeout=2)
                 ws = await cm.__aenter__()
                 reused = False
-                finished, _ = await self._ws_session(ws, stream, msgpack)
+                stream.ws_reused = False
+                finished, _ = await self._ws_session(ws, stream, msgpack, t_start=t_start)
         except asyncio.CancelledError:
             was_cancelled = True
             raise
@@ -525,63 +798,89 @@ class WinTTSPlayer:
                     stream.chunk_queue.get_nowait()
             await stream.chunk_queue.put(None)
 
-    async def _playback_loop(self) -> None:
-        while not self._closed:
-            item = await self._queue.get()
+    def _bus_set_speaking(self, hud_line: str = "") -> None:
+        if hud_line:
             try:
-                if isinstance(item, _FishStream):
-                    await self._play_ws_stream(item)
-                elif isinstance(item, asyncio.Task):
-                    wav_bytes = await item
-                    if wav_bytes:
-                        await self._play_wav_bytes(wav_bytes)
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.error("TTS playback error: %s", exc)
-            finally:
-                self._queue.task_done()
+                self.bus.set_state("speaking", reply=hud_line)
+                return
+            except TypeError:
+                pass
+        self.bus.set_state("speaking")
+
+    async def _playback_loop(self) -> None:
+        try:
+            while not self._closed:
+                item = await self._queue.get()
+                try:
+                    if isinstance(item, _FishStream):
+                        await self._play_ws_stream(item)
+                    elif isinstance(item, tuple) and len(item) == 2:
+                        sentence_text, task = item
+                        wav_bytes = await task
+                        if wav_bytes:
+                            await self._play_wav_bytes(wav_bytes, text=sentence_text)
+                    elif isinstance(item, asyncio.Task):
+                        wav_bytes = await item
+                        if wav_bytes:
+                            await self._play_wav_bytes(wav_bytes)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.error("TTS playback error: %s", exc)
+                    self._close_output_stream(abort=True)
+                finally:
+                    self._queue.task_done()
+                    if self._queue.empty() or self._cancel_playback:
+                        self._close_output_stream(abort=self._cancel_playback)
+                        self._is_speaking = False
+                        write_audio_level(0.0)
+                        self.bus.set_state("idle")
+        finally:
+            self._close_output_stream(abort=True)
+            self._is_speaking = False
+            write_audio_level(0.0)
 
     async def _play_ws_stream(self, stream: _FishStream) -> None:
         first_chunk = await stream.chunk_queue.get()
         if first_chunk is None:
             if stream.fallback_wav:
-                await self._play_wav_bytes(stream.fallback_wav)
+                await self._play_wav_bytes(stream.fallback_wav, text=stream.text)
             return
 
         import sounddevice as sd
 
         self.acks.stop()
         self._is_speaking = True
-        self.bus.set_state("speaking")
+        self._bus_set_speaking(clean_text_for_hud(stream.text))
         loop = asyncio.get_running_loop()
-        out_stream = sd.RawOutputStream(samplerate=44100, channels=1, dtype="int16")
-        self._active_stream = out_stream
+        out_stream = self._ensure_output_stream(sd, samplerate=44100, channels=1)
 
         def _write_pcm(pcm: bytes) -> None:
             if not self._cancel_playback:
-                out_stream.write(apply_pcm16_gain(pcm, TTS_GAIN))
+                boosted = apply_pcm16_gain(pcm, TTS_GAIN)
+                write_audio_level(min(1.0, pcm16_rms(boosted) / 0.12))
+                out_stream.write(boosted)
 
         try:
-            out_stream.start()
             await loop.run_in_executor(None, _write_pcm, first_chunk)
             while True:
                 chunk = await stream.chunk_queue.get()
                 if chunk is None or self._cancel_playback:
                     break
                 await loop.run_in_executor(None, _write_pcm, chunk)
+        except Exception:
+            self._close_output_stream(abort=True)
+            raise
         finally:
-            self._active_stream = None
-            try:
-                out_stream.stop()
-                out_stream.close()
-            except Exception:
-                pass
+            write_audio_level(0.0)
+            self.last_speech_finished_ts = time.monotonic()
             self._is_speaking = False
-            if self._queue.empty():
-                self.bus.set_state("idle")
+            if self._worker_task is None or self._worker_task.done():
+                self._close_output_stream(abort=self._cancel_playback)
+                if self._queue.empty():
+                    self.bus.set_state("idle")
 
-    async def _play_wav_bytes(self, wav_bytes: bytes) -> None:
+    async def _play_wav_bytes(self, wav_bytes: bytes, *, text: str = "") -> None:
         import sounddevice as sd
 
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -592,28 +891,29 @@ class WinTTSPlayer:
 
         self.acks.stop()
         self._is_speaking = True
-        self.bus.set_state("speaking")
+        self._bus_set_speaking(clean_text_for_hud(text))
         loop = asyncio.get_running_loop()
-        out_stream = sd.RawOutputStream(samplerate=sr, channels=ch, dtype="int16")
-        self._active_stream = out_stream
+        out_stream = self._ensure_output_stream(sd, samplerate=sr, channels=ch)
 
         def _play_sync() -> None:
             chunk_size = sr * ch * 2 // 10  # 100ms blocks for instant interrupt
             for idx in range(0, len(pcm), chunk_size):
                 if self._cancel_playback:
                     break
-                out_stream.write(pcm[idx : idx + chunk_size])
+                chunk = pcm[idx : idx + chunk_size]
+                write_audio_level(min(1.0, pcm16_rms(chunk) / 0.12))
+                out_stream.write(chunk)
 
         try:
-            out_stream.start()
             await loop.run_in_executor(None, _play_sync)
+        except Exception:
+            self._close_output_stream(abort=True)
+            raise
         finally:
-            self._active_stream = None
-            try:
-                out_stream.stop()
-                out_stream.close()
-            except Exception:
-                pass
+            write_audio_level(0.0)
+            self.last_speech_finished_ts = time.monotonic()
             self._is_speaking = False
-            if self._queue.empty():
-                self.bus.set_state("idle")
+            if self._worker_task is None or self._worker_task.done():
+                self._close_output_stream(abort=self._cancel_playback)
+                if self._queue.empty():
+                    self.bus.set_state("idle")

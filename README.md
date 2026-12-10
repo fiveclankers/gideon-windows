@@ -72,6 +72,21 @@ The daemon starts its local HUD at <http://127.0.0.1:8790/>. For a preconfigured
 - `GIDEON_HEADPHONES_SINK` and `GIDEON_SPEAKERS_SINK` can set the sink names used by audio-output switching.
 - The standalone visualizer reads optional `ai-visualizer/ai-visualizer.json`; see [`ai-visualizer/ai-visualizer.json.example`](ai-visualizer/ai-visualizer.json.example). Its `port` and `bus_dir` settings apply to that server, not the embedded daemon server.
 
+### Windows voice diagnostics
+
+Run `.\manage_gideon.ps1 -Action logs` to see the last five recorded turns with transcripts, speech-to-text latency, routing and fallback details, and replies or outcomes. Gideon keeps the last 50 turn records locally under `%LOCALAPPDATA%\gideon-win\logs`.
+
+Hydrogen has 5.5 seconds across all attempts to produce visible reply text before Gideon falls back to Codex. The Hydrogen stream can run for up to 25 seconds overall. These budgets are set by `GIDEON_HYDROGEN_INITIAL_TIMEOUT_S` and `GIDEON_HYDROGEN_STREAM_TIMEOUT_S`, respectively.
+
+### Last.fm Scrobbling (Windows, opt-in)
+
+`lastfm_win.py` provides an opt-in Last.fm scrobbler scoped strictly to Gideon's dedicated `mpv` named pipe (`\\.\pipe\gideon-mpv`). It runs in background threads outside the voice and playback path and makes zero outbound network calls until opted in with credentials.
+
+- **Scrobble rules:** Only submits tracks with a real artist and title and duration greater than 30 seconds, once per play after actual listening reaches half the track duration or 4 minutes (whichever comes first). Pauses and seeks/skips do not count toward listening time.
+- **Credential setup:** Create a Last.fm API application and add `GIDEON_LASTFM_API_KEY` and `GIDEON_LASTFM_API_SECRET` to `~/.config/gideon/gideon.env` (or the environment).
+- **Authorize via desktop auth:** Run `.venv\Scripts\python.exe lastfm_win.py auth` to open the Last.fm approval page in your browser and store your session key in `%LOCALAPPDATA%\gideon-win\lastfm_session.json` (with scrobbling enabled).
+- **Toggle or inspect:** Use `lastfm_win.py status`, `lastfm_win.py enable`, `lastfm_win.py disable`, or `lastfm_win.py logout` with the same Python interpreter. A saved `disable` setting or `GIDEON_LASTFM_ENABLED=0` takes precedence. Gideon reads changes at daemon startup. With an existing session key, you can supply `GIDEON_LASTFM_SESSION_KEY` alongside `GIDEON_LASTFM_ENABLED=1`.
+
 ## Usage
 
 With the daemon running, say "Hey Jarvis" to start a hands-free turn, hold Space in the browser HUD while speaking, or submit a prompt through the HUD. If you launched Gideon in an interactive terminal, you can also type prompts there; enter `interrupt` to stop the active turn. A systemd-managed daemon does not provide that interactive terminal input.
@@ -108,6 +123,7 @@ The integrated HUD is served by `gideon.py` at `http://127.0.0.1:8790/`; it also
 | Path | Purpose |
 | --- | --- |
 | `gideon.py` | Daemon entry point, voice pipeline, engines, signal bus, and embedded HTTP HUD. |
+| `lastfm_win.py` | Opt-in Last.fm desktop auth and scrobbler for Gideon's Windows `mpv` named pipe. |
 | `reflex_router.py` | Fast deterministic command parser and action dispatcher. |
 | `gideon_handler.py`, `gideon_shared.py`, `handlers_*.py` | Intent handler table, shared command/result helpers, and system, Omarchy, and study handlers. |
 | `intents_schema.json` | Intent and slot definitions for the handler system. |

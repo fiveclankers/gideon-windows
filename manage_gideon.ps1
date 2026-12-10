@@ -4,7 +4,7 @@
     Can be run interactively via Desktop\GIDEON.bat or with -Action <status|start|silent|stop|restart|verbose|console|logs|install-startup>.
 #>
 param(
-    [ValidateSet('menu', 'status', 'start', 'silent', 'stop', 'restart', 'verbose', 'console', 'logs', 'install-startup')]
+    [ValidateSet('menu', 'status', 'start', 'silent', 'stop', 'stop-all', 'restart', 'verbose', 'console', 'logs', 'install-startup')]
     [string]$Action = 'menu'
 )
 
@@ -15,9 +15,11 @@ $Py = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 $MainScript = Join-Path $RepoRoot 'gideon_win.py'
 $RuntimeDir = Join-Path $env:LOCALAPPDATA 'gideon-win'
 $PidFile = Join-Path $RuntimeDir 'runtime.pid.json'
+$StateFile = Join-Path $RuntimeDir 'state.json'
 $MpvPidFile = Join-Path $RuntimeDir 'music\music-mpv.pid'
 $StopSignalFile = Join-Path $RuntimeDir 'stop.signal'
 $LogFile = Join-Path $RuntimeDir 'logs\gideon_win.log'
+$TurnsFile = Join-Path $RuntimeDir 'logs\turns.jsonl'
 $InstallTaskScript = Join-Path $RepoRoot 'install_startup_task.ps1'
 
 function Get-GideonProcesses {
@@ -50,21 +52,7 @@ function Get-GideonProcesses {
 
     $rootPids = New-Object 'System.Collections.Generic.HashSet[int]'
 
-    # 1. Explicit CommandLine matches (unelevated or same-privilege processes)
-    foreach ($p in $all) {
-        $pidInt = [int]$p.ProcessId
-        $cmd = [string]($p.CommandLine)
-        if ($p.Name -match '^pythonw?\.exe$' -and $cmd -match 'gideon_win\.py') {
-            [void]$rootPids.Add($pidInt)
-            Add-ResultPid $pidInt 'Gideon Daemon' $p.Name
-        } elseif ($p.Name -match '^mpv\.(exe|com)$' -and $cmd -match 'gideon-mpv') {
-            Add-ResultPid $pidInt 'mpv Music Player' $p.Name
-        } elseif ($p.Name -eq 'agy.exe' -and $cmd -match '--input-format' -and $cmd -match 'stream-json') {
-            Add-ResultPid $pidInt 'Antigravity CLI (headless)' $p.Name
-        }
-    }
-
-    # 2. runtime.pid.json (works even when GideonWindows is elevated and GIDEON.bat is unelevated)
+    # 1. runtime.pid.json first (authoritative across elevation boundary)
     if (Test-Path $PidFile) {
         try {
             $meta = Get-Content -Path $PidFile -Raw | ConvertFrom-Json
@@ -75,6 +63,12 @@ function Get-GideonProcesses {
                         [void]$rootPids.Add([int]$candPid)
                         Add-ResultPid ([int]$candPid) 'Gideon Daemon' "$($gp.ProcessName).exe"
                     }
+                }
+            }
+            if ($meta.hud_pid) {
+                $hp = Get-Process -Id ([int]$meta.hud_pid) -ErrorAction SilentlyContinue
+                if ($hp -and $hp.ProcessName -match '^pythonw?$') {
+                    Add-ResultPid ([int]$meta.hud_pid) 'Gideon HUD' "$($hp.ProcessName).exe"
                 }
             }
             if ($meta.codex_pid) {
@@ -92,42 +86,34 @@ function Get-GideonProcesses {
         } catch {}
     }
 
-    # 3. Legacy/early-boot fallback: if GideonWindows task is Running and no Gideon Daemon was matched yet
-    $task = Get-ScheduledTask -TaskName 'GideonWindows' -ErrorAction SilentlyContinue
-    if ($task -and $task.State -eq 'Running' -and $rootPids.Count -eq 0) {
-        $earliestStart = $null
-        foreach ($p in $all) {
-            if ($p.Name -match '^pythonw?\.exe$' -and [string]::IsNullOrEmpty($p.CommandLine)) {
-                $pidInt = [int]$p.ProcessId
-                $gp = Get-Process -Id $pidInt -ErrorAction SilentlyContinue
-                if ($gp) {
-                    [void]$rootPids.Add($pidInt)
-                    Add-ResultPid $pidInt 'Gideon Daemon' $p.Name
-                    try {
-                        $st = $gp.StartTime
-                        if ($null -eq $earliestStart -or $st -lt $earliestStart) {
-                            $earliestStart = $st
-                        }
-                    } catch {}
+    # 2. Explicit CommandLine matches (unelevated or same-privilege processes)
+    foreach ($p in $all) {
+        $pidInt = [int]$p.ProcessId
+        $cmd = [string]($p.CommandLine)
+        if ($p.Name -match '^pythonw?\.exe$' -and $cmd -match 'gideon_win\.py') {
+            [void]$rootPids.Add($pidInt)
+            Add-ResultPid $pidInt 'Gideon Daemon' $p.Name
+        } elseif ($p.Name -match '^pythonw?\.exe$' -and $cmd -match 'hud_win\.py') {
+            Add-ResultPid $pidInt 'Gideon HUD' $p.Name
+        } elseif ($p.Name -match '^mpv\.(exe|com)$' -and $cmd -match 'gideon-mpv') {
+            Add-ResultPid $pidInt 'mpv Music Player' $p.Name
+        } elseif ($p.Name -eq 'agy.exe' -and $cmd -match '--input-format' -and $cmd -match 'stream-json') {
+            Add-ResultPid $pidInt 'Antigravity CLI (headless)' $p.Name
+        }
+    }
+
+    # 3. state.json PID fallback (only if runtime.pid.json was absent; never blindly label unrelated pythonw.exe!)
+    if ($rootPids.Count -eq 0 -and (Test-Path $StateFile)) {
+        try {
+            $stateMeta = Get-Content -Path $StateFile -Raw | ConvertFrom-Json
+            if ($stateMeta.pid) {
+                $sp = Get-Process -Id ([int]$stateMeta.pid) -ErrorAction SilentlyContinue
+                if ($sp -and $sp.ProcessName -match '^pythonw?$') {
+                    [void]$rootPids.Add([int]$stateMeta.pid)
+                    Add-ResultPid ([int]$stateMeta.pid) 'Gideon Daemon' "$($sp.ProcessName).exe"
                 }
             }
-        }
-        foreach ($p in $all) {
-            if ($p.Name -eq 'codex.exe' -and [string]::IsNullOrEmpty($p.CommandLine)) {
-                $gp = Get-Process -Id ([int]$p.ProcessId) -ErrorAction SilentlyContinue
-                if ($gp) {
-                    $include = $true
-                    try {
-                        if ($null -ne $earliestStart -and $gp.StartTime -lt $earliestStart) {
-                            $include = $false
-                        }
-                    } catch {}
-                    if ($include) {
-                        Add-ResultPid ([int]$p.ProcessId) 'Codex Engine' $p.Name
-                    }
-                }
-            }
-        }
+        } catch {}
     }
 
     # 4. Walk descendant tree ONLY for explicit Gideon-owned worker binaries (never GUI/user apps!)
@@ -142,8 +128,8 @@ function Get-GideonProcesses {
             $pidInt = [int]$p.ProcessId
             $ppidInt = [int]$p.ParentProcessId
             if (-not $descendantPids.Contains($pidInt) -and $descendantPids.Contains($ppidInt)) {
-                # Only traverse through cmd/node wrappers or known Gideon engine binaries
-                if ($p.Name -match '^(codex\.exe|codex-code-mode-host\.exe|agy\.exe|whisper-cli\.exe|node\.exe|cmd\.exe)$') {
+                # Only traverse through cmd/node wrappers or known Gideon engine/HUD binaries
+                if ($p.Name -match '^(codex\.exe|codex-code-mode-host\.exe|agy\.exe|whisper-cli\.exe|node\.exe|cmd\.exe|pythonw?\.exe)$') {
                     [void]$descendantPids.Add($pidInt)
                     $changed = $true
                 }
@@ -160,6 +146,8 @@ function Get-GideonProcesses {
             Add-ResultPid $pidInt 'Whisper STT' $p.Name
         } elseif ($p.Name -eq 'agy.exe' -and ($cmd -match '--input-format' -or [string]::IsNullOrEmpty($cmd))) {
             Add-ResultPid $pidInt 'Antigravity CLI (headless)' $p.Name
+        } elseif ($p.Name -match '^pythonw?\.exe$' -and ($cmd -match 'hud_win\.py' -or ([string]::IsNullOrEmpty($cmd) -and $rootPids.Contains([int]$p.ParentProcessId)))) {
+            Add-ResultPid $pidInt 'Gideon HUD' $p.Name
         }
     }
 
@@ -263,8 +251,7 @@ function Stop-Gideon {
     Start-Sleep -Milliseconds 300
     $stillLeft = @(Get-GideonProcesses)
     if ($stillLeft.Count -gt 0) {
-        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        if (-not $isAdmin) {
+        if (-not (Test-IsAdmin)) {
             Write-Host 'Elevated Gideon process detected; requesting UAC to stop it cleanly...' -ForegroundColor Yellow
             $cmds = @()
             foreach ($p in $stillLeft) {
@@ -288,6 +275,104 @@ function Stop-Gideon {
         Write-Host 'All Gideon processes (including mpv / Codex / headless agy) stopped cleanly.' -ForegroundColor Green
     } else {
         Write-Host "Warning: some processes could not be stopped: $(($final.ProcessId) -join ', ')" -ForegroundColor Red
+    }
+}
+
+function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Stop-SessionApp {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProcessName,
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [Parameter(Mandatory = $true)][string]$DisplayName
+    )
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $appProcesses = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object {
+        $_.SessionId -eq $sessionId -and $_.Path -like "$InstallDir\*"
+    })
+    if ($appProcesses.Count -eq 0) { return }
+
+    try {
+        Stop-Process -InputObject $appProcesses -Force -ErrorAction Stop
+        Write-Host "$DisplayName stopped." -ForegroundColor Green
+    } catch {
+        Write-Warning "Could not stop every $DisplayName process: $($_.Exception.Message)"
+    }
+}
+
+function Stop-EgoLite {
+    $egoInstallPath = Join-Path $env:ProgramFiles 'Citro Labs\ego lite\Application'
+    Stop-SessionApp -ProcessName 'ego' -InstallDir $egoInstallPath -DisplayName 'Ego (lite)'
+}
+
+function Stop-FluxLauncher {
+    $fluxInstallPath = Join-Path $env:LOCALAPPDATA 'Programs\Flux Launcher'
+    Stop-SessionApp -ProcessName 'flux-launcher' -InstallDir $fluxInstallPath -DisplayName 'Flux Launcher'
+}
+
+function Stop-Everything {
+    $everythingDir = Join-Path $env:ProgramFiles 'Everything'
+    $everythingExe = Join-Path $everythingDir 'Everything.exe'
+    $sessionId = (Get-Process -Id $PID).SessionId
+
+    $getTargets = {
+        @(Get-Process -Name 'Everything' -ErrorAction SilentlyContinue | Where-Object {
+            $_.SessionId -eq $sessionId -and ([string]::IsNullOrEmpty($_.Path) -or $_.Path -like "$everythingDir\*")
+        })
+    }
+
+    $procs = & $getTargets
+    if ($procs.Count -eq 0) { return }
+
+    if (Test-Path -LiteralPath $everythingExe) {
+        try {
+            & $everythingExe -exit 2>&1 | Out-Null
+            Start-Sleep -Milliseconds 400
+        } catch {}
+    }
+
+    $procs = & $getTargets
+    if ($procs.Count -gt 0) {
+        foreach ($p in $procs) {
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Start-Sleep -Milliseconds 250
+        $procs = & $getTargets
+    }
+
+    if ($procs.Count -gt 0 -and -not (Test-IsAdmin)) {
+        Write-Host 'Elevated Everything process detected; requesting UAC to stop it...' -ForegroundColor Yellow
+        $pids = ($procs | ForEach-Object { "& taskkill.exe /PID $($_.Id) /F 2>&1 | Out-Null" }) -join '; '
+        $elevatedCmd = if (Test-Path -LiteralPath $everythingExe) {
+            "& `"$everythingExe`" -exit 2>&1 | Out-Null; Start-Sleep -Milliseconds 300; $pids"
+        } else {
+            $pids
+        }
+        try {
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$elevatedCmd`""
+            Start-Sleep -Milliseconds 300
+        } catch {
+            Write-Warning "Could not elevate to stop Everything: $($_.Exception.Message)"
+        }
+        $procs = & $getTargets
+    }
+
+    if ($procs.Count -eq 0) {
+        Write-Host 'Everything stopped.' -ForegroundColor Green
+    } else {
+        Write-Warning "Could not stop every Everything process (PID(s): $(($procs.Id) -join ', '))."
+    }
+}
+
+function Stop-AllApps {
+    try {
+        Stop-Gideon
+    } finally {
+        Stop-EgoLite
+        Stop-FluxLauncher
+        Stop-Everything
     }
 }
 
@@ -331,7 +416,9 @@ function Start-Gideon {
             }
             Write-Host 'Warning: GideonWindows task started, but Gideon Daemon PID has not registered yet.' -ForegroundColor Yellow
             return
-        } catch {}
+        } catch {
+            Write-Warning "Start-ScheduledTask 'GideonWindows' failed ($($_.Exception.Message)); falling back to unelevated launch. Note: Push-to-Talk hotkeys will not work inside Administrator-elevated games."
+        }
     }
 
     $exe = if (Test-Path $PyW) { $PyW } else { $Py }
@@ -363,19 +450,101 @@ function Start-GideonVerbose {
     & $Py $MainScript --cli
 }
 
+function Format-TurnRecord {
+    param(
+        [Parameter(Mandatory = $true)]$Turn,
+        [int]$Index = 1,
+        [int]$Total = 1
+    )
+    $ts = if ($Turn.timestamp) { $Turn.timestamp } else { 'unknown-time' }
+    $src = if ($Turn.source) { $Turn.source } else { 'unknown' }
+    Write-Host "[$Index/$Total] $ts [$src]" -ForegroundColor Green
+
+    $transcript = if ($Turn.transcript) { $Turn.transcript } else { '(none)' }
+    Write-Host "  Transcript : $transcript"
+
+    if ($null -ne $Turn.stt_duration_s) {
+        Write-Host "  STT        : $($Turn.stt_duration_s)s"
+    } else {
+        Write-Host "  STT        : n/a"
+    }
+
+    $handledBy = if ($Turn.handled_by) { $Turn.handled_by } else { 'unknown' }
+    $intent = if ($Turn.intent) { $Turn.intent } else { 'unknown' }
+    $confStr = if ($null -ne $Turn.confidence) { " (conf=$($Turn.confidence))" } else { '' }
+    Write-Host "  Route      : $handledBy / $intent$confStr"
+
+    $reqB = if ($Turn.requested_backend) { $Turn.requested_backend } else { 'n/a' }
+    $actB = if ($Turn.actual_backend) { $Turn.actual_backend } else { 'n/a' }
+    $backendParts = @("requested=$reqB -> actual=$actB")
+    if ($Turn.fallback_reason) { $backendParts += "fallback=$($Turn.fallback_reason)" }
+    if ($Turn.thinking_level) { $backendParts += "thinking=$($Turn.thinking_level)" }
+    if ($null -ne $Turn.use_search) { $backendParts += "search=$($Turn.use_search)" }
+    if ($null -ne $Turn.attempts) { $backendParts += "attempts=$($Turn.attempts)" }
+    if ($null -ne $Turn.first_token_s) { $backendParts += "first token=$($Turn.first_token_s)s" }
+    Write-Host "  Backend    : $($backendParts -join ' | ')"
+
+    $elapsedStr = if ($null -ne $Turn.elapsed_s) { "$($Turn.elapsed_s)s" } else { 'n/a' }
+    $outcome = if ($Turn.outcome) { $Turn.outcome } else { 'unknown' }
+    Write-Host "  Outcome    : $outcome (elapsed=$elapsedStr)"
+
+    if ($Turn.execution_status) {
+        Write-Host "  Status     : $($Turn.execution_status)"
+    }
+    if ($Turn.reply) {
+        Write-Host "  Reply      : $($Turn.reply)"
+    }
+    Write-Host ''
+}
+
 function Show-Logs {
-    if (-not (Test-Path $LogFile)) {
-        Write-Host "No log file yet at $LogFile" -ForegroundColor Yellow
+    Write-Host ''
+    $parsedTurns = @()
+    if (Test-Path $TurnsFile) {
+        $rawLines = @(Get-Content -Path $TurnsFile -Encoding UTF8 -ErrorAction SilentlyContinue)
+        foreach ($ln in $rawLines) {
+            $trimmed = $ln.Trim()
+            if (-not $trimmed) { continue }
+            try {
+                $obj = $trimmed | ConvertFrom-Json
+                if ($obj) { $parsedTurns += $obj }
+            } catch {}
+        }
+    }
+
+    if ($parsedTurns.Count -gt 0) {
+        $recent = @($parsedTurns | Select-Object -Last 5)
+        Write-Host "=== Last $($recent.Count) Turn(s) ($TurnsFile) ===" -ForegroundColor Cyan
+        Write-Host ''
+        for ($i = 0; $i -lt $recent.Count; $i++) {
+            Format-TurnRecord -Turn $recent[$i] -Index ($i + 1) -Total $recent.Count
+        }
+        if (Test-Path $LogFile) {
+            Write-Host "=== Recent Daemon Log Tail (last 15 lines of $LogFile) ===" -ForegroundColor DarkCyan
+            Get-Content -LiteralPath $LogFile -Tail 15 -Encoding UTF8
+            Write-Host ''
+        }
         return
     }
+
+    $incidentLog = Join-Path $RuntimeDir 'logs\recent-voice-incident.txt'
+    if (Test-Path -LiteralPath $incidentLog) {
+        Get-Content -LiteralPath $incidentLog -Encoding UTF8
+        return
+    }
+
+    if (-not (Test-Path $LogFile)) {
+        Write-Host "No turn records or log file yet under $(Join-Path $RuntimeDir 'logs')" -ForegroundColor Yellow
+        return
+    }
+
     Write-Host "=== Last 40 lines of $LogFile ===" -ForegroundColor Cyan
-    Get-Content -Path $LogFile -Tail 40
+    Get-Content -LiteralPath $LogFile -Tail 40 -Encoding UTF8
     Write-Host ''
 }
 
 function Install-StartupTask {
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($isAdmin) {
+    if (Test-IsAdmin) {
         & $InstallTaskScript
     } else {
         Write-Host 'Requesting Administrator prompt (UAC) to register elevated logon task...' -ForegroundColor Cyan
@@ -388,6 +557,7 @@ switch ($Action) {
     'start'           { Start-Gideon; exit 0 }
     'silent'          { Start-Gideon; exit 0 }
     'stop'            { Stop-Gideon; exit 0 }
+    'stop-all'        { Stop-AllApps; exit 0 }
     'restart'         { Start-Gideon; exit 0 }
     'verbose'         { Start-GideonVerbose; exit 0 }
     'console'         { Start-GideonVerbose; exit 0 }
@@ -400,7 +570,7 @@ while ($true) {
     Write-Host '  [1] Refresh Status'
     Write-Host '  [2] Start Classic Silent Mode (Single-Instance Clean Launch)'
     Write-Host '  [3] Full Restart (Silent Background)'
-    Write-Host '  [4] Stop Everything (Gideon + mpv + Codex + agy CLI)'
+    Write-Host '  [4] Stop Everything (Gideon + mpv + Codex + agy CLI + Ego + Flux + Everything)'
     Write-Host '  [5] Launch Verbose Mode (Live Console + --cli)'
     Write-Host '  [6] View Recent Logs'
     Write-Host '  [7] Register Silent Startup Task (Admin UAC)'
@@ -411,7 +581,10 @@ while ($true) {
         '1' { continue }
         '2' { Start-Gideon; Start-Sleep -Seconds 1 }
         '3' { Start-Gideon; Start-Sleep -Seconds 1 }
-        '4' { Stop-Gideon; Start-Sleep -Seconds 1 }
+        '4' {
+            Stop-AllApps
+            Start-Sleep -Seconds 1
+        }
         '5' { Start-GideonVerbose }
         '6' { Show-Logs; Read-Host 'Press Enter to continue' | Out-Null }
         '7' { Install-StartupTask; Start-Sleep -Seconds 1 }

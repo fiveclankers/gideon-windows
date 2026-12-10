@@ -28,15 +28,19 @@
     "risk": "low"
   },
   "screen_context": {
-    "description": "Look at or capture the current screen, window, or visible error to explain or troubleshoot it",
+    "description": "Look at or capture visible content on the current monitor, window, or UI error (ONLY for what is visibly on screen, NOT for checking whether background or headless apps like mpv are running or closed)",
     "risk": "low"
   },
   "web_search": {
     "description": "Look up live info, current news, prices, game wikis, or recent real-world facts",
     "risk": "low"
   },
+  "desktop_task": {
+    "description": "Inspect local files or folders (Downloads, Desktop, Documents), run shell commands, check PC stats or whether background/headless apps or processes (like mpv) are running or closed, or perform local Windows desktop/OS tasks",
+    "risk": "low"
+  },
   "conversation": {
-    "description": "Casual chat, quick factual questions, explanations, or general reasoning",
+    "description": "Casual chat, quick factual questions, explanations, or general reasoning that do not require accessing local PC files or tools",
     "risk": "low"
   }
 }

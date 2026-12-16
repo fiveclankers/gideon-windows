@@ -37,6 +37,23 @@ local function is_online_source(path)
     return false
 end
 
+local function split_artist_title(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return "", ""
+    end
+    for _, sep in ipairs({ " — ", " - " }) do
+        local pos = raw:find(sep, 1, true)
+        if pos and pos > 1 then
+            local a = trim(raw:sub(1, pos - 1))
+            local t = trim(raw:sub(pos + #sep))
+            if a ~= "" and t ~= "" then
+                return a, t
+            end
+        end
+    end
+    return "", trim(raw)
+end
+
 local function read_structured_online_opts()
     local opts = mp.get_property_native("script-opts")
     if type(opts) ~= "table" then
@@ -50,6 +67,13 @@ local function read_structured_online_opts()
     if title == "" then
         title = trim(opts["gideon_online_title"] or "")
     end
+    if artist == "" and title ~= "" then
+        local split_a, split_t = split_artist_title(title)
+        if split_a ~= "" and split_t ~= "" then
+            artist = split_a
+            title = split_t
+        end
+    end
     return artist, title
 end
 
@@ -57,10 +81,12 @@ local function apply_online_smtc_metadata(online_artist, online_title)
     if online_artist == "" and online_title == "" then
         return
     end
+    local artist_ok = true
     if online_artist ~= "" then
         local cur_artist = trim(mp.get_property("metadata/by-key/artist") or "")
         if cur_artist ~= online_artist then
-            mp.set_property("metadata/by-key/artist", online_artist)
+            local ok = mp.set_property("metadata/by-key/artist", online_artist)
+            artist_ok = (ok == true)
         end
     end
     if online_title ~= "" then
@@ -68,9 +94,18 @@ local function apply_online_smtc_metadata(online_artist, online_title)
         if cur_title ~= online_title then
             mp.set_property("metadata/by-key/title", online_title)
         end
+        local desired_media_title = online_title
+        if not artist_ok and online_artist ~= "" then
+            desired_media_title = online_artist .. " — " .. online_title
+        end
         local cur_media_title = trim(mp.get_property("media-title") or "")
-        if cur_media_title ~= online_title then
-            mp.set_property("file-local-options/force-media-title", online_title)
+        if cur_media_title ~= desired_media_title then
+            mp.set_property("file-local-options/force-media-title", desired_media_title)
+        end
+    elseif not artist_ok and online_artist ~= "" then
+        local cur_media_title = trim(mp.get_property("media-title") or "")
+        if cur_media_title ~= online_artist then
+            mp.set_property("file-local-options/force-media-title", online_artist)
         end
     end
 end
@@ -140,5 +175,6 @@ local function fix_local_media_title()
     end
 end
 
+mp.add_hook("on_preloaded", 50, fix_local_media_title)
 mp.register_event("file-loaded", fix_local_media_title)
 mp.observe_property("metadata", "native", fix_local_media_title)

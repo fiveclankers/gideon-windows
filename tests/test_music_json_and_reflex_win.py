@@ -82,6 +82,38 @@ class TestReflexWinLeadingAckNormalization(unittest.TestCase):
         finally:
             asyncio.run(daemon.close())
 
+    def test_parse_fast_media_control_matches_imperatives_and_rejects_chatter(self):
+        matches = [
+            ("Pause the music.", {"action": "pause"}),
+            ("Hey Gideon, pause the music please.", {"action": "pause"}),
+            ("Resume the music", {"action": "resume"}),
+            ("Unpause playback", {"action": "resume"}),
+            ("Toggle music", {"action": "toggle"}),
+            ("Play/pause", {"action": "toggle"}),
+            ("Stop the music.", {"action": "stop"}),
+            ("Turn off the music", {"action": "stop"}),
+            ("Skip this song", {"action": "next"}),
+            ("Next track", {"action": "next"}),
+            ("Previous song", {"action": "previous"}),
+            ("Go back a track", {"action": "previous"}),
+        ]
+        for phrase, expected in matches:
+            with self.subTest(phrase=phrase):
+                self.assertEqual(reflex_win.parse_fast_media_control(phrase), expected)
+
+        non_matches = [
+            "I love pausing to listen to music",
+            "Can you pause the music when I leave?",
+            "Did you pause the music?",
+            "What song is playing?",
+            "Hold on, let me think",
+            "Play something",
+            "Turn it off",
+        ]
+        for phrase in non_matches:
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(reflex_win.parse_fast_media_control(phrase))
+
 
 class TestMusicWinJsonAndExceptions(unittest.TestCase):
     def test_as_json_cp1252_stdout_preserves_unicode_losslessly(self):

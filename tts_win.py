@@ -412,6 +412,14 @@ class _FishStream:
     created_ts: float = field(default_factory=time.monotonic)
     ws_reused: bool = False
     ttfa_s: Optional[float] = None
+    speech_gen: Optional[int] = None
+
+
+class _SpeechGen(int):
+    """Integer generation token that also supports zero-arg ``current_gen()`` calls."""
+
+    def __call__(self) -> int:
+        return int(self)
 
 
 class WinTTSPlayer:
@@ -430,10 +438,30 @@ class WinTTSPlayer:
         self._synth_slots = asyncio.Semaphore(2)
         self._closed = False
         self._cancel_playback = False
+        self._state_lock = threading.Lock()
+        self._speech_gen: int = 0
+        self._sentences_played: int = 0
         self._active_stream: Optional[Any] = None
         self._out_stream_sr: int = 0
         self._out_stream_ch: int = 0
         self.last_speech_finished_ts: float = 0.0
+
+    @property
+    def current_gen(self) -> int:
+        with self._state_lock:
+            return _SpeechGen(self._speech_gen)
+
+    @property
+    def sentences_played(self) -> int:
+        with self._state_lock:
+            return self._sentences_played
+
+    def begin_speech_session(self) -> int:
+        """Reset per-turn sentence playback counter and return the active speech generation."""
+        with self._state_lock:
+            self._sentences_played = 0
+            self._cancel_playback = False
+            return _SpeechGen(self._speech_gen)
 
     def is_busy(self) -> bool:
         """Return True while speaking, queued, synthesizing, or playing an ack clip."""
@@ -464,13 +492,17 @@ class WinTTSPlayer:
         if not self._worker_task or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._playback_loop())
 
-    def queue_sentence(self, text: str) -> None:
-        if self._closed or not text.strip():
-            return
-        self._cancel_playback = False
+    def queue_sentence(self, text: str, *, gen: Optional[int] = None) -> bool:
+        if self._closed or not text or not str(text).strip():
+            return False
+        with self._state_lock:
+            if gen is not None and gen != self._speech_gen:
+                return False
+            self._cancel_playback = False
+            target_gen = self._speech_gen
         self.start_worker()
         if self._ws_enabled():
-            stream = _FishStream(text=text)
+            stream = _FishStream(text=text, speech_gen=target_gen)
             task = asyncio.create_task(self._run_ws_stream(stream))
             stream.task = task
             self._current_synth_tasks.add(task)
@@ -480,7 +512,8 @@ class WinTTSPlayer:
             task = asyncio.create_task(self._queued_synthesis(text))
             self._current_synth_tasks.add(task)
             task.add_done_callback(lambda t: self._current_synth_tasks.discard(t))
-            self._queue.put_nowait((text, task))
+            self._queue.put_nowait((text, task, target_gen))
+        return True
 
     def speak(self, text: str) -> None:
         self.queue_sentence(text)
@@ -491,6 +524,34 @@ class WinTTSPlayer:
             if self._queue.empty() and not self._is_speaking and not self._current_synth_tasks:
                 return
             await asyncio.sleep(0.05)
+
+    async def wait_until_done_detailed(self, timeout_s: float = 90.0) -> dict[str, Any]:
+        with self._state_lock:
+            start_gen = self._speech_gen
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            with self._state_lock:
+                interrupted = self._cancel_playback or (self._speech_gen != start_gen)
+                played = self._sentences_played
+            if interrupted:
+                return {
+                    "ok": False,
+                    "delivery": "interrupted",
+                    "sentences_played": played,
+                }
+            if self._queue.empty() and not self._is_speaking and not self._current_synth_tasks:
+                return {
+                    "ok": True,
+                    "delivery": "delivered",
+                    "sentences_played": played,
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "ok": False,
+                    "delivery": "timed_out",
+                    "sentences_played": played,
+                }
+            await asyncio.sleep(0.02)
 
     def _ensure_output_stream(self, sd: Any, samplerate: int = 44100, channels: int = 1) -> Any:
         stream = self._active_stream
@@ -525,7 +586,10 @@ class WinTTSPlayer:
 
     def abort_active_speech(self) -> None:
         """Synchronously abort live Fish TTS playback without stopping an ack clip."""
-        self._cancel_playback = True
+        with self._state_lock:
+            self._speech_gen += 1
+            self._sentences_played = 0
+            self._cancel_playback = True
         write_audio_level(0.0)
         stream = self._active_stream
         if stream is not None:
@@ -538,7 +602,10 @@ class WinTTSPlayer:
 
     async def interrupt(self, *, stop_acks: bool = True) -> None:
         was_speaking = self._is_speaking
-        self._cancel_playback = True
+        with self._state_lock:
+            self._speech_gen += 1
+            self._sentences_played = 0
+            self._cancel_playback = True
         if stop_acks:
             self.acks.stop()
         self._close_output_stream(abort=True)
@@ -551,7 +618,7 @@ class WinTTSPlayer:
             item = self._queue.get_nowait()
             if isinstance(item, _FishStream) and item.task and not item.task.done():
                 item.task.cancel()
-            elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], asyncio.Task) and not item[1].done():
+            elif isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], asyncio.Task) and not item[1].done():
                 item[1].cancel()
             elif isinstance(item, asyncio.Task) and not item.done():
                 item.cancel()
@@ -814,6 +881,15 @@ class WinTTSPlayer:
                 try:
                     if isinstance(item, _FishStream):
                         await self._play_ws_stream(item)
+                    elif isinstance(item, tuple) and len(item) == 3:
+                        sentence_text, task, target_gen = item
+                        wav_bytes = await task
+                        if wav_bytes:
+                            await self._play_wav_bytes(
+                                wav_bytes,
+                                text=sentence_text,
+                                speech_gen=target_gen,
+                            )
                     elif isinstance(item, tuple) and len(item) == 2:
                         sentence_text, task = item
                         wav_bytes = await task
@@ -844,8 +920,19 @@ class WinTTSPlayer:
         first_chunk = await stream.chunk_queue.get()
         if first_chunk is None:
             if stream.fallback_wav:
-                await self._play_wav_bytes(stream.fallback_wav, text=stream.text)
+                await self._play_wav_bytes(
+                    stream.fallback_wav,
+                    text=stream.text,
+                    speech_gen=stream.speech_gen,
+                )
             return
+
+        with self._state_lock:
+            if self._cancel_playback or (
+                stream.speech_gen is not None and stream.speech_gen != self._speech_gen
+            ):
+                return
+            play_gen = self._speech_gen
 
         import sounddevice as sd
 
@@ -861,13 +948,21 @@ class WinTTSPlayer:
                 write_audio_level(min(1.0, pcm16_rms(boosted) / 0.12))
                 out_stream.write(boosted)
 
+        completed_normally = False
         try:
             await loop.run_in_executor(None, _write_pcm, first_chunk)
             while True:
                 chunk = await stream.chunk_queue.get()
-                if chunk is None or self._cancel_playback:
+                if chunk is None:
+                    completed_normally = not self._cancel_playback
+                    break
+                if self._cancel_playback:
                     break
                 await loop.run_in_executor(None, _write_pcm, chunk)
+            if completed_normally:
+                with self._state_lock:
+                    if not self._cancel_playback and play_gen == self._speech_gen:
+                        self._sentences_played += 1
         except Exception:
             self._close_output_stream(abort=True)
             raise
@@ -880,7 +975,20 @@ class WinTTSPlayer:
                 if self._queue.empty():
                     self.bus.set_state("idle")
 
-    async def _play_wav_bytes(self, wav_bytes: bytes, *, text: str = "") -> None:
+    async def _play_wav_bytes(
+        self,
+        wav_bytes: bytes,
+        *,
+        text: str = "",
+        speech_gen: Optional[int] = None,
+    ) -> None:
+        with self._state_lock:
+            if self._cancel_playback or (
+                speech_gen is not None and speech_gen != self._speech_gen
+            ):
+                return
+            play_gen = self._speech_gen
+
         import sounddevice as sd
 
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -895,17 +1003,22 @@ class WinTTSPlayer:
         loop = asyncio.get_running_loop()
         out_stream = self._ensure_output_stream(sd, samplerate=sr, channels=ch)
 
-        def _play_sync() -> None:
+        def _play_sync() -> bool:
             chunk_size = sr * ch * 2 // 10  # 100ms blocks for instant interrupt
             for idx in range(0, len(pcm), chunk_size):
                 if self._cancel_playback:
-                    break
+                    return False
                 chunk = pcm[idx : idx + chunk_size]
                 write_audio_level(min(1.0, pcm16_rms(chunk) / 0.12))
                 out_stream.write(chunk)
+            return not self._cancel_playback
 
         try:
-            await loop.run_in_executor(None, _play_sync)
+            finished = await loop.run_in_executor(None, _play_sync)
+            if finished and len(pcm) > 0:
+                with self._state_lock:
+                    if not self._cancel_playback and play_gen == self._speech_gen:
+                        self._sentences_played += 1
         except Exception:
             self._close_output_stream(abort=True)
             raise
@@ -917,3 +1030,6 @@ class WinTTSPlayer:
                 self._close_output_stream(abort=self._cancel_playback)
                 if self._queue.empty():
                     self.bus.set_state("idle")
+
+
+WinFishTTS = WinTTSPlayer

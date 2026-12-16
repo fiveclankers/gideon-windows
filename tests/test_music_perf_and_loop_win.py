@@ -532,6 +532,93 @@ class TestOnlinePerfCapsAndStructuredSmtc(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    def test_fuzzy_local_matcher_catches_misheard_kenshiko_and_skips_online_songs(self):
+        _reset_lib_caches()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                music_dir = root / "Music"
+                meta_dir = music_dir / ".music-meta"
+                meta_dir.mkdir(parents=True)
+                tracks = [
+                    {
+                        "artist": "Kensuke Ushio",
+                        "title": "in the pool",
+                        "album": "Chainsaw Man Reze Arc",
+                        "path": str(music_dir / "Kensuke Ushio" / "09 in the pool.flac"),
+                    },
+                    {
+                        "artist": "Frank Sinatra",
+                        "title": "Fly Me To The Moon",
+                        "album": "It Might as Well Be Swing",
+                        "path": str(music_dir / "Frank Sinatra" / "01 Fly Me To The Moon.flac"),
+                    },
+                    {
+                        "artist": "Daft Punk",
+                        "title": "Get Lucky",
+                        "album": "Random Access Memories",
+                        "path": str(music_dir / "Daft Punk" / "08 Get Lucky.flac"),
+                    },
+                    {
+                        "artist": "The Weeknd",
+                        "title": "After Hours",
+                        "album": "After Hours",
+                        "path": str(music_dir / "The Weeknd" / "13 After Hours.flac"),
+                    },
+                ]
+                idx_path = meta_dir / "tracks.json"
+                idx_path.write_text(json.dumps({"tracks": tracks}), encoding="utf-8")
+
+                with (
+                    patch.object(music_win, "MUSIC_DIR", music_dir),
+                    patch.object(music_win, "INDEX_PATH", idx_path),
+                ):
+                    music_win.load_library()
+                    for hit_query in (
+                        "In the Moon by Kenshiko",
+                        "I want you to play In the Moon by Kenshiko.",
+                        "In the Moon Kenshiko",
+                        "Play In the Pool by Kensuke Ushio.",
+                    ):
+                        with self.subTest(hit_query=hit_query):
+                            m = music_win.match_local_music_request(hit_query)
+                            self.assertIsNotNone(m)
+                            assert m is not None
+                            self.assertEqual(m["kind"], "track")
+                            self.assertEqual(m["track"]["title"], "in the pool")
+                            self.assertEqual(m["track"]["artist"], "Kensuke Ushio")
+
+                    for online_query in (
+                        "Taylor Swift Cruel Summer",
+                        "Cruel Summer by Taylor Swift",
+                        "Veridis Quo by Daft Punk",
+                        "Blinding Lights by The Weeknd",
+                    ):
+                        with self.subTest(online_query=online_query):
+                            self.assertIsNone(music_win.match_local_music_request(online_query))
+        finally:
+            _reset_lib_caches()
+
+    def test_get_status_reports_elevated_access_denied_cleanly(self):
+        class _ElevatedFakeMPV:
+            def __init__(self, **_kwargs):
+                self.last_error = music_win._ERROR_ACCESS_DENIED
+
+            def connect(self):
+                self.last_error = music_win._ERROR_ACCESS_DENIED
+                return False
+
+            def close(self):
+                pass
+
+        with patch.object(music_win, "MPVClient", _ElevatedFakeMPV):
+            status = music_win.get_status()
+        self.assertTrue(status["ok"])
+        self.assertTrue(status["mpv"])
+        self.assertIsNone(status["playing"])
+        self.assertTrue(status.get("elevated"))
+        self.assertIn("elevated", music_win.status_line(status).lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

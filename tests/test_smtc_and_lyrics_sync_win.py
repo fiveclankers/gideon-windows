@@ -176,6 +176,75 @@ class TestMpvSmtcLaunchAndLuaScript(unittest.TestCase):
         self.assertIn("--cover-art-auto=no", cmd)
         self.assertTrue(music_win.MPV_SMTC_SCRIPT.is_file())
         self.assertIn(f"--script={music_win.MPV_SMTC_SCRIPT}", cmd)
+        self.assertIn("--replaygain-preamp=6", cmd)
+        self.assertIn("--replaygain-fallback=0", cmd)
+
+    def test_online_loadfile_options_and_preloaded_lua_on_untagged_stream(self):
+        mpv_bin = music_win.find_mpv_bin()
+        if not mpv_bin:
+            self.skipTest("Bundled mpv not present on disk")
+
+        pipe = rf"\\.\pipe\gideon-mpv-ut-untagged-{os.getpid()}"
+        proc = subprocess.Popen(
+            [
+                mpv_bin,
+                "--idle=yes",
+                "--no-video",
+                "--cover-art-auto=no",
+                "--force-window=no",
+                "--no-terminal",
+                "--ao=null",
+                "--pause=yes",
+                f"--input-ipc-server={pipe}",
+                f"--script={music_win.MPV_SMTC_SCRIPT}",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        client = music_win.MPVClient(pipe_name=pipe, timeout=2.0)
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not client.connect():
+                time.sleep(0.05)
+            self.assertIsNotNone(client.handle, "Test mpv IPC pipe did not come up")
+
+            opts = music_win._build_online_loadfile_options(
+                {
+                    "artist": "Kensuke Ushio",
+                    "title": "in the pool",
+                    "display": "Kensuke Ushio — in the pool",
+                }
+            )
+            self.assertEqual(opts["force-media-title"], "in the pool")
+            client.command("loadfile", "av://lavfi:anullsrc=r=44100:cl=stereo:d=3", "replace", -1, opts)
+
+            t_end = time.monotonic() + 2.0
+            while time.monotonic() < t_end and client.get("metadata/by-key/artist", "") != "Kensuke Ushio":
+                time.sleep(0.05)
+            self.assertEqual(client.get("metadata/by-key/artist", ""), "Kensuke Ushio")
+            self.assertEqual(client.get("metadata/by-key/title", ""), "in the pool")
+            self.assertEqual(client.get("media-title", ""), "in the pool")
+
+            # Also verify artist/title split when artist is omitted and title has "Artist — Title"
+            opts2 = music_win._build_online_loadfile_options(
+                {"artist": "", "title": "Vaundy — 東京フラッシュ", "display": "Vaundy — 東京フラッシュ"}
+            )
+            client.command("loadfile", "av://lavfi:anullsrc=r=44100:cl=stereo:d=3", "replace", -1, opts2)
+            t_end = time.monotonic() + 2.0
+            while time.monotonic() < t_end and client.get("metadata/by-key/artist", "") != "Vaundy":
+                time.sleep(0.05)
+            self.assertEqual(client.get("metadata/by-key/artist", ""), "Vaundy")
+            self.assertEqual(client.get("metadata/by-key/title", ""), "東京フラッシュ")
+            self.assertEqual(client.get("media-title", ""), "東京フラッシュ")
+
+            client.command("quit")
+        finally:
+            client.close()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
     def test_live_mpv_lua_script_overrides_deezer_service_name_across_playlist(self):
         mpv_bin = music_win.find_mpv_bin()

@@ -7,6 +7,8 @@ Request schema:
     {"text": "...", "speak": false, "source": "flux"}\n
     {"cmd": "ping"}\n
     {"cmd": "status"}\n
+    {"cmd": "mode", "mode": "live"|"classic"}\n
+    {"cmd": "voice", "voice": "Kore"|"Zephyr"|"Fenrir"|"Charon"|"Puck"}\n
 
 Response schema:
     {"ok": true, "reply": "...", "intent": "...", "engine": "...", "elapsed_s": 0.14}\n
@@ -38,6 +40,11 @@ class PipeClientError(RuntimeError):
     """Raised when the GIDEON command pipe is unavailable or times out."""
 
 
+VALID_VOICE_MODES = ("live", "classic")
+VALID_LIVE_VOICES = ("Kore", "Zephyr", "Fenrir", "Charon", "Puck")
+_VOICE_MAP = {v.lower(): v for v in VALID_LIVE_VOICES}
+
+
 def build_request_payload(
     *,
     text: str = "",
@@ -45,14 +52,28 @@ def build_request_payload(
     source: str = "flux",
     ping: bool = False,
     status: bool = False,
+    mode: Optional[str] = None,
+    voice: Optional[str] = None,
 ) -> dict[str, Any]:
     if ping:
         return {"cmd": "ping"}
     if status:
         return {"cmd": "status"}
+    if mode is not None:
+        norm_mode = str(mode).strip().lower()
+        if norm_mode not in VALID_VOICE_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; choose 'live' or 'classic'.")
+        return {"cmd": "mode", "mode": norm_mode}
+    if voice is not None:
+        norm_voice = _VOICE_MAP.get(str(voice).strip().lower())
+        if norm_voice is None:
+            raise ValueError(
+                f"Unsupported voice {voice!r}; choose from {', '.join(VALID_LIVE_VOICES)}."
+            )
+        return {"cmd": "voice", "voice": norm_voice}
     clean_text = text.strip()
     if not clean_text:
-        raise ValueError("Command text must not be empty unless --ping or --status is set.")
+        raise ValueError("Command text must not be empty unless --ping, --status, mode, or voice is set.")
     return {
         "text": clean_text,
         "speak": bool(speak),
@@ -223,7 +244,16 @@ def _format_human_reply(resp: dict[str, Any], *, is_ping: bool = False, is_statu
             return str(resp["reply"])
         state = resp.get("state", "unknown")
         engine = resp.get("engine", "")
-        return f"state={state}" + (f" engine={engine}" if engine else "")
+        voice_mode = resp.get("voice_mode", "")
+        live_voice = resp.get("live_voice", "")
+        parts = [f"state={state}"]
+        if engine:
+            parts.append(f"engine={engine}")
+        if voice_mode:
+            parts.append(f"mode={voice_mode}")
+        if live_voice:
+            parts.append(f"voice={live_voice}")
+        return " ".join(parts)
     if resp.get("reply"):
         return str(resp["reply"])
     if resp.get("error"):
@@ -234,9 +264,16 @@ def _format_human_reply(resp: dict[str, Any], *, is_ping: bool = False, is_statu
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gideon-cmd",
-        description="Send a silent command or query to the running GIDEON Windows daemon.",
+        description=(
+            "Send a silent command, mode/voice switch (mode <live|classic>, "
+            "voice <Kore|Zephyr|Fenrir|Charon|Puck>), or query to the running GIDEON Windows daemon."
+        ),
     )
-    p.add_argument("text", nargs="*", help="Command or question for GIDEON")
+    p.add_argument(
+        "text",
+        nargs="*",
+        help="Command/question, or subcommands: ping | status | mode <live|classic> | voice <name>",
+    )
     p.add_argument("--speak", action="store_true", help="Allow GIDEON to speak the reply aloud")
     p.add_argument("--source", default="flux", help="Origin tag sent to GIDEON (default: flux)")
     p.add_argument("--ping", action="store_true", help="Ping the GIDEON command pipe")
@@ -250,18 +287,41 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    text = " ".join(args.text).strip()
+    tokens = [tok.strip() for tok in args.text if tok.strip()]
+    text = " ".join(tokens).strip()
+    split_tokens = text.split()
+
+    is_ping = bool(args.ping)
+    is_status = bool(args.status)
+    mode_arg: Optional[str] = None
+    voice_arg: Optional[str] = None
+
+    if not is_ping and not is_status and split_tokens:
+        head = split_tokens[0].lower()
+        if len(split_tokens) == 1 and head == "ping":
+            is_ping = True
+        elif len(split_tokens) == 1 and head == "status":
+            is_status = True
+        elif len(split_tokens) == 2 and head == "mode":
+            mode_arg = split_tokens[1]
+        elif len(split_tokens) == 2 and head == "voice":
+            voice_arg = split_tokens[1]
 
     try:
         payload = build_request_payload(
             text=text,
             speak=args.speak,
             source=args.source,
-            ping=args.ping,
-            status=args.status,
+            ping=is_ping,
+            status=is_status,
+            mode=mode_arg,
+            voice=voice_arg,
         )
-    except ValueError:
-        parser.print_help(sys.stderr)
+    except ValueError as exc:
+        if mode_arg is not None or voice_arg is not None:
+            print(str(exc), file=sys.stderr)
+        else:
+            parser.print_help(sys.stderr)
         return 2
 
     try:
@@ -276,7 +336,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.json:
         print(json.dumps(resp, ensure_ascii=False))
     else:
-        print(_format_human_reply(resp, is_ping=args.ping, is_status=args.status))
+        print(_format_human_reply(resp, is_ping=is_ping, is_status=is_status))
     return 0 if resp.get("ok", False) else 1
 
 

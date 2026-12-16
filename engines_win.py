@@ -245,7 +245,8 @@ def build_codex_win_preamble() -> str:
         f"ring phone with `\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" ring-phone --json`, read active window/clipboard with "
         f"`\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" active-window --json` / `clipboard --json`, and control volume/mute with "
         f"`\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" audio <volume_set|volume_up|volume_down|mute|unmute|mic_mute|mic_unmute> [val] --json`.\n"
-        "9. STT TYPO RECOVERY: Speech-to-text sometimes warps technical words phonetically; infer obvious intent cleanly.\n\n"
+        "9. STT TYPO RECOVERY: Speech-to-text sometimes warps technical words phonetically; infer obvious intent cleanly.\n"
+        "10. NO ROBOTIC DISCLAIMERS OR HEDGING: Never tack on generic boilerplate like 'check the offer terms', 'results may vary', 'consult a professional', or 'it depends'. Give sharp, practical, common-sense answers straight up.\n\n"
         "=== PERSONALITY & FISH AUDIO S2.1 DELIVERY ===\n"
         "- Feisty, witty, playfully cheeky, yet grounded and loyal. Real profanity is welcome when genuinely warranted, never forced.\n"
         "- Use Fish Audio inline square-bracket tags sparingly when delivery calls for it ([chuckle], [snicker], [teasing], "
@@ -753,6 +754,28 @@ def _describe_codex_tool_item(item: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _tts_current_gen(tts: Any) -> Optional[int]:
+    fn = getattr(tts, "current_gen", None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+        except Exception:
+            return None
+    return None
+
+
+def _tts_queue_sentence(tts: Any, text: str, gen: Optional[int] = None) -> None:
+    if gen is not None:
+        try:
+            tts.queue_sentence(text, gen=gen)
+            return
+        except TypeError:
+            pass
+    tts.queue_sentence(text)
+
+
 class WinCodexEngine:
     """Lazy-started, disposable Codex app-server engine for Windows Gideon."""
 
@@ -775,7 +798,12 @@ class WinCodexEngine:
         eff = (effort or env_effort or DEFAULT_CODEX_EFFORT).strip().lower()
         self.effort = eff if eff in CODEX_EFFORT_LEVELS else "low"
         self.workspace_dir = WIN_CODEX_WORKSPACE
-        self.preamble = "You are GIDEON on Windows. Follow AGENTS.md in your workspace strictly."
+        self.preamble = (
+            "You are GIDEON on Windows. Follow AGENTS.md in your workspace strictly. "
+            "Speak in crisp, natural, witty spoken prose (1–3 sentences) — never markdown, "
+            "never robotic boilerplate or hedging disclaimers like 'check the terms' or 'it may vary'. "
+            "Give direct, practical common-sense answers."
+        )
         self._on_proc_change = on_proc_change
         self._start_lock: Optional[asyncio.Lock] = None
         self._transport: Optional[_JsonRpcStdioTransport] = None
@@ -791,6 +819,7 @@ class WinCodexEngine:
         self._active_tool_label: str = ""
         self._closed = False
         self._speak_turn = True
+        self._speech_gen: Optional[int] = None
         self.last_used_ts = 0.0
 
     @property
@@ -872,7 +901,7 @@ class WinCodexEngine:
         for sent in chunks:
             cleaned = clean_text_for_tts(sent)
             if cleaned and self._speak_turn:
-                self.tts.queue_sentence(cleaned)
+                _tts_queue_sentence(self.tts, cleaned, self._speech_gen)
 
     def _bus_set_thinking(self, *, detail: Optional[str] = None) -> None:
         if self.bus is None:
@@ -967,6 +996,7 @@ class WinCodexEngine:
     ) -> str:
         if not text.strip():
             return ""
+        self._speech_gen = _tts_current_gen(self.tts) if speak else None
         if speak:
             asyncio.create_task(self.tts.prewarm_ws())
         if not self.is_running:
@@ -1151,6 +1181,7 @@ class WinAgyEngine:
     async def send_prompt(self, text: str, *, speak: bool = True, timeout_s: float = 180.0) -> str:
         if not text.strip():
             return ""
+        self._speech_gen = _tts_current_gen(self.tts) if speak else None
         if speak:
             asyncio.create_task(self.tts.prewarm_ws())
         if not self.is_running:
@@ -1267,7 +1298,9 @@ def build_hydrogen_win_preamble() -> str:
         "or Antigravity transcripts in this fast voice lane. Never guess or fabricate local file contents; "
         "if asked to inspect local files or run local commands, say briefly that you cannot access local files directly.\n"
         "5. STT TYPO RECOVERY: Speech-to-text sometimes warps technical or proper nouns phonetically; "
-        "infer the obvious intended meaning cleanly.\n\n"
+        "infer the obvious intended meaning cleanly.\n"
+        "6. NO ROBOTIC DISCLAIMERS OR HEDGING: Never tack on generic boilerplate like 'check the offer terms', "
+        "'results may vary', 'consult a professional', or 'it depends'. Give sharp, practical, common-sense answers straight up.\n\n"
         "=== PERSONALITY & FISH AUDIO S2.1 DELIVERY ===\n"
         "- Feisty, witty, playfully cheeky, yet grounded and loyal. Real profanity is welcome when genuinely warranted, never forced.\n"
         "- Use Fish Audio inline square-bracket tags sparingly when delivery calls for it ([chuckle], [snicker], [teasing], "
@@ -1345,6 +1378,8 @@ class WinGeminiAPIEngine:
         self._key_lock = threading.Lock()
         self._cooldown_until: dict[str, float] = {}
         self._rate_limit_strikes: dict[str, int] = {}
+        self._model_key_cooldown_until: dict[tuple[str, str], float] = {}
+        self._model_key_strikes: dict[tuple[str, str], int] = {}
         self._model_cooldown_until: dict[str, float] = {}
         self._keys_file_sig = self._keys_file_signature()
 
@@ -1398,10 +1433,16 @@ class WinGeminiAPIEngine:
             for tracked in list(self._rate_limit_strikes):
                 if tracked not in live:
                     del self._rate_limit_strikes[tracked]
+            for mk in list(self._model_key_cooldown_until):
+                if mk[1] not in live:
+                    del self._model_key_cooldown_until[mk]
+            for mk in list(self._model_key_strikes):
+                if mk[1] not in live:
+                    del self._model_key_strikes[mk]
             self._key_index = self._key_index % len(fresh) if fresh else 0
         logger.info("Reloaded Hydrogen key pool (capped at %d key(s))", len(fresh))
 
-    def _take_key(self, attempted: set[str]) -> Optional[str]:
+    def _take_key(self, attempted: set[str], *, model_name: Optional[str] = None) -> Optional[str]:
         with self._key_lock:
             keys = self.api_keys
             if not keys:
@@ -1415,6 +1456,8 @@ class WinGeminiAPIEngine:
                     continue
                 if self._cooldown_until.get(key, 0.0) > now:
                     continue
+                if model_name and self._model_key_cooldown_until.get((model_name, key), 0.0) > now:
+                    continue
                 self._key_index = (idx + 1) % len(keys)
                 return key
         return None
@@ -1425,10 +1468,16 @@ class WinGeminiAPIEngine:
         *,
         retry_after_s: Optional[float] = None,
         daily_exhausted: bool = False,
+        model_name: Optional[str] = None,
     ) -> None:
         with self._key_lock:
-            strikes = self._rate_limit_strikes.get(key, 0) + 1
-            self._rate_limit_strikes[key] = strikes
+            if model_name:
+                mk = (model_name, key)
+                strikes = self._model_key_strikes.get(mk, 0) + 1
+                self._model_key_strikes[mk] = strikes
+            else:
+                strikes = self._rate_limit_strikes.get(key, 0) + 1
+                self._rate_limit_strikes[key] = strikes
             if daily_exhausted:
                 cooldown = 3600.0
             elif retry_after_s is not None:
@@ -1437,11 +1486,17 @@ class WinGeminiAPIEngine:
                 cooldown = _HYDROGEN_COOLDOWN_ESCALATION_S[
                     min(strikes - 1, len(_HYDROGEN_COOLDOWN_ESCALATION_S) - 1)
                 ]
-            self._cooldown_until[key] = time.monotonic() + cooldown
+            until = time.monotonic() + cooldown
+            if model_name:
+                self._model_key_cooldown_until[(model_name, key)] = until
+            else:
+                self._cooldown_until[key] = until
 
-    def _mark_success(self, key: str) -> None:
+    def _mark_success(self, key: str, *, model_name: Optional[str] = None) -> None:
         with self._key_lock:
             self._rate_limit_strikes.pop(key, None)
+            if model_name:
+                self._model_key_strikes.pop((model_name, key), None)
 
     @staticmethod
     def _parse_retry_after(headers: Any) -> Optional[float]:
@@ -1472,9 +1527,11 @@ class WinGeminiAPIEngine:
         payload: dict[str, Any],
         *,
         speak: bool,
+        speech_gen: Optional[int] = None,
         initial_deadline: float,
         overall_deadline: float,
         cooldown_key_on_5xx: bool = True,
+        model_name: Optional[str] = None,
     ) -> tuple[str, bool, Optional[str], bool, Optional[float]]:
         """Execute one SSE request.
 
@@ -1494,7 +1551,7 @@ class WinGeminiAPIEngine:
             for sent in chunks:
                 cleaned = clean_text_for_tts(sent)
                 if cleaned and speak:
-                    self.tts.queue_sentence(cleaned)
+                    _tts_queue_sentence(self.tts, cleaned, speech_gen)
                     emitted_any_audio = True
 
         init_rem = initial_deadline - time.monotonic()
@@ -1539,7 +1596,12 @@ class WinGeminiAPIEngine:
                             for tok in ("per day", "per_day", "daily", "rpd", "requests_per_day")
                         )
                         retry_after = self._parse_retry_after(resp.headers)
-                        self._mark_rate_limited(key, retry_after_s=retry_after, daily_exhausted=daily)
+                        self._mark_rate_limited(
+                            key,
+                            retry_after_s=retry_after,
+                            daily_exhausted=daily,
+                            model_name=model_name,
+                        )
                     return "", False, f"HTTP {resp.status_code}", False, None
                 if resp.status_code in {401, 403} or "api key" in body_low or "api_key" in body_low:
                     self._mark_rate_limited(key, daily_exhausted=True)
@@ -1648,10 +1710,16 @@ class WinGeminiAPIEngine:
         *,
         resolved_level: str,
         use_search: bool,
+        stateless: bool = False,
     ) -> dict[str, Any]:
+        contents = (
+            [{"role": "user", "parts": user_parts}]
+            if stateless
+            else [*self._history, {"role": "user", "parts": user_parts}]
+        )
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": self._system_instruction}]},
-            "contents": [*self._history, {"role": "user", "parts": user_parts}],
+            "contents": contents,
         }
         m_low = model_name.strip().lower()
         if "lite" in m_low:
@@ -1705,9 +1773,12 @@ class WinGeminiAPIEngine:
         image_paths: Optional[list[str]] = None,
         use_search: bool = False,
         thinking_level: Optional[str] = None,
+        stateless: bool = False,
+        context_prefix: Optional[str] = None,
     ) -> str:
         if not text.strip():
             return ""
+        speech_gen = _tts_current_gen(self.tts) if speak else None
         self._refresh_keys()
         if not self.api_keys:
             self.last_call_meta = {
@@ -1745,7 +1816,9 @@ class WinGeminiAPIEngine:
             candidate_models = all_models
         self._bus_set_thinking(model=candidate_models[0])
 
-        user_parts: list[dict[str, Any]] = [{"text": text}]
+        prefix_clean = str(context_prefix).strip() if context_prefix else ""
+        outgoing_text = f"{prefix_clean}\n\n{text}" if prefix_clean else text
+        user_parts: list[dict[str, Any]] = [{"text": outgoing_text}]
         attached_image = False
         for p in image_paths or ():
             if not p:
@@ -1795,6 +1868,7 @@ class WinGeminiAPIEngine:
                 user_parts,
                 resolved_level=resolved_level,
                 use_search=use_search,
+                stateless=stateless,
             )
             url = f"{GEMINI_API_BASE}/{target_model}:streamGenerateContent?alt=sse"
             attempted: set[str] = set()
@@ -1812,11 +1886,18 @@ class WinGeminiAPIEngine:
                 key: Optional[str] = None
                 if sticky_key is not None and attempt_idx == 0 and sticky_key not in attempted:
                     with self._key_lock:
-                        if sticky_key in self.api_keys and self._cooldown_until.get(sticky_key, 0.0) <= time.monotonic():
+                        now_key = time.monotonic()
+                        if (
+                            sticky_key in self.api_keys
+                            and self._cooldown_until.get(sticky_key, 0.0) <= now_key
+                            and self._model_key_cooldown_until.get((target_model, sticky_key), 0.0) <= now_key
+                        ):
                             key = sticky_key
                 if key is None:
-                    key = self._take_key(attempted)
+                    key = self._take_key(attempted, model_name=target_model)
                 if key is None:
+                    if has_next_model:
+                        saw_model_failover = True
                     break
                 sticky_key = None
                 attempted.add(key)
@@ -1829,9 +1910,11 @@ class WinGeminiAPIEngine:
                         url,
                         payload,
                         speak=speak,
+                        speech_gen=speech_gen,
                         initial_deadline=model_initial_deadline,
                         overall_deadline=overall_deadline,
                         cooldown_key_on_5xx=(not has_fallback_chain),
+                        model_name=(target_model if has_fallback_chain else None),
                     )
                 )
                 self._active_task = task
@@ -1874,9 +1957,10 @@ class WinGeminiAPIEngine:
                 first_token_s = (first_token_ts - start_ts) if first_token_ts is not None else None
 
                 if fail_reason is None:
-                    self._mark_success(key)
+                    self._mark_success(key, model_name=target_model)
                     self._model_cooldown_until.pop(target_model, None)
-                    self._record_history_turn(text, final_reply, attached_image=attached_image)
+                    if not stateless:
+                        self._record_history_turn(text, final_reply, attached_image=attached_image)
                     self.last_used_ts = now_done
                     self.last_call_meta = {
                         "model": target_model,
@@ -1915,7 +1999,8 @@ class WinGeminiAPIEngine:
 
                 if has_visible_output or emitted_audio:
                     self._model_cooldown_until.pop(target_model, None)
-                    self._record_history_turn(text, final_reply, attached_image=attached_image)
+                    if not stateless:
+                        self._record_history_turn(text, final_reply, attached_image=attached_image)
                     self.last_used_ts = now_done
                     self.last_call_meta = {
                         "model": target_model,
@@ -1956,6 +2041,10 @@ class WinGeminiAPIEngine:
                 if is_model_fail:
                     self._mark_model_cooldown(target_model, fail_reason, now_done)
                     sticky_key = key
+                    saw_model_failover = True
+                    break
+                if fail_reason == "HTTP 429" and has_next_model and len(attempted) >= total_keys:
+                    self._mark_model_cooldown(target_model, fail_reason, now_done)
                     saw_model_failover = True
                     break
                 if fail_reason in {"HTTP 400", "HTTP 404"}:

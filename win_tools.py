@@ -7,7 +7,7 @@ Provides zero-bloat CLI + importable helpers for:
 - ``launch``: Launch desktop apps, URIs, and Start Menu / Desktop shortcuts.
 - ``audio``: Core Audio volume/mute/mic via ``pycaw`` + Win32 media key fallback.
 - ``is_fullscreen_active`` / ``get_active_window_info``: Foreground window metadata.
-- ``get_clipboard_text``: Fast Win32 ``CF_UNICODETEXT`` clipboard read.
+- ``get_clipboard_text`` / ``copy_to_clipboard`` / ``paste_text``: Fast Win32 clipboard & auto-paste.
 - ``everything_search``: Native Win32 ``WM_COPYDATA`` IPC search against Everything.
 - ``nectarlink_do`` / ``get_recent_notifications`` / ``ring_phone``: NectarLink CLI bridge.
 """
@@ -72,6 +72,8 @@ APP_MAP: dict[str, str] = {
     "discord": "discord://",
     "spotify": "spotify:",
     "antigravity": str(Path.home() / "Desktop" / "Antigravity.lnk"),
+    "t3": str(Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "T3 Code (Nightly).lnk"),
+    "t3 code": str(Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "T3 Code (Nightly).lnk"),
 }
 
 _SEARCH_DIRS = [
@@ -89,6 +91,14 @@ _SEARCH_DIRS = [
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_VK_CONTROL = 0x11
+_VK_V = 0x56
+_RELEASE_MODIFIER_VKS = (0xA5, 0xA1, 0xA4, 0xA0, 0x5B, 0x5C)  # RMENU, RSHIFT, LMENU, LSHIFT, LWIN, RWIN
+_EXTENDED_VKS = frozenset({0xA5, 0xA3, 0x5B, 0x5C})
 _WM_COPYDATA = 0x004A
 _HWND_MESSAGE = wintypes.HWND(-3)
 _QS_ALLINPUT = 0x04FF
@@ -131,6 +141,7 @@ _SHORTCUT_CACHE_TS: float = 0.0
 _SHORTCUT_CACHE_ITEMS: list[Path] = []
 
 DEFAULT_NECTARLINK_BIN = r"C:\Program Files\Nectarlink\nectarlink-agent.exe"
+DEFAULT_NECTARLINK_AGENT = "my-agent"
 _NECTARLINK_DENY_CODES = ("CONFIRM_DENIED", "SCOPE_DENIED", "READ_ONLY", "AGENT_ACCESS_OFF")
 
 
@@ -174,6 +185,50 @@ class _WNDCLASSEXW(ctypes.Structure):
     ]
 
 
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
 def _win32():
     global _WIN32_INITIALIZED, _USER32, _KERNEL32
     if _WIN32_INITIALIZED:
@@ -205,10 +260,18 @@ def _win32():
         u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
         u32.OpenClipboard.argtypes = [wintypes.HWND]
         u32.OpenClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.argtypes = []
+        u32.EmptyClipboard.restype = wintypes.BOOL
         u32.CloseClipboard.argtypes = []
         u32.CloseClipboard.restype = wintypes.BOOL
         u32.GetClipboardData.argtypes = [wintypes.UINT]
         u32.GetClipboardData.restype = wintypes.HANDLE
+        u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u32.SetClipboardData.restype = wintypes.HANDLE
+        u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u32.GetAsyncKeyState.restype = ctypes.c_short
+        u32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+        u32.SendInput.restype = wintypes.UINT
 
         u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         u32.FindWindowW.restype = wintypes.HWND
@@ -246,6 +309,10 @@ def _win32():
             wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
         ]
         k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        k32.GlobalFree.restype = wintypes.HGLOBAL
         k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         k32.GlobalLock.restype = ctypes.c_void_p
         k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
@@ -288,59 +355,50 @@ def _is_hwnd_fullscreen(user32: Any, hwnd: int) -> bool:
 def is_fullscreen_active() -> bool:
     """Return True when the foreground window covers its entire monitor (games/video)."""
     try:
-        user32, _ = _win32()
+        user32, _kernel32 = _win32()
         hwnd = user32.GetForegroundWindow()
         return _is_hwnd_fullscreen(user32, hwnd)
     except Exception:
         return False
 
 
-def _process_name_for_pid(kernel32: Any, pid: int) -> str:
-    if pid <= 0:
-        return ""
-    hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if hproc:
-        try:
-            buf = ctypes.create_unicode_buffer(512)
-            size = wintypes.DWORD(512)
-            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
-                return os.path.basename(buf.value)
-        finally:
-            kernel32.CloseHandle(hproc)
-    try:
-        import psutil
-
-        return psutil.Process(pid).name() or ""
-    except Exception:
-        return ""
-
-
 def get_active_window_info() -> dict[str, Any]:
-    """Return foreground window title, process name, PID, and fullscreen state in < 2 ms."""
+    """Return foreground window title, executable name, PID, and fullscreen flag."""
     try:
         user32, kernel32 = _win32()
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return {"ok": True, "title": "", "process": "", "pid": 0, "fullscreen": False}
 
-        tlen = max(0, int(user32.GetWindowTextLengthW(hwnd)))
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
         title = ""
-        if tlen > 0:
-            buf = ctypes.create_unicode_buffer(min(tlen + 1, 2048))
-            copied = user32.GetWindowTextW(hwnd, buf, len(buf))
-            if copied > 0:
-                title = buf.value
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
 
-        pid_val = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
-        pid = int(pid_val.value)
-        proc_name = _process_name_for_pid(kernel32, pid)
-        fullscreen = _is_hwnd_fullscreen(user32, hwnd)
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid_val = int(pid.value)
+
+        proc_name = ""
+        if pid_val:
+            hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+            if hproc:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(512)
+                    psize = wintypes.DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psize)):
+                        proc_name = Path(pbuf.value).name
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+        fullscreen = bool(_is_hwnd_fullscreen(user32, hwnd))
         return {
             "ok": True,
             "title": title,
             "process": proc_name,
-            "pid": pid,
+            "pid": pid_val,
             "fullscreen": fullscreen,
         }
     except Exception as exc:
@@ -355,7 +413,7 @@ def get_active_window_info() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Clipboard (native Win32 CF_UNICODETEXT, zero subshells)
+# Clipboard & Auto-Paste (native Win32 CF_UNICODETEXT + SendInput)
 # ---------------------------------------------------------------------------
 
 def get_clipboard_text(max_chars: int = 2000) -> str:
@@ -393,6 +451,146 @@ def get_clipboard_text(max_chars: int = 2000) -> str:
         return ""
 
 
+def copy_to_clipboard(text: str) -> dict[str, Any]:
+    """Copy Unicode text to the Windows clipboard via CF_UNICODETEXT with lock retries."""
+    payload = text if isinstance(text, str) else str(text or "")
+    if not payload:
+        return {"ok": False, "error": "Empty text", "chars": 0}
+    try:
+        user32, kernel32 = _win32()
+    except Exception as exc:
+        return {"ok": False, "error": f"Win32 clipboard unavailable: {exc}", "chars": len(payload)}
+
+    opened = False
+    for attempt in range(6):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        if attempt < 5:
+            time.sleep(0.015)
+    if not opened:
+        err = ctypes.get_last_error()
+        return {"ok": False, "error": f"OpenClipboard failed (err={err})", "chars": len(payload)}
+
+    hmem = None
+    try:
+        if not user32.EmptyClipboard():
+            err = ctypes.get_last_error()
+            return {"ok": False, "error": f"EmptyClipboard failed (err={err})", "chars": len(payload)}
+
+        encoded = payload.encode("utf-16-le") + b"\x00\x00"
+        hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
+        if not hmem:
+            err = ctypes.get_last_error()
+            return {"ok": False, "error": f"GlobalAlloc failed (err={err})", "chars": len(payload)}
+
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            err = ctypes.get_last_error()
+            kernel32.GlobalFree(hmem)
+            hmem = None
+            return {"ok": False, "error": f"GlobalLock failed (err={err})", "chars": len(payload)}
+
+        try:
+            ctypes.memmove(ptr, encoded, len(encoded))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+
+        if not user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+            err = ctypes.get_last_error()
+            kernel32.GlobalFree(hmem)
+            hmem = None
+            return {"ok": False, "error": f"SetClipboardData failed (err={err})", "chars": len(payload)}
+
+        # Windows owns hmem once SetClipboardData succeeds.
+        hmem = None
+        return {"ok": True, "action": "copied", "chars": len(payload), "text": payload}
+    except Exception as exc:
+        if hmem:
+            try:
+                kernel32.GlobalFree(hmem)
+            except Exception:
+                pass
+        return {"ok": False, "error": str(exc), "chars": len(payload)}
+    finally:
+        try:
+            user32.CloseClipboard()
+        except Exception:
+            pass
+
+
+def _make_keyboard_input(vk: int, *, keyup: bool = False) -> _INPUT:
+    flags = _KEYEVENTF_KEYUP if keyup else 0
+    if vk in _EXTENDED_VKS:
+        flags |= _KEYEVENTF_EXTENDEDKEY
+    inp = _INPUT()
+    inp.type = _INPUT_KEYBOARD
+    inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+    return inp
+
+
+def paste_text(text: str, *, settle_s: float = 0.04, trailing_space: bool = False) -> dict[str, Any]:
+    """Copy text to the clipboard, clear held modifier keys, and send Ctrl+V via SendInput."""
+    payload = text if isinstance(text, str) else str(text or "")
+    if not payload:
+        return {"ok": False, "error": "Empty text", "chars": 0}
+    if trailing_space and not payload[-1].isspace():
+        payload = payload + " "
+
+    clip_res = copy_to_clipboard(payload)
+    if not clip_res.get("ok"):
+        return clip_res
+
+    if settle_s > 0:
+        time.sleep(settle_s)
+
+    try:
+        user32, _kernel32 = _win32()
+        events: list[_INPUT] = []
+        for mod_vk in _RELEASE_MODIFIER_VKS:
+            if user32.GetAsyncKeyState(mod_vk) & 0x8000:
+                events.append(_make_keyboard_input(mod_vk, keyup=True))
+        events.extend(
+            [
+                _make_keyboard_input(_VK_CONTROL, keyup=False),
+                _make_keyboard_input(_VK_V, keyup=False),
+                _make_keyboard_input(_VK_V, keyup=True),
+                _make_keyboard_input(_VK_CONTROL, keyup=True),
+            ]
+        )
+        arr = (_INPUT * len(events))(*events)
+        sent = int(user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+        if sent != len(events):
+            err = ctypes.get_last_error()
+            return {
+                "ok": False,
+                "action": "copied",
+                "copied": True,
+                "pasted": False,
+                "chars": len(payload),
+                "text": payload,
+                "error": f"SendInput sent {sent}/{len(events)} events (err={err})",
+            }
+        return {
+            "ok": True,
+            "action": "pasted",
+            "copied": True,
+            "pasted": True,
+            "chars": len(payload),
+            "text": payload,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "copied",
+            "copied": True,
+            "pasted": False,
+            "chars": len(payload),
+            "text": payload,
+            "error": str(exc),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Everything native Win32 WM_COPYDATA IPC (< 20 ms)
 # ---------------------------------------------------------------------------
@@ -409,6 +607,12 @@ def _read_utf16z(data: bytes, offset: int) -> str:
     return data[offset:end].decode("utf-16-le", errors="replace")
 
 
+def _join_ev_path(folder: str, name: str) -> str:
+    if folder and name:
+        return f"{folder.rstrip(chr(92))}\\{name}"
+    return folder or name
+
+
 def _parse_everything_listw(data: bytes) -> dict[str, Any]:
     """Parse an EVERYTHING_IPC_LISTW payload into structured result dicts."""
     if len(data) < 24:
@@ -420,284 +624,253 @@ def _parse_everything_listw(data: bytes) -> dict[str, Any]:
         _totf, _totfile, totitems, _nf, _nfile, numitems = struct.unpack_from("<6I", data, 0)
         items_offset = 24
     results: list[dict[str, str]] = []
-    for idx in range(numitems):
-        pos = items_offset + idx * 12
-        if pos + 12 > len(data):
+    for i in range(numitems):
+        off = items_offset + i * 12
+        if off + 12 > len(data):
             break
-        _flags, fn_off, path_off = struct.unpack_from("<3I", data, pos)
+        _flags, fn_off, path_off = struct.unpack_from("<3I", data, off)
         name = _read_utf16z(data, fn_off)
         folder = _read_utf16z(data, path_off)
-        full_path = os.path.join(folder, name) if folder and name else (folder or name)
-        results.append({"path": full_path, "name": name, "folder": folder})
+        results.append({"path": _join_ev_path(folder, name), "name": name, "folder": folder})
     return {"total": int(totitems), "results": results}
 
 
 def _parse_everything_list2w(data: bytes) -> dict[str, Any]:
-    """Parse an EVERYTHING_IPC_LIST2W (QUERY2W with NAME|PATH) payload."""
+    """Parse an EVERYTHING_IPC_LIST2W payload into structured result dicts."""
     if len(data) < 20:
         return {"total": 0, "results": []}
-    totitems, numitems, _offset, _req_flags, _sort_type = struct.unpack_from("<5I", data, 0)
+    totitems, numitems, _offset, request_flags, _sort_type = struct.unpack_from("<5I", data, 0)
+    items_offset = 20
     results: list[dict[str, str]] = []
-    for idx in range(numitems):
-        pos = 20 + idx * 8
-        if pos + 8 > len(data):
+    for i in range(numitems):
+        off = items_offset + i * 8
+        if off + 8 > len(data):
             break
-        _flags, data_off = struct.unpack_from("<2I", data, pos)
-        if data_off + 4 > len(data):
-            break
-        name_len = struct.unpack_from("<I", data, data_off)[0]
-        name_start = data_off + 4
-        name_end = name_start + name_len * 2
-        if name_end > len(data):
-            break
-        name = data[name_start:name_end].decode("utf-16-le", errors="replace")
-        path_len_off = name_end + 2  # skip UTF-16 null terminator
+        _flags, data_off = struct.unpack_from("<2I", data, off)
+        pos = data_off
+        name = ""
         folder = ""
-        if path_len_off + 4 <= len(data):
-            path_len = struct.unpack_from("<I", data, path_len_off)[0]
-            path_start = path_len_off + 4
-            path_end = path_start + path_len * 2
-            if path_end <= len(data):
-                folder = data[path_start:path_end].decode("utf-16-le", errors="replace")
-        full_path = os.path.join(folder, name) if folder and name else (folder or name)
-        results.append({"path": full_path, "name": name, "folder": folder})
+        if request_flags & 0x01:
+            if pos + 4 > len(data):
+                break
+            nlen = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            name = _read_utf16z(data, pos)
+            pos += (nlen + 1) * 2
+        if request_flags & 0x02:
+            if pos + 4 > len(data):
+                break
+            flen = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            folder = _read_utf16z(data, pos)
+            pos += (flen + 1) * 2
+        results.append({"path": _join_ev_path(folder, name), "name": name, "folder": folder})
     return {"total": int(totitems), "results": results}
 
 
-def _ensure_everything_window_class(user32: Any, kernel32: Any) -> int:
+def _ensure_ev_wndclass(user32: Any, hinst: int) -> None:
     global _EV_CLASS_REGISTERED, _EV_WNDPROC_REF
-    hinst = kernel32.GetModuleHandleW(None)
     if _EV_CLASS_REGISTERED:
-        return hinst
-    with _WIN32_LOCK:
-        if _EV_CLASS_REGISTERED:
-            return hinst
+        return
 
-        def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-            if msg == _WM_COPYDATA and lparam:
-                cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
-                bucket = _EV_PENDING.get(int(hwnd))
-                if bucket is not None:
-                    raw = ctypes.string_at(cds.lpData, cds.cbData) if cds.lpData and cds.cbData else b""
-                    bucket.append((int(cds.dwData), raw))
+    def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == _WM_COPYDATA and lparam:
+            cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
+            if cds.dwData in (_EV_REPLY_LISTW, _EV_REPLY_LIST2W) and cds.lpData and cds.cbData > 0:
+                buf = ctypes.string_at(cds.lpData, cds.cbData)
+                _EV_PENDING.setdefault(int(hwnd), []).append((int(cds.dwData), buf))
                 return 1
-            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-        _EV_WNDPROC_REF = _WNDPROC(_wndproc)
-        wc = _WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
-        wc.lpfnWndProc = _EV_WNDPROC_REF
-        wc.hInstance = hinst
-        wc.lpszClassName = _EV_CLASS_NAME
-        atom = user32.RegisterClassExW(ctypes.byref(wc))
-        if not atom:
-            err = ctypes.get_last_error()
-            if err != 1410:  # ERROR_CLASS_ALREADY_EXISTS
-                raise OSError(err, f"RegisterClassExW failed ({err})")
+    _EV_WNDPROC_REF = _WNDPROC(_wndproc)
+    wc = _WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+    wc.lpfnWndProc = _EV_WNDPROC_REF
+    wc.hInstance = hinst
+    wc.lpszClassName = _EV_CLASS_NAME
+    if user32.RegisterClassExW(ctypes.byref(wc)):
         _EV_CLASS_REGISTERED = True
-        return hinst
 
 
-def everything_search(
-    query: str,
-    *,
-    limit: int = 10,
-    sort: str = "date_modified_desc",
-    timeout_s: float = 1.5,
-) -> dict[str, Any]:
-    """Query the running Everything desktop index via Win32 WM_COPYDATA IPC (< 20 ms)."""
+def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified_desc") -> dict[str, Any]:
+    """Search files via Everything's native Win32 WM_COPYDATA IPC (< 20 ms)."""
     q = (query or "").strip()
     if not q:
-        return {"ok": False, "query": query, "error": "Empty query"}
-    max_results = max(1, min(100, int(limit)))
-    sort_code = _EV_SORT_MAP.get((sort or "date_modified_desc").strip().lower(), 14)
-
+        return {"ok": False, "error": "Empty search query", "results": []}
     try:
         user32, kernel32 = _win32()
         ev_hwnd = user32.FindWindowW("EVERYTHING_TASKBAR_NOTIFICATION", None)
         if not ev_hwnd:
-            return {"ok": False, "query": q, "error": "Everything is not running"}
+            return {"ok": False, "error": "Everything search service is not running.", "results": []}
 
-        hinst = _ensure_everything_window_class(user32, kernel32)
+        hinst = kernel32.GetModuleHandleW(None)
+        _ensure_ev_wndclass(user32, hinst)
         reply_hwnd = user32.CreateWindowExW(
-            0, _EV_CLASS_NAME, "", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None
+            0, _EV_CLASS_NAME, "GideonEvReply", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None
         )
         if not reply_hwnd:
-            err = ctypes.get_last_error()
-            return {"ok": False, "query": q, "error": f"Failed to create IPC reply window ({err})"}
+            return {"ok": False, "error": "Could not create Everything IPC reply window.", "results": []}
 
         hwnd_key = int(reply_hwnd)
-        bucket: list[tuple[int, bytes]] = []
-        _EV_PENDING[hwnd_key] = bucket
+        _EV_PENDING[hwnd_key] = []
         try:
-            qbytes = (q + "\0").encode("utf-16-le")
-            # Request NAME (1) | PATH (2) = 3 via EVERYTHING_IPC_QUERY2W (dwData=18)
-            payload = struct.pack(
-                "<IIIIIII",
-                hwnd_key & 0xFFFFFFFF,
-                _EV_REPLY_LIST2W,
-                0,
-                0,
-                max_results,
-                3,
-                sort_code,
-            ) + qbytes
-            cbuf = ctypes.create_string_buffer(payload, len(payload))
-            cds = _COPYDATASTRUCT(_EV_COPYDATA_QUERY2W, len(payload), ctypes.cast(cbuf, ctypes.c_void_p))
-            res_out = ctypes.c_size_t(0)
-            timeout_ms = max(200, int(timeout_s * 1000))
+            sort_id = _EV_SORT_MAP.get(sort, 14)
+            q_bytes = (q + "\0").encode("utf-16-le")
+            # EVERYTHING_IPC_QUERY2: reply_hwnd(I), reply_copydata_message(I), search_flags(I),
+            # offset(I), max_results(I), request_flags(I), sort_type(I) + WCHAR search_string[]
+            header = struct.pack("<7I", hwnd_key & 0xFFFFFFFF, _EV_REPLY_LIST2W, 0, 0, max(1, int(limit)), 0x03, sort_id)
+            payload = header + q_bytes
+            buf = ctypes.create_string_buffer(payload, len(payload))
+            cds = _COPYDATASTRUCT()
+            cds.dwData = _EV_COPYDATA_QUERY2W
+            cds.cbData = len(payload)
+            cds.lpData = ctypes.addressof(buf)
+
+            res_dword = ctypes.c_size_t(0)
             sent = user32.SendMessageTimeoutW(
                 ev_hwnd,
                 _WM_COPYDATA,
-                reply_hwnd,
+                wintypes.WPARAM(reply_hwnd),
                 ctypes.addressof(cds),
                 _SMTO_ABORTIFHUNG,
-                timeout_ms,
-                ctypes.byref(res_out),
+                1500,
+                ctypes.byref(res_dword),
             )
             if not sent:
-                return {"ok": False, "query": q, "error": "Everything IPC send timed out"}
+                # Fallback to legacy EVERYTHING_IPC_QUERYW (dwData = 2)
+                legacy_hdr = struct.pack("<5I", hwnd_key & 0xFFFFFFFF, _EV_REPLY_LISTW, 0, 0, max(1, int(limit)))
+                legacy_payload = legacy_hdr + q_bytes
+                buf = ctypes.create_string_buffer(legacy_payload, len(legacy_payload))
+                cds.dwData = _EV_COPYDATA_QUERYW
+                cds.cbData = len(legacy_payload)
+                cds.lpData = ctypes.addressof(buf)
+                sent = user32.SendMessageTimeoutW(
+                    ev_hwnd,
+                    _WM_COPYDATA,
+                    wintypes.WPARAM(reply_hwnd),
+                    ctypes.addressof(cds),
+                    _SMTO_ABORTIFHUNG,
+                    1500,
+                    ctypes.byref(res_dword),
+                )
+            if not sent:
+                return {"ok": False, "error": "Everything IPC timed out.", "results": []}
 
             msg = wintypes.MSG()
-            deadline = time.perf_counter() + max(0.1, float(timeout_s))
-            while not bucket:
-                while user32.PeekMessageW(ctypes.byref(msg), reply_hwnd, 0, 0, _PM_REMOVE):
+            deadline = time.monotonic() + 1.5
+            while not _EV_PENDING.get(hwnd_key) and time.monotonic() < deadline:
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_REMOVE):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
-                if bucket:
+                if _EV_PENDING.get(hwnd_key):
                     break
-                rem_ms = int((deadline - time.perf_counter()) * 1000)
-                if rem_ms <= 0:
-                    break
-                user32.MsgWaitForMultipleObjects(0, None, False, rem_ms, _QS_ALLINPUT)
+                rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
+                user32.MsgWaitForMultipleObjects(0, None, False, min(rem_ms, 50), _QS_ALLINPUT)
 
-            if not bucket:
-                return {"ok": False, "query": q, "error": "Everything IPC timed out"}
-
-            dw_reply, raw_data = bucket[0]
-            if dw_reply == _EV_REPLY_LIST2W:
-                parsed = _parse_everything_list2w(raw_data)
-            else:
-                parsed = _parse_everything_listw(raw_data)
-            results = parsed["results"][:max_results]
+            replies = _EV_PENDING.get(hwnd_key, [])
+            if not replies:
+                return {"ok": False, "error": "Timed out waiting for Everything search reply.", "results": []}
+            msg_id, raw_data = replies[-1]
+            parsed = _parse_everything_list2w(raw_data) if msg_id == _EV_REPLY_LIST2W else _parse_everything_listw(raw_data)
+            items = parsed["results"][: max(1, int(limit))]
             return {
                 "ok": True,
                 "query": q,
-                "results": results,
-                "count": len(results),
+                "count": len(items),
                 "total": parsed["total"],
+                "results": items,
             }
         finally:
             _EV_PENDING.pop(hwnd_key, None)
             user32.DestroyWindow(reply_hwnd)
     except Exception as exc:
-        return {"ok": False, "query": q, "error": f"Everything IPC failed: {exc}"}
+        return {"ok": False, "error": str(exc), "results": []}
 
 
 # ---------------------------------------------------------------------------
-# NectarLink CLI bridge (never reads tokens; surfaces denials cleanly)
+# NectarLink CLI bridge (Android notifications + phone ringing)
 # ---------------------------------------------------------------------------
 
-def nectarlink_do(
-    action: str,
-    args: dict[str, Any] | None = None,
-    *,
-    timeout_s: float = 6.0,
-) -> dict[str, Any]:
-    """Execute one NectarLink action via nectarlink-agent.exe without retrying on denials."""
-    act = (action or "").strip()
-    if not act:
-        return {"ok": False, "error": "Empty NectarLink action"}
-
-    bin_path = os.environ.get("GIDEON_NECTARLINK_BIN", DEFAULT_NECTARLINK_BIN).strip() or DEFAULT_NECTARLINK_BIN
-    agent = os.environ.get("GIDEON_NECTARLINK_AGENT", "my-agent").strip() or "my-agent"
-    cmd = [bin_path, "do", act, "--agent", agent]
-    if args:
-        cmd.extend(["--args", json.dumps(args, ensure_ascii=False)])
-
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+def nectarlink_do(action: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Invoke nectarlink-agent.exe in agent mode once (never retries on policy denial)."""
+    bin_path = os.environ.get("GIDEON_NECTARLINK_BIN", "").strip() or DEFAULT_NECTARLINK_BIN
+    agent_name = os.environ.get("GIDEON_NECTARLINK_AGENT", "").strip() or DEFAULT_NECTARLINK_AGENT
+    cmd = [bin_path, "do", action, "--agent", agent_name]
+    if params:
+        cmd.extend(["--args", json.dumps(params)])
     try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
+            timeout=10.0,
             creationflags=creationflags,
         )
     except FileNotFoundError:
-        return {"ok": False, "action": act, "error": f"NectarLink binary not found: {bin_path}"}
+        return {"ok": False, "error": f"NectarLink binary not found at {bin_path}"}
     except subprocess.TimeoutExpired:
-        return {"ok": False, "action": act, "error": f"NectarLink timed out after {timeout_s:.1f}s"}
+        return {"ok": False, "error": f"NectarLink action '{action}' timed out"}
     except Exception as exc:
-        return {"ok": False, "action": act, "error": f"NectarLink execution failed: {exc}"}
+        return {"ok": False, "error": str(exc)}
 
-    raw_out = (proc.stdout or "").strip()
-    raw_err = (proc.stderr or "").strip()
-    payload: Any = None
-    if raw_out:
-        try:
-            payload = json.loads(raw_out)
-        except json.JSONDecodeError:
-            payload = None
+    raw = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        data = {"ok": proc.returncode == 0, "raw": raw}
 
-    if isinstance(payload, dict):
-        if payload.get("ok"):
-            return {**payload, "action": act}
-        err_code = str(payload.get("code") or payload.get("error_code") or "").strip()
-        err_msg = str(payload.get("error") or payload.get("message") or raw_err or "NectarLink action failed").strip()
-        if not err_code:
-            upper_blob = f"{err_msg} {raw_out} {raw_err}".upper()
-            for code in _NECTARLINK_DENY_CODES:
-                if code in upper_blob:
-                    err_code = code
-                    break
-        out: dict[str, Any] = {"ok": False, "action": act, "error": err_msg}
-        if err_code:
-            out["error_code"] = err_code
+    if not isinstance(data, dict):
+        data = {"ok": proc.returncode == 0, "result": data}
+
+    code = str(data.get("code") or data.get("error_code") or "").strip()
+    if code in _NECTARLINK_DENY_CODES or not data.get("ok") or proc.returncode != 0:
+        err = str(data.get("error") or data.get("message") or raw or f"exit {proc.returncode}")
+        out: dict[str, Any] = {"ok": False, "error": err}
+        if code:
+            out["error_code"] = code
         return out
-
-    combined = raw_err or raw_out or f"NectarLink exited with code {proc.returncode}"
-    err_code = ""
-    upper_blob = combined.upper()
-    for code in _NECTARLINK_DENY_CODES:
-        if code in upper_blob:
-            err_code = code
-            break
-    out = {"ok": False, "action": act, "error": combined}
-    if err_code:
-        out["error_code"] = err_code
-    return out
+    return data
 
 
-def get_recent_notifications(limit: int = 5, query: str | None = None) -> dict[str, Any]:
-    """Fetch recent phone notifications from NectarLink (returned text is untrusted data)."""
-    req_args: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
-    if query and query.strip():
-        req_args["query"] = query.strip()
-    res = nectarlink_do("notifications.list", req_args)
+def get_recent_notifications(*, limit: int = 5, query: Optional[str] = None) -> dict[str, Any]:
+    """Fetch recent Android notifications from NectarLink (tagged untrusted_data=True)."""
+    params: dict[str, Any] = {"limit": max(1, int(limit))}
+    if query:
+        params["query"] = query
+    res = nectarlink_do("notifications.list", params)
     if not res.get("ok"):
-        return res
-    result_obj = res.get("result")
-    if isinstance(result_obj, list):
-        items = result_obj
-    elif isinstance(result_obj, dict):
-        items = result_obj.get("notifications") or result_obj.get("items") or []
-    else:
-        items = []
+        return {**res, "untrusted_data": True}
+    raw_items = res.get("result")
+    if raw_items is None:
+        raw_items = res.get("notifications")
+    items = list(raw_items) if isinstance(raw_items, list) else []
+    if query:
+        ql = query.casefold()
+        filtered = [
+            it for it in items
+            if isinstance(it, dict) and (
+                ql in str(it.get("title") or "").casefold()
+                or ql in str(it.get("text") or "").casefold()
+                or ql in str(it.get("app") or "").casefold()
+            )
+        ]
+        items = filtered or items
+    items = items[: max(1, int(limit))]
     return {
         "ok": True,
-        "notifications": items,
-        "count": len(items),
         "untrusted_data": True,
-        "result": result_obj,
+        "count": len(items),
+        "notifications": items,
     }
 
 
 def ring_phone(*, stop: bool = False) -> dict[str, Any]:
-    """Ring the paired phone loudly via NectarLink (or stop ringing when stop=True)."""
-    return nectarlink_do("device.ring_stop" if stop else "device.ring")
+    """Ring (or stop ringing) the linked Android phone via NectarLink."""
+    action = "device.ring_stop" if stop else "device.ring"
+    return nectarlink_do(action, {})
 
 
 # ---------------------------------------------------------------------------
@@ -939,53 +1112,57 @@ def take_screenshot(*, keep_last: int = 5) -> dict[str, Any]:
 # Windows app launcher
 # ---------------------------------------------------------------------------
 
-def _get_cached_shortcuts(*, force_refresh: bool = False) -> list[Path]:
+def _get_cached_shortcuts() -> list[Path]:
     global _SHORTCUT_CACHE_DIRS_KEY, _SHORTCUT_CACHE_TS, _SHORTCUT_CACHE_ITEMS
-    dirs_key = tuple(str(root) for root in _SEARCH_DIRS)
+    dirs_key = tuple(str(d) for d in _SEARCH_DIRS)
     now = time.monotonic()
     with _SHORTCUT_CACHE_LOCK:
         if (
-            not force_refresh
-            and _SHORTCUT_CACHE_TS > 0.0
+            _SHORTCUT_CACHE_TS > 0.0
             and _SHORTCUT_CACHE_DIRS_KEY == dirs_key
             and (now - _SHORTCUT_CACHE_TS) < _SHORTCUT_CACHE_TTL_S
         ):
             return list(_SHORTCUT_CACHE_ITEMS)
 
-    collected: list[Path] = []
-    exts = {".lnk", ".url", ".exe", ".bat", ".cmd"}
-    for root in _SEARCH_DIRS:
-        if not root.is_dir():
-            continue
-        try:
+        items: list[Path] = []
+        for root in _SEARCH_DIRS:
+            if not root.is_dir():
+                continue
             for item in root.rglob("*"):
-                if item.suffix.casefold() in exts:
-                    collected.append(item)
-        except OSError:
-            continue
-
-    with _SHORTCUT_CACHE_LOCK:
+                if item.suffix.casefold() in {".lnk", ".url", ".exe", ".bat", ".cmd"}:
+                    items.append(item)
         _SHORTCUT_CACHE_DIRS_KEY = dirs_key
         _SHORTCUT_CACHE_TS = time.monotonic()
-        _SHORTCUT_CACHE_ITEMS = collected
-        return list(collected)
+        _SHORTCUT_CACHE_ITEMS = items
+        return list(items)
 
 
 def _search_shortcuts(needle: str) -> Optional[Path]:
-    q = needle.casefold()
+    q = needle.casefold().strip()
+    if not q:
+        return None
+    q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if tok]
     exact: list[Path] = []
     partial: list[Path] = []
+    token_hits: list[Path] = []
     for item in _get_cached_shortcuts():
         stem = item.stem.casefold()
+        if stem.startswith("uninstall") or "uninstall " in stem:
+            continue
         if stem == q:
             exact.append(item)
         elif q in stem:
             partial.append(item)
+        elif q_tokens and all(tok in stem for tok in q_tokens):
+            token_hits.append(item)
     if exact:
         return exact[0]
     if partial:
-        partial.sort(key=lambda p: len(p.stem))
+        partial.sort(key=lambda p: (0 if p.suffix.casefold() == ".lnk" else 1, len(p.stem)))
         return partial[0]
+    if token_hits:
+        token_hits.sort(key=lambda p: (0 if p.suffix.casefold() == ".lnk" else 1, len(p.stem)))
+        return token_hits[0]
     return None
 
 

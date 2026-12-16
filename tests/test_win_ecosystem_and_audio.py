@@ -146,6 +146,10 @@ class TestWinEcosystemTools(unittest.TestCase):
         cmd = mock_run.call_args.args[0]
         self.assertIn("notifications.list", cmd)
         self.assertIn("--agent", cmd)
+        self.assertIn("my-agent", cmd)
+        self.assertIn("--args", cmd)
+        self.assertNotIn("--params", cmd)
+        self.assertNotIn("--json", cmd)
 
         for code in ("CONFIRM_DENIED", "SCOPE_DENIED", "READ_ONLY", "AGENT_ACCESS_OFF"):
             with self.subTest(code=code):
@@ -410,6 +414,308 @@ class TestTTSAndDuckingEnhancements(unittest.TestCase):
                 self.assertAlmostEqual(restore_vals[-1], 0.8, places=4)
         finally:
             ducker.close()
+
+    def test_audio_ducker_multi_session_and_unduck_stale_mpv(self):
+        def _make_vol(init_v: float) -> tuple[MagicMock, list[float]]:
+            m = MagicMock()
+            state = [init_v]
+            m.GetMasterVolume.side_effect = lambda: state[0]
+            m.SetMasterVolume.side_effect = lambda val, _ctx: state.__setitem__(0, float(val))
+            return m, state
+
+        vol1, s1 = _make_vol(0.7)
+        vol2, s2 = _make_vol(0.9)
+        vol_mpv_late, s_mpv = _make_vol(0.05)
+
+        ducker = ducking_win.AudioDucker(
+            duck_level=0.05,
+            duck_steps=1,
+            duck_duration_s=0.0,
+            restore_steps=1,
+            restore_duration_s=0.0,
+        )
+        try:
+            sessions_phase1 = [
+                (("sid-a", 1234, "Noctis.exe", 0), vol1),
+                (("sid-b", 1234, "Noctis.exe", 1), vol2),
+            ]
+            with patch.object(ducker, "_iter_sessions", return_value=sessions_phase1):
+                ducker.duck()
+                deadline = time.monotonic() + 1.0
+                while (s1[0] > 0.05 or s2[0] > 0.05) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(s1[0], 0.035, places=4)
+                self.assertAlmostEqual(s2[0], 0.045, places=4)
+
+            # Simulate mpv.exe spawning mid-turn with a stale 5% Windows Mixer volume before restore
+            sessions_phase2 = [
+                (("sid-a", 1234, "Noctis.exe", 0), vol1),
+                (("sid-b", 1234, "Noctis.exe", 1), vol2),
+                (("sid-mpv", 6308, "mpv.exe", 2), vol_mpv_late),
+            ]
+            with patch.object(ducker, "_iter_sessions", return_value=sessions_phase2):
+                ducker.restore()
+                deadline = time.monotonic() + 1.0
+                while (s1[0] < 0.69 or s2[0] < 0.89 or s_mpv[0] < 0.99) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(s1[0], 0.7, places=4)
+                self.assertAlmostEqual(s2[0], 0.9, places=4)
+                self.assertAlmostEqual(s_mpv[0], 1.0, places=4)
+
+                # Explicit unduck_process also rescues a stale 5% mpv.exe when not ducked
+                s_mpv[0] = 0.05
+                ducker.unduck_process("mpv.exe")
+                deadline = time.monotonic() + 1.0
+                while s_mpv[0] < 0.99 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(s_mpv[0], 1.0, places=4)
+        finally:
+            ducker.close()
+
+    def test_audio_ducker_skips_protected_processes_and_rescues_own_session(self):
+        def _make_sess(pid: int, name: str, init_v: float):
+            sess = MagicMock()
+            sess.ProcessId = pid
+            sess.Process = MagicMock()
+            sess.Process.name.return_value = name
+            sess.InstanceIdentifier = f"sid-{pid}-{name}"
+            vol = MagicMock()
+            state = [init_v]
+            vol.GetMasterVolume.side_effect = lambda: state[0]
+            vol.SetMasterVolume.side_effect = lambda val, _ctx: state.__setitem__(0, float(val))
+            sess.SimpleAudioVolume = vol
+            return sess, state
+
+        own_sess, own_vol = _make_sess(os.getpid(), "pythonw.exe", 0.05)
+        ppid_sess, ppid_vol = _make_sess(os.getppid() or 99998, "pythonw.exe", 1.0)
+        other_pyw, other_pyw_vol = _make_sess(77771, "pythonw.exe", 1.0)
+        bc_sess, bc_vol = _make_sess(77772, "bluecaster-core.exe", 1.0)
+        wh_sess, wh_vol = _make_sess(77773, "windhawk-mod.exe", 1.0)
+        noctis_sess, noctis_vol = _make_sess(77774, "Noctis.exe", 0.8)
+
+        ducker = ducking_win.AudioDucker(
+            duck_level=0.05,
+            duck_steps=1,
+            duck_duration_s=0.0,
+            restore_steps=1,
+            restore_duration_s=0.0,
+        )
+        try:
+            all_raw = [own_sess, ppid_sess, other_pyw, bc_sess, wh_sess, noctis_sess]
+            with patch.object(ducker, "_raw_sessions", return_value=all_raw):
+                yielded = [(k[1], k[2]) for k, _ in ducker._iter_sessions()]
+                self.assertEqual(yielded, [(77774, "Noctis.exe")])
+
+                ducker.duck()
+                deadline = time.monotonic() + 1.0
+                while noctis_vol[0] > 0.1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(noctis_vol[0], 0.04, places=4)
+                # Protected sessions must NEVER be ducked; stale own session must be rescued -> 1.0
+                self.assertAlmostEqual(own_vol[0], 1.0, places=4)
+                self.assertAlmostEqual(ppid_vol[0], 1.0, places=4)
+                self.assertAlmostEqual(other_pyw_vol[0], 1.0, places=4)
+                self.assertAlmostEqual(bc_vol[0], 1.0, places=4)
+                self.assertAlmostEqual(wh_vol[0], 1.0, places=4)
+
+                # Intentional 0.96 on own session is NOT touched by _rescue_own_session
+                own_vol[0] = 0.96
+                ducker.restore()
+                deadline = time.monotonic() + 1.0
+                while noctis_vol[0] < 0.79 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(own_vol[0], 0.96, places=4)
+                self.assertAlmostEqual(noctis_vol[0], 0.8, places=4)
+        finally:
+            ducker.close()
+
+    def test_audio_ducker_persists_state_recovers_on_restart_and_ducks_mid_turn_mpv(self):
+        def _make_vol(init_v: float):
+            m = MagicMock()
+            state = [init_v]
+            m.GetMasterVolume.side_effect = lambda: state[0]
+            m.SetMasterVolume.side_effect = lambda val, _ctx: state.__setitem__(0, float(val))
+            return m, state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "duck_state.json"
+            t3_vol, t3_state = _make_vol(0.05)
+            mpv_vol, mpv_state = _make_vol(1.0)
+
+            # Simulate crash recovery from a previous daemon that died while T3 Code was ducked from 0.85 -> 0.05
+            state_path.write_text(
+                json.dumps({"duck_level": 0.05, "procs": {"t3 code (nightly).exe": 0.85}}),
+                encoding="utf-8",
+            )
+            ducker = ducking_win.AudioDucker(
+                duck_level=0.05,
+                duck_steps=1,
+                duck_duration_s=0.0,
+                restore_steps=1,
+                restore_duration_s=0.0,
+                state_path=state_path,
+            )
+            try:
+                with patch.object(
+                    ducker,
+                    "_iter_sessions",
+                    return_value=[(("sid-t3", 5984, "T3 Code (Nightly).exe", 0), t3_vol)],
+                ):
+                    ducker._recover_stale_state_on_startup()
+                    self.assertAlmostEqual(t3_state[0], 0.85, places=4)
+                    self.assertFalse(state_path.exists())
+
+                    # Duck -> spawn mpv mid-turn -> unduck_process("mpv.exe") ducks mpv during reply -> restore ramps both up
+                    ducker.duck()
+                    deadline = time.monotonic() + 1.0
+                    while t3_state[0] > 0.1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(state_path.is_file())
+
+                with patch.object(
+                    ducker,
+                    "_iter_sessions",
+                    return_value=[
+                        (("sid-t3", 5984, "T3 Code (Nightly).exe", 0), t3_vol),
+                        (("sid-mpv", 15736, "mpv.exe", 1), mpv_vol),
+                    ],
+                ):
+                    ducker.unduck_process("mpv.exe")
+                    deadline = time.monotonic() + 1.0
+                    while mpv_state[0] > 0.1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertAlmostEqual(mpv_state[0], 0.05, places=4)
+
+                    ducker.restore()
+                    deadline = time.monotonic() + 1.0
+                    while (t3_state[0] < 0.84 or mpv_state[0] < 0.99) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertAlmostEqual(t3_state[0], 0.85, places=4)
+                    self.assertAlmostEqual(mpv_state[0], 1.0, places=4)
+                    self.assertFalse(state_path.exists())
+            finally:
+                ducker.close()
+
+
+class TestMusicClassificationAndNormalizer(unittest.TestCase):
+    def test_is_catalog_miss_error_strict_reason_check(self):
+        self.assertTrue(
+            music_win.is_catalog_miss_error(
+                music_win.MusicError("No tracks matched the selection", code=2, reason="catalog_miss")
+            )
+        )
+        self.assertFalse(
+            music_win.is_catalog_miss_error(
+                music_win.MusicError("mpv did not start the requested queue", code=2, reason="playback_error")
+            )
+        )
+        self.assertFalse(
+            music_win.is_catalog_miss_error(
+                music_win.MusicError("No playable local files found on disk", code=2, reason="file_missing")
+            )
+        )
+        # Legacy code=2 errors without reason="catalog_miss" must NOT match
+        self.assertFalse(music_win.is_catalog_miss_error(music_win.MusicError("mpv failure", code=2)))
+        self.assertFalse(music_win.is_catalog_miss_error(RuntimeError("boom")))
+
+        with self.assertRaises(music_win.MusicError) as mood_ctx:
+            music_win.resolve_mood("nonexistent-mood-xyz")
+        self.assertTrue(music_win.is_catalog_miss_error(mood_ctx.exception))
+
+        with self.assertRaises(music_win.MusicError) as genre_ctx:
+            music_win.resolve_genre("nonexistent-genre-xyz")
+        self.assertTrue(music_win.is_catalog_miss_error(genre_ctx.exception))
+
+        with self.assertRaises(music_win.MusicError) as track_ctx:
+            music_win._find_track([], "missing song")
+        self.assertTrue(music_win.is_catalog_miss_error(track_ctx.exception))
+
+    def test_play_local_inprocess_classifies_catalog_miss_vs_mpv_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            track_path = Path(tmp) / "test.flac"
+            track_path.write_bytes(b"fLaC")
+            fake_tracks = [
+                {
+                    "id": 1,
+                    "artist": "Daft Punk",
+                    "title": "Veridis Quo",
+                    "album": "Discovery",
+                    "canonical_genre": "electronic",
+                    "moods": ["chill"],
+                    "path": str(track_path),
+                    "length_sec": 344,
+                }
+            ]
+            fake_lib = ({"tracks": fake_tracks}, fake_tracks)
+
+            with (
+                patch.object(music_win, "load_library", return_value=fake_lib),
+                patch.object(music_win, "mpv_client", side_effect=AssertionError("must not start mpv on catalog miss")),
+            ):
+                with self.assertRaises(music_win.MusicError) as miss_ctx:
+                    music_win.play_local_inprocess(search="Nonexistent Song XYZ")
+                self.assertTrue(music_win.is_catalog_miss_error(miss_ctx.exception))
+                self.assertEqual(miss_ctx.exception.reason, "catalog_miss")
+
+            fake_client = MagicMock()
+            fake_client.get.return_value = 0
+            with (
+                patch.object(music_win, "load_library", return_value=fake_lib),
+                patch.object(music_win, "write_queue"),
+                patch.object(music_win, "mpv_client", return_value=fake_client),
+                patch.object(music_win.time, "monotonic", side_effect=[0.0, 0.1, 5.0]),
+                patch.object(music_win.time, "sleep"),
+            ):
+                with self.assertRaises(music_win.MusicError) as mpv_ctx:
+                    music_win.play_local_inprocess(artist="Daft Punk")
+                self.assertEqual(mpv_ctx.exception.code, 2)
+                self.assertEqual(mpv_ctx.exception.reason, "playback_error")
+                self.assertFalse(music_win.is_catalog_miss_error(mpv_ctx.exception))
+
+    def test_normalize_play_music_request(self):
+        cases = [
+            (("popular music", "auto", "Play something."), ("shuffle", "")),
+            (("local music", "local", "Play something locally."), ("shuffle", "")),
+            (("all songs", "local", "Play something locally."), ("shuffle", "")),
+            (("", "shuffle", ""), ("shuffle", "")),
+            (("top hits", "auto", ""), ("shuffle", "")),
+            (("Veridis Quo by Daft Punk", "auto", "Play Veridis Quo by Daft Punk."), ("auto", "Veridis Quo by Daft Punk")),
+            (("Something by The Beatles", "auto", "Play Something by The Beatles."), ("auto", "Something by The Beatles")),
+            (("Music by Madonna", "auto", "Play Music by Madonna."), ("auto", "Music by Madonna")),
+            (("popular music", "auto", "Play popular music."), ("auto", "popular music")),
+            (("anything", "online", "Play anything"), ("online", "anything")),
+        ]
+        for (query, mode, utt), expected in cases:
+            with self.subTest(query=query, mode=mode, utt=utt):
+                self.assertEqual(
+                    music_win.normalize_play_music_request(query, mode, user_utterance=utt),
+                    expected,
+                )
+
+    def test_reflex_tier0_expanded_local_play_literals(self):
+        for phrase in (
+            "play something locally",
+            "shuffle my library",
+            "play local music",
+            "play my music",
+            "shuffle music",
+            "shuffle local music",
+            "play random music",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    reflex_win.parse_tier0(phrase),
+                    {"intent": "music_play_local_shuffle", "summary": "playing local library"},
+                )
+
+        for non_hit in (
+            "play something by the beatles",
+            "play music by madonna",
+            "play chill music",
+            "play daft punk",
+        ):
+            with self.subTest(non_hit=non_hit):
+                self.assertIsNone(reflex_win.parse_tier0(non_hit))
 
 
 if __name__ == "__main__":

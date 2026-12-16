@@ -22,7 +22,7 @@ at top-center without stealing focus or overlapping fullscreen apps/games.
   (~0% CPU when idle and hidden).
 - Renders pure jet-black (`#000000`) Apple Dynamic Island pill states with SF Pro typography and the 2-strand Direct2D Plasma Thread:
   - **Listening** (`#38BDF8` cyan): localized radial glow + live-audio Plasma Thread (`HOT MIC` badge only when hot-mic is active).
-  - **Thinking** (`#FBBF24` amber): shimmering amber Plasma Thread + truncated transcript.
+  - **Thinking** (`#FBBF24` amber): shimmering amber Plasma Thread + Thinking or active tool status.
   - **Speaking** (`#34D399` emerald): reactive Plasma Thread + reply preview + engine tag.
   - **Error** (`#FB7185` coral): coral Plasma Thread + brief error notice.
   - **Idle**: holds briefly after speaking finishes, smoothly fades & slides out, and hides.
@@ -120,8 +120,8 @@ constexpr int SHADOW_PAD_TOP = 10;
 constexpr int SHADOW_PAD_BOTTOM = 18;
 constexpr float PLASMA_WIDTH_PX = 56.0f;
 constexpr float PLASMA_HEIGHT_PX = 24.0f;
-constexpr float MARQUEE_HOLD_START_S = 0.65f;
-constexpr float MARQUEE_SPEED_PX_S = 72.0f;
+constexpr float MARQUEE_HOLD_START_S = 0.45f;
+constexpr float MARQUEE_SPEED_PX_S = 92.0f;
 constexpr float MARQUEE_FEATHER_PX = 14.0f;
 
 struct Settings {
@@ -986,7 +986,7 @@ public:
         }
         if (marqueeOverflowPx > 2.0f) {
             float featherW = std::min(MARQUEE_FEATHER_PX, textViewportW * 0.4f);
-            if (marqueeScrollX > 2.0f && featherW > 1.0f) {
+            if (marqueeScrollX > 1.0f && featherW > 1.0f) {
                 const D2D1_GRADIENT_STOP leftStops[] = {
                     {0.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, bgAlpha)},
                     {1.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f)},
@@ -1038,6 +1038,55 @@ public:
         BLENDFUNCTION blend{AC_SRC_OVER, 0, alphaByte, AC_SRC_ALPHA};
         UpdateLayeredWindow(hwnd_, screenDC, &ptDst, &sz, memDC_, &ptSrc, 0, &blend, ULW_ALPHA);
         ReleaseDC(nullptr, screenDC);
+        lastX_ = x;
+        lastY_ = y;
+        lastW_ = width;
+        lastH_ = height;
+        lastAlpha_ = alphaByte;
+        lastState_ = state;
+        lastPrimary_ = primaryText;
+        lastBadge_ = engineBadge;
+        lastBgOpacity_ = bgOpacityPct;
+        lastFont_ = fontFamily;
+        lastScrollKey_ = static_cast<int>(std::lround(marqueeScrollX * 4.0f));
+        lastOverflowKey_ = static_cast<int>(std::lround(marqueeOverflowPx));
+        hasLastFrame_ = true;
+    }
+
+    bool ShouldSkipRender(
+        int x,
+        int y,
+        int width,
+        int height,
+        float masterOpacity,
+        float audioLevel,
+        float igniteT,
+        GideonState state,
+        const std::wstring& primaryText,
+        const std::wstring& engineBadge,
+        int bgOpacityPct,
+        const std::wstring& fontFamily,
+        float marqueeScrollX,
+        float marqueeOverflowPx) const {
+        if (!hasLastFrame_) return false;
+        const bool hasAudio =
+            (state == GideonState::Listening || state == GideonState::Speaking) && audioLevel >= 0.005f;
+        const bool igniting = (igniteT >= 0.0f && igniteT < 1.0f);
+        if (hasAudio || igniting || state == GideonState::Thinking) {
+            return false;
+        }
+        BYTE alphaByte = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(masterOpacity * 255.0f)), 0, 255));
+        int scrollKey = static_cast<int>(std::lround(marqueeScrollX * 4.0f));
+        int overflowKey = static_cast<int>(std::lround(marqueeOverflowPx));
+        return x == lastX_ && y == lastY_ && width == lastW_ && height == lastH_ &&
+               alphaByte == lastAlpha_ && state == lastState_ &&
+               primaryText == lastPrimary_ && engineBadge == lastBadge_ &&
+               bgOpacityPct == lastBgOpacity_ && fontFamily == lastFont_ &&
+               scrollKey == lastScrollKey_ && overflowKey == lastOverflowKey_;
+    }
+
+    void ResetFrameCache() {
+        hasLastFrame_ = false;
     }
 
 private:
@@ -1124,6 +1173,19 @@ private:
     HGDIOBJ oldBmp_ = nullptr;
     int dibW_ = 0;
     int dibH_ = 0;
+    bool hasLastFrame_ = false;
+    int lastX_ = 0;
+    int lastY_ = 0;
+    int lastW_ = 0;
+    int lastH_ = 0;
+    BYTE lastAlpha_ = 0;
+    GideonState lastState_ = GideonState::Idle;
+    std::wstring lastPrimary_;
+    std::wstring lastBadge_;
+    int lastBgOpacity_ = 0;
+    std::wstring lastFont_;
+    int lastScrollKey_ = 0;
+    int lastOverflowKey_ = 0;
 };
 
 struct OverlayRuntime {
@@ -1157,12 +1219,15 @@ struct OverlayRuntime {
     float plasmaPhase = 0.0f;
     float igniteT = -1.0f;
     std::wstring marqueeText;
+    GideonState marqueeState = GideonState::Idle;
+    bool liveSpeakingActive = false;
     float marqueeElapsedSec = 0.0f;
     float marqueeScrollX = 0.0f;
     float marqueeOverflowPx = 0.0f;
 
     bool windowShown = false;
-    std::chrono::steady_clock::time_point lastTopmostRefresh{};
+    HWND lastFgHwnd = nullptr;
+    int targetWidthHeld = 0;
     UINT currentTimerMs = IDLE_POLL_MS;
     PillRenderer renderer;
 };
@@ -1178,13 +1243,6 @@ double GetCurrentUnixSeconds() {
         return 0.0;
     }
     return static_cast<double>(uli.QuadPart - kEpochDiff100Ns) / 10000000.0;
-}
-
-bool IsGenericListeningDetail(const std::wstring& detail) {
-    return _wcsicmp(detail.c_str(), L"listening") == 0 ||
-           _wcsicmp(detail.c_str(), L"listening...") == 0 ||
-           _wcsicmp(detail.c_str(), L"hot mic") == 0 ||
-           _wcsicmp(detail.c_str(), L"ptt") == 0;
 }
 
 bool IsGenericThinkingDetail(const std::wstring& detail) {
@@ -1213,6 +1271,9 @@ std::wstring FormatModelBadge(const std::wstring& modelRaw, const std::wstring& 
     std::wstring e = ToLowerTrimmed(engineRaw);
     if (!m.empty()) {
         if (m == L"gemini-4-hydrogen" || m == L"hydrogen") return L"HYDROGEN";
+        if (m == L"gemini-4-live" || m == L"models/gemini-4-live") return L"4 LIVE";
+        if (m == L"gemini-3.8-live") return L"3.8 LIVE";
+        if (m == L"gemini-transcribe-live-1") return L"LIVE STT";
         if (m == L"gemini-2.5-flash") return L"2.5 FLASH";
         if (m == L"gemini-3.5-flash-lite") return L"3.5 LITE";
         if (m == L"gemini-3.5-flash") return L"3.5 FLASH";
@@ -1253,6 +1314,8 @@ std::wstring FormatModelBadge(const std::wstring& modelRaw, const std::wstring& 
     if (!e.empty()) {
         if (e == L"codex") return L"CODEX";
         if (e == L"hydrogen") return L"HYDROGEN";
+        if (e == L"gemini_live") return L"4 LIVE";
+        if (e == L"gemini_transcribe_live") return L"LIVE STT";
         if (e == L"agy") return L"AGY";
         if (e == L"local_music") return L"MUSIC";
         if (e == L"win_tools" || e == L"reflex") return L"FAST";
@@ -1327,6 +1390,9 @@ bool PollStateFile(OverlayRuntime* rt) {
 
     auto now = std::chrono::steady_clock::now();
     GideonSnapshot prevSnap = rt->snap;
+    if (next.ts > 0.0 && prevSnap.ts > 0.0 && (next.ts + 1e-6) < prevSnap.ts) {
+        return false;
+    }
     GideonState prevState = prevSnap.state;
     rt->snap = next;
     if (next.state != GideonState::Idle) {
@@ -1334,7 +1400,8 @@ bool PollStateFile(OverlayRuntime* rt) {
         rt->hasShownActive = true;
         rt->inIdleHold = false;
         if (prevState != next.state || prevSnap.hotMic != next.hotMic || prevSnap.ts != next.ts ||
-            prevSnap.detail != next.detail || prevSnap.model != next.model || next.ts <= 0.0) {
+            prevSnap.detail != next.detail || prevSnap.transcript != next.transcript ||
+            prevSnap.reply != next.reply || prevSnap.model != next.model || next.ts <= 0.0) {
             rt->lastActiveChange = now;
         }
         if (prevState == GideonState::Idle) {
@@ -1408,13 +1475,25 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
         targetOpacity = 1.0f;
     } else if (rt->hasShownActive && rt->inIdleHold) {
         auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - rt->idleSince).count();
-        if (elapsedMs < s.idleHoldMs) {
+        long long effectiveHoldMs = static_cast<long long>(s.idleHoldMs);
+        std::wstring dEngine = ToLowerTrimmed(rt->displaySnap.engine);
+        std::wstring dModel = ToLowerTrimmed(rt->displaySnap.model);
+        bool isLiveSpeakingTurn =
+            (rt->displaySnap.state == GideonState::Speaking) &&
+            (dEngine == L"gemini_live" ||
+             dModel == L"gemini-4-live" ||
+             dModel == L"models/gemini-4-live" ||
+             dModel == L"gemini-3.8-live");
+        if (isLiveSpeakingTurn) {
+            effectiveHoldMs = std::min<long long>(effectiveHoldMs, 650LL);
+        }
+        if (elapsedMs < effectiveHoldMs) {
             wantVisible = true;
             targetOpacity = 1.0f;
-        } else if (elapsedMs < s.idleHoldMs + static_cast<long long>(FADE_DURATION_MS)) {
+        } else if (elapsedMs < effectiveHoldMs + static_cast<long long>(FADE_DURATION_MS)) {
             wantVisible = true;
             targetOpacity = std::clamp(
-                1.0f - static_cast<float>(elapsedMs - s.idleHoldMs) / static_cast<float>(FADE_DURATION_MS),
+                1.0f - static_cast<float>(elapsedMs - effectiveHoldMs) / static_cast<float>(FADE_DURATION_MS),
                 0.0f, 1.0f);
         } else {
             wantVisible = false;
@@ -1437,6 +1516,8 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
         rt->widthVel = 0.0f;
         rt->igniteT = -1.0f;
         rt->marqueeText.clear();
+        rt->marqueeState = GideonState::Idle;
+        rt->liveSpeakingActive = false;
         rt->marqueeElapsedSec = 0.0f;
         rt->marqueeScrollX = 0.0f;
         rt->marqueeOverflowPx = 0.0f;
@@ -1448,19 +1529,31 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
     std::wstring badge = FormatModelBadge(disp.model, disp.engine);
 
     switch (disp.state) {
-        case GideonState::Listening:
+        case GideonState::Listening: {
             accent = s.accentListening;
-            primary = (!disp.detail.empty() && !IsGenericListeningDetail(disp.detail))
-                ? disp.detail
-                : L"Listening";
-            badge = disp.hotMic ? L"HOT MIC" : L"";
+            if (!disp.transcript.empty()) {
+                primary = disp.transcript;
+            } else {
+                primary = L"Listening";
+            }
+            std::wstring listenBadge;
+            if (disp.hotMic) {
+                listenBadge = L"HOT MIC";
+            } else {
+                std::wstring mLower = ToLowerTrimmed(disp.model);
+                std::wstring eLower = ToLowerTrimmed(disp.engine);
+                if (badge == L"4 LIVE" || eLower == L"gemini_live" ||
+                    mLower == L"gemini-4-live" || mLower == L"models/gemini-4-live") {
+                    listenBadge = L"4 LIVE";
+                }
+            }
+            badge = listenBadge;
             break;
+        }
         case GideonState::Thinking:
             accent = s.accentThinking;
             if (!disp.detail.empty() && !IsGenericThinkingDetail(disp.detail)) {
                 primary = disp.detail;
-            } else if (!disp.transcript.empty()) {
-                primary = disp.transcript;
             } else {
                 primary = L"Thinking";
             }
@@ -1506,15 +1599,23 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
     if (wantVisible && !rt->animActive) {
         rt->animActive = true;
         rt->currentWidth = static_cast<float>(targetPillW);
+        rt->targetWidthHeld = targetPillW;
         rt->widthVel = 0.0f;
         rt->slideY = -10.0f;
         rt->slideVel = 0.0f;
         rt->opacity = 0.0f;
         rt->igniteT = 0.0f;
         rt->prevAnimState = disp.state;
-    } else if (wantVisible && disp.state != rt->prevAnimState && disp.state != GideonState::Idle) {
-        rt->igniteT = 0.0f;
-        rt->prevAnimState = disp.state;
+    } else if (wantVisible) {
+        if (disp.state != rt->prevAnimState && disp.state != GideonState::Idle) {
+            rt->igniteT = 0.0f;
+            rt->prevAnimState = disp.state;
+        }
+        bool widthSettled = std::fabs(rt->currentWidth - static_cast<float>(rt->targetWidthHeld)) <= 0.75f;
+        if (!(disp.state == GideonState::Listening && widthSettled && rt->targetWidthHeld > 0 &&
+              std::abs(targetPillW - rt->targetWidthHeld) <= 1)) {
+            rt->targetWidthHeld = targetPillW;
+        }
     }
 
     if (rt->animActive) {
@@ -1528,7 +1629,7 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
             rt->opacity = std::max(desiredOp, rt->opacity - dt / EXIT_FADE_S);
         }
 
-        StepCriticallyDampedSpring(&rt->currentWidth, &rt->widthVel, static_cast<float>(targetPillW), dt, 18.0f, 0.35f);
+        StepCriticallyDampedSpring(&rt->currentWidth, &rt->widthVel, static_cast<float>(rt->targetWidthHeld > 0 ? rt->targetWidthHeld : targetPillW), dt, 18.0f, 0.35f);
         StepCriticallyDampedSpring(&rt->slideY, &rt->slideVel, targetSlide, dt, 22.0f, 0.15f);
 
         if (rt->igniteT >= 0.0f && rt->igniteT < 1.0f) {
@@ -1557,15 +1658,61 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
         rt->kick = std::max(rt->kick * std::exp(-dt / 0.18f), std::clamp(beat * 1.8f, 0.0f, 1.0f));
         rt->plasmaPhase += dt * (1.2f + 2.8f * rt->audioLevel + 1.8f * rt->kick);
 
+        bool tailTrackMode = (disp.state == GideonState::Listening);
+        bool marqueeAllowed = (disp.state == GideonState::Speaking || disp.state == GideonState::Error);
+        bool scrollAllowed = tailTrackMode || marqueeAllowed;
+        bool sameState = (disp.state == rt->marqueeState);
+        bool isExtension =
+            sameState &&
+            !rt->marqueeText.empty() &&
+            primary.size() > rt->marqueeText.size() &&
+            primary.rfind(rt->marqueeText.substr(0, std::min<size_t>(12, rt->marqueeText.size())), 0) == 0;
         if (primary != rt->marqueeText) {
+            bool isLiveContinuation =
+                (tailTrackMode || disp.state == GideonState::Speaking) &&
+                sameState &&
+                !rt->marqueeText.empty() &&
+                primary.rfind(rt->marqueeText.substr(0, std::min<size_t>(12, rt->marqueeText.size())), 0) == 0;
             rt->marqueeText = primary;
-            rt->marqueeElapsedSec = 0.0f;
-            rt->marqueeScrollX = 0.0f;
+            rt->marqueeState = disp.state;
+            if (!isLiveContinuation) {
+                rt->marqueeElapsedSec = 0.0f;
+                rt->marqueeScrollX = 0.0f;
+                rt->liveSpeakingActive = false;
+            } else if (disp.state == GideonState::Speaking && isExtension) {
+                rt->liveSpeakingActive = true;
+            }
+        } else if (!sameState) {
+            rt->marqueeState = disp.state;
+            rt->liveSpeakingActive = false;
         }
-        if (overflowPx <= 2.0f) {
+        if (disp.state != GideonState::Speaking) {
+            rt->liveSpeakingActive = false;
+        }
+        bool liveSpeakingStream =
+            (disp.state == GideonState::Speaking) &&
+            (badge == L"4 LIVE" || badge == L"3.8 LIVE" || badge == L"LIVE" ||
+             isExtension || rt->liveSpeakingActive);
+
+        if (!scrollAllowed || overflowPx <= 2.0f) {
             rt->marqueeOverflowPx = 0.0f;
             rt->marqueeElapsedSec = 0.0f;
             rt->marqueeScrollX = 0.0f;
+        } else if (tailTrackMode) {
+            rt->marqueeOverflowPx = overflowPx;
+            rt->marqueeScrollX = overflowPx;
+        } else if (liveSpeakingStream) {
+            rt->marqueeOverflowPx = overflowPx;
+            if (dt <= 0.0f) {
+                rt->marqueeScrollX = overflowPx;
+            } else {
+                float ease = 1.0f - std::exp(-dt * 14.0f);
+                rt->marqueeScrollX += (overflowPx - rt->marqueeScrollX) * ease;
+                if (std::fabs(overflowPx - rt->marqueeScrollX) <= 0.5f) {
+                    rt->marqueeScrollX = overflowPx;
+                }
+            }
+            rt->marqueeScrollX = std::clamp(rt->marqueeScrollX, 0.0f, overflowPx);
         } else {
             rt->marqueeOverflowPx = overflowPx;
             rt->marqueeElapsedSec += dt;
@@ -1583,6 +1730,8 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
             rt->opacity = 0.0f;
             rt->igniteT = -1.0f;
             rt->marqueeText.clear();
+            rt->marqueeState = GideonState::Idle;
+            rt->liveSpeakingActive = false;
             rt->marqueeElapsedSec = 0.0f;
             rt->marqueeScrollX = 0.0f;
             rt->marqueeOverflowPx = 0.0f;
@@ -1600,6 +1749,9 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
         if (rt->windowShown) {
             ShowWindow(hwnd, SW_HIDE);
             rt->windowShown = false;
+            rt->lastFgHwnd = nullptr;
+            rt->targetWidthHeld = 0;
+            rt->renderer.ResetFrameCache();
         }
         return;
     }
@@ -1615,26 +1767,54 @@ void TickOverlay(HWND hwnd, OverlayRuntime* rt) {
     int winX = pillX - SHADOW_PAD_X;
     int winY = pillY - SHADOW_PAD_TOP;
 
-    rt->renderer.Render(
-        winX, winY, winW, winH,
-        rt->opacity, rt->plasmaPhase, rt->audioLevel, rt->kick, rt->igniteT,
-        disp.state, accent, primary, badge, s.backgroundOpacity, s.fontFamily,
-        rt->marqueeScrollX, rt->marqueeOverflowPx);
+    if (!rt->windowShown || !rt->renderer.ShouldSkipRender(
+            winX, winY, winW, winH, rt->opacity, rt->audioLevel, rt->igniteT,
+            disp.state, primary, badge, s.backgroundOpacity, s.fontFamily,
+            rt->marqueeScrollX, rt->marqueeOverflowPx)) {
+        rt->renderer.Render(
+            winX, winY, winW, winH,
+            rt->opacity, rt->plasmaPhase, rt->audioLevel, rt->kick, rt->igniteT,
+            disp.state, accent, primary, badge, s.backgroundOpacity, s.fontFamily,
+            rt->marqueeScrollX, rt->marqueeOverflowPx);
+    }
+
+    HWND diHwnd = FindWindowW(L"Windhawk.DynamicIslandForWindows", nullptr);
+    bool diTopmost = diHwnd && diHwnd != hwnd && IsWindowVisible(diHwnd) &&
+                     ((GetWindowLongW(diHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    HWND insertAfter = diTopmost ? diHwnd : HWND_TOPMOST;
+    HWND fg = GetForegroundWindow();
 
     if (!rt->windowShown) {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         rt->windowShown = true;
-        rt->lastTopmostRefresh = now;
-    } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - rt->lastTopmostRefresh).count() >= 500) {
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        rt->lastTopmostRefresh = now;
+        rt->lastFgHwnd = fg;
+    } else {
+        bool selfTopmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        bool fgChanged = (fg != nullptr && fg != rt->lastFgHwnd);
+        if (fgChanged) {
+            rt->lastFgHwnd = fg;
+            bool fgTopmost = (GetWindowLongW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            if (fg != hwnd && fg != diHwnd && (!selfTopmost || fgTopmost || IsFullscreenActive())) {
+                SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            }
+        } else if (!selfTopmost) {
+            SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
     }
 }
 
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* rt = reinterpret_cast<OverlayRuntime*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_ERASEBKGND:
+            return 1;
         case WM_TIMER:
             if (wParam == TIMER_ID_TICK && rt) {
                 TickOverlay(hwnd, rt);

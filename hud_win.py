@@ -25,6 +25,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import threading
@@ -49,6 +50,10 @@ DEFAULT_Y_OFFSET_STANDALONE = 14
 DEFAULT_IDLE_HOLD_S = 2.2
 DEFAULT_FADE_S = 0.26
 DEFAULT_APPEAR_FADE_S = 0.14
+DICTATION_APPEAR_FADE_S = 0.18
+DICTATION_PASTED_HOLD_S = 0.85
+DICTATION_COPIED_HOLD_S = 1.4
+DICTATION_FADE_S = 0.22
 PLASMA_IGNITE_DURATION_S = 0.85
 AUDIO_LEVEL_FRESH_S = 0.35
 AUDIO_SILENCE_THRESHOLD = 0.03
@@ -57,19 +62,24 @@ DEFAULT_LISTENING_HOT_MIC_STALE_S = 15.0
 DEFAULT_LISTENING_PTT_STALE_S = 35.0
 
 PILL_HEIGHT_PX = 42
+DICTATION_PILL_WIDTH_PX = 212
 MAX_PILL_WIDTH_PX = 540
 SHADOW_PAD_X = 14
 SHADOW_PAD_TOP = 10
 SHADOW_PAD_BOTTOM = 18
 PRIMARY_FONT_SIZE_PX = 15.5
+DICTATION_TEXT_FONT_SIZE_PX = 13.0
 BADGE_FONT_SIZE_PX = 11.5
 
-MARQUEE_HOLD_START_S = 0.65
-MARQUEE_SPEED_PX_S = 72.0
+MARQUEE_HOLD_START_S = 0.45
+MARQUEE_SPEED_PX_S = 92.0
 MARQUEE_HOLD_END_S = 2.0
 MARQUEE_FEATHER_PX = 14
+TAIL_TRACK_MAX_SPEED_PX_S = 260.0
+LIVE_SPEAKING_MAX_SPEED_PX_S = 640.0
 
 PLASMA_WIDTH_PX = 56.0
+DICTATION_PLASMA_WIDTH_PX = 44.0
 PLASMA_HEIGHT_PX = 24.0
 PLASMA_PATCH_W_PX = 58
 PLASMA_PATCH_H_PX = 28
@@ -77,11 +87,16 @@ PLASMA_PATCH_H_PX = 28
 ACTIVE_POLL_INTERVAL_S = 1.0 / 60.0  # Locked 60 FPS while active/animating/fading
 IDLE_POLL_INTERVAL_S = 0.10          # 10 Hz low-CPU poll while completely hidden & idle
 
-VALID_STATES = ("idle", "listening", "thinking", "speaking", "error")
+VALID_STATES = ("idle", "listening", "transcribing", "thinking", "speaking", "error")
+
+DICTATION_ACCENT_HEX = "#9B72CF"
+GIDEON_ACCENT_HEX = "#FB923C"
+_GIDEON_ENGINES = frozenset({"codex", "hydrogen", "warm_gideon", "gideon"})
 
 STATE_ACCENT_HEX: dict[str, str] = {
     "idle": "#94A3B8",
     "listening": "#38BDF8",
+    "transcribing": DICTATION_ACCENT_HEX,
     "thinking": "#FBBF24",
     "speaking": "#34D399",
     "error": "#FB7185",
@@ -94,11 +109,21 @@ ENGINE_LABELS: dict[str, str] = {
     "local_music": "MUSIC",
     "reflex": "FAST",
     "win_tools": "FAST",
+    "gemini_live": "4 LIVE",
+    "gemini_transcribe_live": "LIVE STT",
+    "groq": "GROQ",
+    "dictation": "DICTATE",
 }
 
 MODEL_BADGE_MAP: dict[str, str] = {
     "gemini-4-hydrogen": "HYDROGEN",
     "hydrogen": "HYDROGEN",
+    "gemini-4-live": "4 LIVE",
+    "models/gemini-4-live": "4 LIVE",
+    "gemini-3.8-live": "3.8 LIVE",
+    "gemini-transcribe-live-1": "LIVE STT",
+    "groq": "GROQ",
+    "dictation": "DICTATE",
     "gemini-2.5-flash": "2.5 FLASH",
     "gemini-3.5-flash-lite": "3.5 LITE",
     "gemini-3.5-flash": "3.5 FLASH",
@@ -132,6 +157,8 @@ def format_model_badge(model: str = "", engine: str = "") -> str:
                 return cleaned
         if m.startswith("gpt-"):
             return "CODEX"
+        if e == "dictation" and m != "dictation":
+            return " ".join(m.replace("-", " ").replace("_", " ").split()).upper()[:14]
     if e:
         mapped_e = ENGINE_LABELS.get(e)
         if mapped_e:
@@ -193,6 +220,124 @@ def truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= 3:
         return clean[:max_chars]
     return clean[: max_chars - 3].rstrip() + "..."
+
+
+def truncate_text_tail(text: str, max_chars: int) -> str:
+    """Collapse whitespace and keep the latest ``max_chars`` tail when text overflows."""
+    clean = " ".join(str(text or "").split())
+    if max_chars <= 0:
+        return ""
+    if len(clean) <= max_chars:
+        return clean
+    if max_chars <= 3:
+        return clean[-max_chars:]
+    budget = max_chars - 3
+    tail = clean[-budget:]
+    if len(clean) > budget and clean[-budget - 1] != " ":
+        space_idx = tail.find(" ")
+        if 0 < space_idx < len(tail) // 2:
+            tail = tail[space_idx + 1 :]
+    return "..." + tail.lstrip()
+
+
+_PLACEHOLDER_TEXTS = frozenset({"listening", "transcribing", "thinking", "speaking", "ready"})
+_PUNCT_STRIP_RE = re.compile(r"[^\w\s]+")
+
+
+def _norm_for_continuation(text: str) -> str:
+    return " ".join(_PUNCT_STRIP_RE.sub("", text.lower()).split())
+
+
+def _is_live_text_continuation(prev_text: str, new_text: str) -> bool:
+    """Return True if ``new_text`` extends or mildly revises ``prev_text`` in a live stream."""
+    prev_s = (prev_text or "").strip()
+    new_s = (new_text or "").strip()
+    if not prev_s or not new_s:
+        return False
+    if prev_s.lower() in _PLACEHOLDER_TEXTS:
+        return False
+
+    p_low = prev_s.lower()
+    n_low = new_s.lower()
+    prefix_len = min(10, len(p_low))
+    if prefix_len >= 1 and n_low.startswith(p_low[:prefix_len]):
+        return True
+
+    p_norm = _norm_for_continuation(prev_s)
+    n_norm = _norm_for_continuation(new_s)
+    if not p_norm or not n_norm:
+        return False
+    norm_prefix_len = min(10, len(p_norm))
+    if norm_prefix_len >= 1 and n_norm.startswith(p_norm[:norm_prefix_len]):
+        return True
+
+    if len(p_norm) >= 14:
+        span = min(20, len(p_norm))
+        for start in (
+            0,
+            max(0, len(p_norm) // 3),
+            max(0, (len(p_norm) * 2) // 3),
+            max(0, len(p_norm) - span),
+        ):
+            chunk = p_norm[start : start + span].strip()
+            if len(chunk) >= 14 and chunk in n_norm:
+                return True
+
+    p_words = p_norm.split()
+    n_words = n_norm.split()
+    if len(p_words) >= 2 and len(n_words) >= 2:
+        n_pairs = {(n_words[i], n_words[i + 1]) for i in range(len(n_words) - 1)}
+        for i in range(len(p_words) - 1):
+            pair = (p_words[i], p_words[i + 1])
+            if (len(pair[0]) + len(pair[1]) >= 7) and pair in n_pairs:
+                return True
+
+    return False
+
+
+def _normalize_hud_state(state_raw: str, detail: str = "") -> str:
+    """Normalize HUD state, treating dictation-tagged listening payloads as ``transcribing``."""
+    s = str(state_raw or "idle").strip().lower()
+    if s not in VALID_STATES:
+        return "idle"
+    if s == "listening":
+        detail_lc = str(detail or "").lower()
+        if "dictat" in detail_lc or "transcrib" in detail_lc:
+            return "transcribing"
+    return s
+
+
+def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> str:
+    """Classify dictation HUD sub-mode (``held``, ``locked``, ``stopping``, ``pasted``, ``copied``)."""
+    state_lc = str(state or "").strip().lower()
+    detail_lc = str(detail or "").strip().lower()
+    engine_lc = str(engine or "").strip().lower()
+
+    if (engine_lc == "dictation" or state_lc == "transcribing") and detail_lc in {"pasted", "copied"}:
+        return detail_lc
+    if (state_lc == "transcribing" or engine_lc == "dictation") and detail_lc in {
+        "finalizing",
+        "stopping",
+        "pasting...",
+    }:
+        return "stopping"
+    if state_lc == "transcribing":
+        if "locked" in detail_lc:
+            return "locked"
+        return "held"
+    return ""
+
+
+def _resolve_accent_hex(snap: "HudSnapshot", effective_state: str, dictation_mode: str = "") -> str:
+    """Resolve pill accent hex, separating Jori (Cyan/Emerald), Gideon (Coral-Orange), and Dictation."""
+    if dictation_mode or effective_state == "transcribing":
+        return STATE_ACCENT_HEX["transcribing"]
+    if effective_state in ("speaking", "listening"):
+        engine_lc = snap.engine.strip().lower()
+        detail_lc = snap.detail.strip().lower()
+        if engine_lc in _GIDEON_ENGINES or "gideon" in detail_lc:
+            return GIDEON_ACCENT_HEX
+    return STATE_ACCENT_HEX.get(effective_state, STATE_ACCENT_HEX["idle"])
 
 
 def _is_windows() -> bool:
@@ -285,6 +430,20 @@ def default_fullscreen_checker() -> bool:
         return _inline_win32_fullscreen_active()
 
 
+def find_dynamic_island_hwnd() -> int:
+    """Return the Windhawk Dynamic Island overlay HWND if present, else 0."""
+    if not _is_windows():
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        hwnd = user32.FindWindowW("Windhawk.DynamicIslandForWindows", None)
+        return int(hwnd) if hwnd else 0
+    except Exception:
+        return 0
+
+
 def detect_dynamic_island_active() -> bool:
     """Best-effort fast check whether Windhawk Dynamic Island is active."""
     if not _is_windows():
@@ -302,7 +461,25 @@ def detect_dynamic_island_active() -> bool:
             return True
     except Exception:
         pass
-    return False
+    return find_dynamic_island_hwnd() != 0
+
+
+def compute_topmost_insert_after(
+    di_hwnd: int,
+    di_visible: bool,
+    di_topmost: bool,
+    self_hwnd: int = 0,
+) -> int:
+    """Return the ``hWndInsertAfter`` target for Z-order placement.
+
+    When Windhawk's Dynamic Island window is visible and topmost, place the
+    GIDEON pill directly *behind* it inside the topmost band so GIDEON stays
+    above normal/fullscreen windows without ever triggering Dynamic Island's
+    ``EnsureTopmost`` tug-of-war. Otherwise return ``-1`` (``HWND_TOPMOST``).
+    """
+    if di_hwnd and di_hwnd != self_hwnd and di_visible and di_topmost:
+        return int(di_hwnd)
+    return -1
 
 
 def resolve_y_offset(
@@ -336,10 +513,9 @@ class HudSnapshot:
 
     @classmethod
     def from_payload(cls, raw: dict[str, Any]) -> "HudSnapshot":
-        state_raw = str(raw.get("state", "idle") or "idle").strip().lower()
-        state = state_raw if state_raw in VALID_STATES else "idle"
         detail = truncate_text(str(raw.get("detail", "") or ""), 96)
-        transcript = truncate_text(str(raw.get("transcript", "") or ""), 260)
+        state = _normalize_hud_state(str(raw.get("state", "idle") or "idle"), detail)
+        transcript = truncate_text_tail(str(raw.get("transcript", "") or ""), 260)
         reply = truncate_text(str(raw.get("reply", "") or ""), 420)
         engine = str(raw.get("engine", "") or "").strip().lower()
         model = str(raw.get("model", "") or "").strip().lower()
@@ -386,6 +562,20 @@ class HudRenderModel:
     pill_width_override: Optional[int] = None
     scroll_x: float = 0.0
     marquee_overflow_px: float = 0.0
+    dictation_mode: str = ""
+    listen_locked: bool = False
+
+
+def _is_dictation_model(model: HudRenderModel) -> bool:
+    return model.state == "transcribing" or bool(model.dictation_mode)
+
+
+def _effective_dictation_mode(model: HudRenderModel) -> str:
+    if model.dictation_mode:
+        return model.dictation_mode
+    if model.state == "transcribing":
+        return "held"
+    return ""
 
 
 class AudioLevelReader:
@@ -475,6 +665,8 @@ class HudSpringAnimator:
         self.marquee_elapsed_s: float = 0.0
         self.scroll_x: float = 0.0
         self.marquee_overflow_px: float = 0.0
+        self._marquee_state: str = "idle"
+        self._live_speaking_active: bool = False
 
     @property
     def is_width_morphing(self) -> bool:
@@ -509,6 +701,8 @@ class HudSpringAnimator:
         self.marquee_elapsed_s = 0.0
         self.scroll_x = 0.0
         self.marquee_overflow_px = 0.0
+        self._marquee_state = "idle"
+        self._live_speaking_active = False
 
     def update(
         self,
@@ -528,35 +722,51 @@ class HudSpringAnimator:
             self._last_active_model = model
 
         base = model if want_visible else (self._last_active_model or model)
+        model_is_dictation = _is_dictation_model(model)
+        is_dictation = _is_dictation_model(base)
         if want_visible and not self._was_visible:
             self.current_width = float(target_pill_w)
             self.width_vel = 0.0
             self.target_width = float(target_pill_w)
-            self.slide_y = -10.0
+            self.slide_y = 0.0 if model_is_dictation else -10.0
             self.slide_vel = 0.0
             self.opacity = 0.0
-            self.ignite_t = 0.0
+            self.ignite_t = -1.0 if model_is_dictation else 0.0
             self._prev_state = model.state
             self._was_visible = True
         elif want_visible:
-            if model.state != self._prev_state and model.state in ("listening", "thinking", "speaking", "error"):
+            if model_is_dictation:
+                self.ignite_t = -1.0
+                self._prev_state = model.state
+            elif model.state != self._prev_state and model.state in ("listening", "transcribing", "thinking", "speaking", "error"):
                 self.ignite_t = 0.0
                 self._prev_state = model.state
-            self.target_width = float(target_pill_w)
+            # Ignore 1px live STT jitter while listening/transcribing once width has settled.
+            if (
+                base.state in ("listening", "transcribing")
+                and self.target_width is not None
+                and not self.is_width_morphing
+                and abs(float(target_pill_w) - self.target_width) <= 1.0
+            ):
+                pass
+            else:
+                self.target_width = float(target_pill_w)
 
         if not self._was_visible:
             return model
 
         exiting = (not want_visible) or (model.state == "idle" and model.opacity < 0.999)
-        target_slide = -8.0 if exiting else 0.0
+        target_slide = 0.0 if is_dictation else (-8.0 if exiting else 0.0)
         target_opacity = 0.0 if not want_visible else float(model.opacity)
+        appear_fade_s = DICTATION_APPEAR_FADE_S if is_dictation else DEFAULT_APPEAR_FADE_S
+        exit_fade_s = DICTATION_FADE_S if is_dictation else DEFAULT_FADE_S
 
         if dt > 0.0:
             if target_opacity > self.opacity:
-                self.opacity = min(target_opacity, self.opacity + dt / DEFAULT_APPEAR_FADE_S)
+                self.opacity = min(target_opacity, self.opacity + dt / appear_fade_s)
             elif target_opacity < self.opacity:
-                # Track controller fade cleanly or step down over ~260ms
-                self.opacity = max(target_opacity, self.opacity - dt / DEFAULT_FADE_S)
+                # Track controller fade cleanly or step down smoothly
+                self.opacity = max(target_opacity, self.opacity - dt / exit_fade_s)
 
             if self.current_width is not None and self.target_width is not None:
                 self.current_width, self.width_vel = _step_critically_damped_spring(
@@ -583,38 +793,109 @@ class HudSpringAnimator:
                     self.ignite_t = -1.0
 
             active_state = base.state
-            if active_state in ("listening", "speaking"):
+            is_dict_silent = _effective_dictation_mode(base) in ("stopping", "pasted", "copied")
+            if is_dict_silent:
+                target_level = 0.0
+            elif active_state in ("listening", "transcribing", "speaking"):
                 target_level = self._audio_reader.read_level()
             else:
                 target_level = 0.0
-            attack_or_release = 0.28 if target_level >= self.audio_level else 0.14
+
+            if is_dictation:
+                attack_or_release = 0.13 if target_level >= self.audio_level else 0.07
+            else:
+                attack_or_release = 0.28 if target_level >= self.audio_level else 0.14
             alpha = 1.0 - ((1.0 - attack_or_release) ** max(0.25, dt * 60.0))
             self.audio_level += (target_level - self.audio_level) * alpha
             if target_level == 0.0 and self.audio_level < 0.002:
                 self.audio_level = 0.0
 
-            self.audio_slow += (self.audio_level - self.audio_slow) * (1.0 - math.exp(-dt / 0.45))
-            beat = max(0.0, self.audio_level - self.audio_slow - 0.05)
-            self.kick = max(self.kick * math.exp(-dt / 0.18), max(0.0, min(1.0, beat * 1.8)))
-            self.plasma_phase += dt * (1.2 + 2.8 * self.audio_level + 1.8 * self.kick)
+            if is_dictation:
+                self.audio_slow = self.audio_level
+                self.kick = 0.0
+                self.plasma_phase += 0.40 * dt * (1.2 + 2.8 * self.audio_level)
+            else:
+                self.audio_slow += (self.audio_level - self.audio_slow) * (1.0 - math.exp(-dt / 0.45))
+                beat = max(0.0, self.audio_level - self.audio_slow - 0.05)
+                self.kick = max(self.kick * math.exp(-dt / 0.18), max(0.0, min(1.0, beat * 1.8)))
+                self.plasma_phase += dt * (1.2 + 2.8 * self.audio_level + 1.8 * self.kick)
 
-        # Horizontal marquee pan state: reset whenever primary_text changes
+        # Text overflow scroll:
+        # - listening: smooth capped tail-tracking so latest words stay right-anchored
+        # - speaking (4 LIVE / streaming): smooth capped tail-tracking without snapping to 0.0
+        # - speaking (static) / error: smooth start-hold -> horizontal marquee -> end-hold
+        # - transcribing (dictation) / thinking / idle: no horizontal scroll
+        tail_track_mode = (base.state == "listening") and not is_dictation
+        marquee_mode = (base.state in ("speaking", "error")) and not is_dictation
+        scroll_allowed = tail_track_mode or marquee_mode
         active_text = base.primary_text or ""
+        same_state = base.state == self._marquee_state
+        is_live_continuation = (
+            (tail_track_mode or base.state == "speaking")
+            and same_state
+            and _is_live_text_continuation(self.marquee_text, active_text)
+        )
+        is_extension = is_live_continuation and (len(active_text) > len(self.marquee_text))
         if active_text != self.marquee_text:
             self.marquee_text = active_text
-            self.marquee_elapsed_s = 0.0
-            self.scroll_x = 0.0
+            self._marquee_state = base.state
+            if not is_live_continuation:
+                self.marquee_elapsed_s = 0.0
+                self.scroll_x = 0.0
+                self._live_speaking_active = False
+            elif base.state == "speaking" and is_extension:
+                self._live_speaking_active = True
+        elif not same_state:
+            self._marquee_state = base.state
+            self._live_speaking_active = False
+
+        if base.state != "speaking":
+            self._live_speaking_active = False
+
+        live_speaking_stream = (base.state == "speaking") and (
+            base.secondary_text in ("4 LIVE", "3.8 LIVE", "LIVE")
+            or is_extension
+            or self._live_speaking_active
+        )
 
         _, _, overflow_px = compute_marquee_metrics(base, float(target_pill_w), dpi_scale=dpi_scale)
-        if overflow_px <= 2.0:
+        scale = max(0.75, min(2.5, float(dpi_scale)))
+        if not scroll_allowed or overflow_px <= 2.0:
             self.marquee_overflow_px = 0.0
             self.marquee_elapsed_s = 0.0
             self.scroll_x = 0.0
+        elif tail_track_mode:
+            self.marquee_overflow_px = overflow_px
+            if (not same_state) or dt <= 0.0:
+                self.scroll_x = overflow_px
+            else:
+                delta = overflow_px - self.scroll_x
+                max_step = TAIL_TRACK_MAX_SPEED_PX_S * scale * dt
+                step = delta * (1.0 - math.exp(-dt * 12.0))
+                if abs(delta) > 0.5 and abs(step) > max_step:
+                    step = math.copysign(max_step, delta)
+                self.scroll_x += step
+                if abs(overflow_px - self.scroll_x) <= 0.5:
+                    self.scroll_x = overflow_px
+            self.scroll_x = max(0.0, min(self.scroll_x, overflow_px))
+        elif live_speaking_stream:
+            self.marquee_overflow_px = overflow_px
+            if dt <= 0.0:
+                self.scroll_x = overflow_px
+            else:
+                delta = overflow_px - self.scroll_x
+                max_step = LIVE_SPEAKING_MAX_SPEED_PX_S * scale * dt
+                step = delta * (1.0 - math.exp(-dt * 14.0))
+                if abs(delta) > 0.5 and abs(step) > max_step:
+                    step = math.copysign(max_step, delta)
+                self.scroll_x += step
+                if abs(overflow_px - self.scroll_x) <= 0.5:
+                    self.scroll_x = overflow_px
+            self.scroll_x = max(0.0, min(self.scroll_x, overflow_px))
         else:
             self.marquee_overflow_px = overflow_px
             if dt > 0.0:
                 self.marquee_elapsed_s += dt
-            scale = max(0.75, min(2.5, float(dpi_scale)))
             speed = MARQUEE_SPEED_PX_S * scale
             if self.marquee_elapsed_s <= MARQUEE_HOLD_START_S:
                 self.scroll_x = 0.0
@@ -661,6 +942,8 @@ class HudSpringAnimator:
             pill_width_override=pill_w_int,
             scroll_x=self.scroll_x,
             marquee_overflow_px=self.marquee_overflow_px,
+            dictation_mode=base.dictation_mode,
+            listen_locked=base.listen_locked,
         )
 
 
@@ -781,6 +1064,74 @@ class PillGeometry:
     pill_h: int = 0
 
 
+@dataclass(frozen=True)
+class _PillContentLayout:
+    is_dictation: bool
+    has_plasma: bool
+    plasma_pad_left: float
+    plasma_w: float
+    left_w: float
+    badge_w: float
+    badge_pad_right: float
+    badge_gap: float
+    right_w: float
+
+
+def _pill_content_layout(
+    *,
+    state: str,
+    secondary_text: str,
+    show_bars: bool,
+    show_pulse_dot: bool,
+    dictation_mode: str,
+    scale: float,
+    no_badge_pad: float = 17.0,
+) -> _PillContentLayout:
+    """Compute unified horizontal layout metrics for both standard and dictation pills."""
+    is_dict = state == "transcribing" or bool(dictation_mode)
+    has_plasma = is_dict or state != "idle" or show_bars or show_pulse_dot
+    if is_dict:
+        plasma_pad_left = 12.0 * scale
+        plasma_w = DICTATION_PLASMA_WIDTH_PX * scale
+        plasma_gap = 7.0 * scale
+        left_w = plasma_pad_left + plasma_w + plasma_gap
+    else:
+        plasma_pad_left = 14.0 * scale
+        plasma_w = PLASMA_WIDTH_PX * scale
+        plasma_gap = 10.0 * scale
+        left_w = (plasma_pad_left + plasma_w + plasma_gap) if has_plasma else 18.0 * scale
+
+    secondary = secondary_text or ""
+    if secondary:
+        badge_txt_w = _measure_text_width(secondary, "badge", BADGE_FONT_SIZE_PX * scale)
+        if is_dict:
+            badge_w = max(42.0 * scale, badge_txt_w + 14.0 * scale)
+            badge_gap = 6.0 * scale
+            badge_pad_right = 10.0 * scale
+        else:
+            badge_w = max(46.0 * scale, badge_txt_w + 18.0 * scale)
+            badge_gap = 10.0 * scale
+            badge_pad_right = 11.0 * scale
+        right_w = badge_gap + badge_w + badge_pad_right
+    else:
+        badge_w = 0.0
+        badge_gap = 0.0
+        badge_pad_right = (12.0 if is_dict else no_badge_pad) * scale
+        right_w = badge_pad_right
+
+    return _PillContentLayout(
+        is_dictation=is_dict,
+        has_plasma=has_plasma,
+        plasma_pad_left=plasma_pad_left,
+        plasma_w=plasma_w,
+        left_w=left_w,
+        badge_w=badge_w,
+        badge_pad_right=badge_pad_right,
+        badge_gap=badge_gap,
+        right_w=right_w,
+    )
+
+
 def compute_marquee_metrics(
     model: HudRenderModel,
     pill_w: float,
@@ -788,20 +1139,18 @@ def compute_marquee_metrics(
 ) -> tuple[float, float, float]:
     """Return ``(text_px, viewport_px, overflow_px)`` for ``model.primary_text`` inside ``pill_w``."""
     scale = max(0.75, min(2.5, float(dpi_scale)))
-    if model.state != "idle" or model.show_bars or model.show_pulse_dot:
-        left_w = (14.0 + PLASMA_WIDTH_PX + 10.0) * scale
-    else:
-        left_w = 18.0 * scale
+    layout = _pill_content_layout(
+        state=model.state,
+        secondary_text=model.secondary_text,
+        show_bars=model.show_bars,
+        show_pulse_dot=model.show_pulse_dot,
+        dictation_mode=model.dictation_mode,
+        scale=scale,
+    )
+    if layout.is_dictation:
+        return (0.0, max(24.0, float(pill_w) - layout.left_w - layout.right_w), 0.0)
 
-    secondary = model.secondary_text or ""
-    if secondary:
-        badge_txt_w = _measure_text_width(secondary, "badge", BADGE_FONT_SIZE_PX * scale)
-        badge_w = max(46.0 * scale, badge_txt_w + 18.0 * scale)
-        right_w = (10.0 + 11.0) * scale + badge_w
-    else:
-        right_w = 17.0 * scale
-
-    viewport_px = max(24.0, float(pill_w) - left_w - right_w)
+    viewport_px = max(24.0, float(pill_w) - layout.left_w - layout.right_w)
     text_px = _measure_text_width(model.primary_text or "", "primary", PRIMARY_FONT_SIZE_PX * scale)
     raw_overflow = max(0.0, text_px - viewport_px)
     overflow_px = raw_overflow if raw_overflow > 2.0 else 0.0
@@ -821,21 +1170,24 @@ def compute_target_pill_width(
     min_pill_w = int(round(136 * scale))
     max_pill_w = min(int(round(MAX_PILL_WIDTH_PX * scale)), max(min_pill_w, mon_w - int(round(48 * scale))))
 
+    layout = _pill_content_layout(
+        state=model.state,
+        secondary_text=model.secondary_text,
+        show_bars=model.show_bars,
+        show_pulse_dot=model.show_pulse_dot,
+        dictation_mode=model.dictation_mode,
+        scale=scale,
+        no_badge_pad=18.0,
+    )
+    if layout.is_dictation:
+        fixed_w = int(round(DICTATION_PILL_WIDTH_PX * scale))
+        min_center_w = 64.0 * scale
+        needed_w = int(math.ceil(layout.left_w + min_center_w + layout.right_w))
+        return max(min_pill_w, min(max_pill_w, max(fixed_w, needed_w)))
+
     primary_w = _measure_text_width(model.primary_text or "", "primary", PRIMARY_FONT_SIZE_PX * scale)
-    secondary = model.secondary_text or ""
-    if secondary:
-        badge_txt_w = _measure_text_width(secondary, "badge", BADGE_FONT_SIZE_PX * scale)
-        badge_w = max(46.0 * scale, badge_txt_w + 18.0 * scale)
-        right_w = 10.0 * scale + badge_w + 11.0 * scale
-    else:
-        right_w = 18.0 * scale
-
-    if model.state != "idle" or model.show_bars or model.show_pulse_dot:
-        left_w = (14.0 + PLASMA_WIDTH_PX + 10.0) * scale
-    else:
-        left_w = 18.0 * scale
-
-    content_w = int(math.ceil(left_w + primary_w + right_w))
+    lock_w = (19.0 * scale) if model.listen_locked else 0.0
+    content_w = int(math.ceil(layout.left_w + lock_w + primary_w + layout.right_w))
     return max(min_pill_w, min(max_pill_w, content_w))
 
 
@@ -908,6 +1260,9 @@ class HudStateController:
         self._explicit_idle_hold = (idle_hold_s is not None) or bool(
             os.environ.get("GIDEON_HUD_IDLE_HOLD_S", "").strip()
         )
+        self._explicit_fade = (fade_s is not None) or bool(
+            os.environ.get("GIDEON_HUD_FADE_S", "").strip()
+        )
         if idle_hold_s is None:
             env_hold = os.environ.get("GIDEON_HUD_IDLE_HOLD_S", "").strip()
             try:
@@ -924,6 +1279,11 @@ class HudStateController:
         self.idle_hold_s = max(0.0, float(idle_hold_s))
         self.fade_s = max(0.05, float(fade_s))
         self.stale_state_s = float(stale_state_s) if stale_state_s is not None else None
+        self._explicit_y_offset = (
+            (y_offset is not None)
+            or (dynamic_island_active is not None)
+            or bool(os.environ.get("GIDEON_HUD_Y_OFFSET", "").strip())
+        )
         self.y_offset = resolve_y_offset(y_offset, dynamic_island_active)
         self.hide_in_fullscreen = (
             default_hide_in_fullscreen()
@@ -951,6 +1311,12 @@ class HudStateController:
         with self._lock:
             return self._snapshot
 
+    def refresh_y_offset(self) -> int:
+        """Re-check Dynamic Island presence when y_offset was not explicitly pinned."""
+        if not self._explicit_y_offset:
+            self.y_offset = resolve_y_offset()
+        return self.y_offset
+
     def should_exit_for_parent(self) -> bool:
         if self.parent_pid is None:
             return False
@@ -961,9 +1327,24 @@ class HudStateController:
         self.ingest_snapshot(snap, now=now)
 
     def ingest_snapshot(self, snap: HudSnapshot, now: Optional[float] = None) -> None:
+        normalized_state = _normalize_hud_state(snap.state, snap.detail)
+        if normalized_state != snap.state:
+            snap = HudSnapshot(
+                state=normalized_state,
+                detail=snap.detail,
+                transcript=snap.transcript,
+                reply=snap.reply,
+                engine=snap.engine,
+                model=snap.model,
+                hot_mic=snap.hot_mic,
+                ts=snap.ts,
+                pid=snap.pid,
+            )
         t = self._clock() if now is None else float(now)
         with self._lock:
             prev_snap = self._snapshot
+            if snap.ts > 0.0 and prev_snap.ts > 0.0 and (snap.ts + 1e-6) < prev_snap.ts:
+                return
             prev_state = prev_snap.state
             self._snapshot = snap
             if snap.state != "idle":
@@ -972,13 +1353,21 @@ class HudStateController:
                 self._idle_since = None
                 new_primary, _ = self._format_display_text(snap)
                 if new_primary != self._last_display_primary:
+                    is_live_continuation = (
+                        snap.state in ("listening", "transcribing", "speaking")
+                        and prev_state == snap.state
+                        and _is_live_text_continuation(self._last_display_primary, new_primary)
+                    )
                     self._last_display_primary = new_primary
-                    self._display_text_changed_mono = t
+                    if not is_live_continuation:
+                        self._display_text_changed_mono = t
                 if (
                     prev_state != snap.state
                     or prev_snap.hot_mic != snap.hot_mic
                     or prev_snap.ts != snap.ts
                     or prev_snap.detail != snap.detail
+                    or prev_snap.transcript != snap.transcript
+                    or prev_snap.reply != snap.reply
                     or prev_snap.model != snap.model
                     or snap.ts <= 0.0
                 ):
@@ -987,6 +1376,8 @@ class HudStateController:
                     self._anim_origin = t
             else:
                 if prev_state != "idle" and self._has_shown_active:
+                    if snap.engine == "dictation" and snap.detail.lower() in {"pasted", "copied"}:
+                        self._display_snapshot = snap
                     self._idle_since = t
 
     def _is_snapshot_stale(self, snap: HudSnapshot, now_mono: Optional[float] = None) -> bool:
@@ -998,7 +1389,7 @@ class HudStateController:
             age = float(self._wall_clock()) - snap.ts
             if age > self.stale_state_s:
                 return True
-        if snap.state == "listening":
+        if snap.state in ("listening", "transcribing"):
             max_listen_age = (
                 DEFAULT_LISTENING_HOT_MIC_STALE_S
                 if snap.hot_mic
@@ -1014,22 +1405,42 @@ class HudStateController:
     def _format_display_text(self, snap: HudSnapshot) -> tuple[str, str]:
         state = snap.state
         secondary = format_model_badge(snap.model, snap.engine)
+        dict_mode = _resolve_dictation_mode(state, snap.detail, snap.engine)
+        if dict_mode:
+            badge = secondary or "DICTATE"
+            if dict_mode in ("held", "locked"):
+                return ("", badge)
+            if dict_mode == "stopping":
+                return ("Pasting...", badge)
+            if dict_mode == "pasted":
+                return ("Pasted", badge)
+            if dict_mode == "copied":
+                return ("Copied", badge)
 
         if state == "listening":
-            generic_details = {"listening", "listening...", "hot mic", "ptt"}
-            if snap.detail and snap.detail.lower() not in generic_details:
-                primary = snap.detail
+            clean_transcript = " ".join(snap.transcript.split()) if snap.transcript else ""
+            primary = clean_transcript if clean_transcript else "Listening"
+            if snap.hot_mic:
+                listen_badge = "HOT MIC"
+            elif snap.engine == "warm_gideon" or "gideon" in snap.detail.lower():
+                listen_badge = "GIDEON"
+            elif (
+                secondary == "4 LIVE"
+                or snap.engine == "gemini_live"
+                or snap.model in ("gemini-4-live", "models/gemini-4-live")
+            ):
+                listen_badge = "4 LIVE"
             else:
-                primary = "Listening"
-            listen_badge = "HOT MIC" if snap.hot_mic else ""
-            return (truncate_text(primary, 96), listen_badge)
+                listen_badge = ""
+            return (primary, listen_badge)
+
+        if state == "transcribing":
+            return ("", secondary or "DICTATE")
 
         if state == "thinking":
             generic_thinking = {"thinking", "thinking...", "ptt", "hot-mic", "hot mic"}
             if snap.detail and snap.detail.lower() not in generic_thinking:
                 primary = snap.detail
-            elif snap.transcript:
-                primary = snap.transcript
             else:
                 primary = "Thinking"
             return (primary, secondary)
@@ -1055,6 +1466,9 @@ class HudStateController:
                     self._idle_since = t
 
             display_snap = snap if snap.state != "idle" else self._display_snapshot
+            display_dict_mode = _resolve_dictation_mode(
+                display_snap.state, display_snap.detail, display_snap.engine
+            )
             suppressed = bool(self.hide_in_fullscreen and self._fullscreen_checker())
 
             visible = False
@@ -1065,36 +1479,71 @@ class HudStateController:
             elif self._has_shown_active and self._idle_since is not None:
                 elapsed_idle = max(0.0, t - self._idle_since)
                 effective_hold_s = self.idle_hold_s
-                if not self._explicit_idle_hold:
+                effective_fade_s = self.fade_s
+                if display_dict_mode == "pasted":
+                    if not self._explicit_idle_hold:
+                        effective_hold_s = DICTATION_PASTED_HOLD_S
+                    if not self._explicit_fade:
+                        effective_fade_s = DICTATION_FADE_S
+                elif display_dict_mode == "copied":
+                    if not self._explicit_idle_hold:
+                        effective_hold_s = DICTATION_COPIED_HOLD_S
+                    if not self._explicit_fade:
+                        effective_fade_s = DICTATION_FADE_S
+                elif not self._explicit_idle_hold:
                     disp_primary, disp_secondary = self._format_display_text(display_snap)
-                    preview_model = HudRenderModel(
-                        visible=True,
-                        opacity=1.0,
-                        state=display_snap.state,
-                        accent_hex=STATE_ACCENT_HEX.get(display_snap.state, STATE_ACCENT_HEX["idle"]),
-                        primary_text=disp_primary,
-                        secondary_text=disp_secondary,
-                        hot_mic=display_snap.hot_mic,
-                        show_bars=display_snap.state in ("listening", "speaking"),
-                        show_pulse_dot=display_snap.state in ("thinking", "error"),
-                        phase=0.0,
-                        suppressed_fullscreen=False,
-                        poll_interval_s=ACTIVE_POLL_INTERVAL_S,
-                    )
-                    target_w = compute_target_pill_width(preview_model, (0, 0, 1920, 1080))
-                    _, _, overflow_px = compute_marquee_metrics(preview_model, float(target_w))
-                    if overflow_px > 2.0:
-                        total_marquee_s = MARQUEE_HOLD_START_S + (overflow_px / MARQUEE_SPEED_PX_S) + 0.6
-                        already_elapsed_s = max(0.0, self._idle_since - self._display_text_changed_mono)
-                        remaining_marquee_s = max(0.0, total_marquee_s - already_elapsed_s)
-                        extra_s = max(0.0, min(3.5, remaining_marquee_s - self.idle_hold_s))
-                        effective_hold_s = self.idle_hold_s + extra_s
+                    if display_snap.state in ("listening", "transcribing", "thinking") and display_dict_mode not in ("pasted", "copied"):
+                        # Dismiss immediately when user releases Alt without speaking or cancels a turn
+                        effective_hold_s = 0.0
+                        if not self._explicit_fade:
+                            effective_fade_s = min(self.fade_s, 0.14)
+                    else:
+                        is_live_speaking = (
+                            display_snap.state == "speaking"
+                            and (
+                                display_snap.engine.strip().lower() == "gemini_live"
+                                or display_snap.model.strip().lower()
+                                in ("gemini-4-live", "models/gemini-4-live", "gemini-3.8-live")
+                                or disp_secondary in ("4 LIVE", "3.8 LIVE", "LIVE")
+                            )
+                        )
+                        if is_live_speaking:
+                            effective_hold_s = min(self.idle_hold_s, 0.65)
+                        else:
+                            preview_state = (
+                                display_snap.state
+                                if display_snap.state != "idle"
+                                else ("transcribing" if display_dict_mode else display_snap.state)
+                            )
+                            preview_model = HudRenderModel(
+                                visible=True,
+                                opacity=1.0,
+                                state=preview_state,
+                                accent_hex=_resolve_accent_hex(display_snap, preview_state, display_dict_mode),
+                                primary_text=disp_primary,
+                                secondary_text=disp_secondary,
+                                hot_mic=display_snap.hot_mic,
+                                show_bars=(preview_state in ("listening", "transcribing", "speaking")) or bool(display_dict_mode),
+                                show_pulse_dot=(preview_state in ("thinking", "error")) and not display_dict_mode,
+                                phase=0.0,
+                                suppressed_fullscreen=False,
+                                poll_interval_s=ACTIVE_POLL_INTERVAL_S,
+                                dictation_mode=display_dict_mode,
+                            )
+                            target_w = compute_target_pill_width(preview_model, (0, 0, 1920, 1080))
+                            _, _, overflow_px = compute_marquee_metrics(preview_model, float(target_w))
+                            if display_snap.state in ("speaking", "error") and overflow_px > 2.0:
+                                total_marquee_s = MARQUEE_HOLD_START_S + (overflow_px / MARQUEE_SPEED_PX_S) + 0.6
+                                already_elapsed_s = max(0.0, self._idle_since - self._display_text_changed_mono)
+                                remaining_marquee_s = max(0.0, total_marquee_s - already_elapsed_s)
+                                extra_s = max(0.0, min(3.5, remaining_marquee_s - self.idle_hold_s))
+                                effective_hold_s = self.idle_hold_s + extra_s
                 if elapsed_idle < effective_hold_s:
                     visible = True
                     opacity = 1.0
-                elif elapsed_idle < effective_hold_s + self.fade_s:
+                elif elapsed_idle < effective_hold_s + effective_fade_s:
                     visible = True
-                    fade_progress = (elapsed_idle - effective_hold_s) / self.fade_s
+                    fade_progress = (elapsed_idle - effective_hold_s) / effective_fade_s
                     opacity = max(0.0, min(1.0, 1.0 - fade_progress))
                 else:
                     visible = False
@@ -1106,11 +1555,18 @@ class HudStateController:
                 visible = False
                 opacity = 0.0
 
-            effective_state = display_snap.state if (visible and display_snap.state != "idle") else snap.state
-            accent_hex = STATE_ACCENT_HEX.get(effective_state, STATE_ACCENT_HEX["idle"])
+            if visible and (display_snap.state != "idle" or display_dict_mode):
+                effective_state = display_snap.state if display_snap.state != "idle" else "transcribing"
+            else:
+                effective_state = snap.state
+            effective_dict_mode = display_dict_mode if visible else ""
+            effective_listen_locked = bool(
+                visible and effective_state == "listening" and "locked" in display_snap.detail.lower()
+            )
+            accent_hex = _resolve_accent_hex(display_snap, effective_state, effective_dict_mode)
             primary_text, secondary_text = self._format_display_text(display_snap)
-            show_bars = effective_state in ("listening", "speaking")
-            show_pulse_dot = effective_state in ("thinking", "error")
+            show_bars = (effective_state in ("listening", "transcribing", "speaking")) or bool(effective_dict_mode)
+            show_pulse_dot = (effective_state in ("thinking", "error")) and not effective_dict_mode
             phase = max(0.0, t - self._anim_origin)
             poll_interval = ACTIVE_POLL_INTERVAL_S if (visible or snap.state != "idle") else IDLE_POLL_INTERVAL_S
 
@@ -1127,6 +1583,8 @@ class HudStateController:
                 phase=phase,
                 suppressed_fullscreen=suppressed,
                 poll_interval_s=poll_interval,
+                dictation_mode=effective_dict_mode,
+                listen_locked=effective_listen_locked,
             )
 
 
@@ -1292,14 +1750,21 @@ def _compute_plasma_strands(
     """Compute Dynamic Island Plasma Thread 2-strand polyline points and riding spark/glint.
 
     Straight and calm when silent or thinking; blooms smoothly into lower-frequency fluid waves
-    only when live voice/TTS audio is active.
+    only when live voice/TTS audio is active. Dictation mode keeps a low-amplitude gentle breath
+    on speech and goes dead-flat immediately during stop/completion.
     """
-    max_a = h * 0.46
-    t = float(model.ignite_t)
+    is_dictation = _is_dictation_model(model)
+    is_dict_flat = _effective_dictation_mode(model) in ("stopping", "pasted", "copied")
+    max_a = h * (0.13 if is_dictation else 0.46)
+    t = -1.0 if is_dictation else float(model.ignite_t)
     phase = float(model.phase)
     raw_level = max(0.0, min(1.0, float(model.audio_level)))
-    raw_kick = max(0.0, min(1.0, float(model.kick)))
-    has_audio = model.state in ("listening", "speaking") and raw_level >= 0.005
+    raw_kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
+    has_audio = (
+        not is_dict_flat
+        and model.state in ("listening", "transcribing", "speaking")
+        and raw_level >= 0.005
+    )
     level = raw_level if has_audio else 0.0
     kick = raw_kick if has_audio else 0.0
 
@@ -1342,7 +1807,7 @@ def _compute_plasma_strands(
         spark_alpha = 1.0 - max(0.0, min(1.0, (t - 0.80) / 0.20))
         if spark_alpha > 0.01:
             spark = (left_x + xd * w, cy, spark_alpha)
-    elif model.state == "thinking":
+    elif model.state == "thinking" and not model.dictation_mode:
         glint_xd = ((phase * 0.18) % 1.4) - 0.2
         if 0.0 <= glint_xd <= 1.0:
             glint_alpha = 0.58 * math.sin(math.pi * glint_xd)
@@ -1352,12 +1817,22 @@ def _compute_plasma_strands(
     return strands, spark
 
 
-def _plasma_patch_box(width: int, height: int, dpi_scale: Optional[float] = None) -> tuple[int, int, int, int, float]:
+def _plasma_patch_box(
+    width: int,
+    height: int,
+    dpi_scale: Optional[float] = None,
+    *,
+    is_dictation: bool = False,
+) -> tuple[int, int, int, int, float]:
     """Return ``(patch_x, patch_y, patch_w, patch_h, scale)`` for the Plasma Thread overlay."""
     px, py, _pw, ph, scale = _pill_box_for_canvas(width, height, dpi_scale=dpi_scale)
-    patch_w = max(28, int(round(PLASMA_PATCH_W_PX * scale)))
+    if is_dictation:
+        patch_w = max(24, int(round((DICTATION_PLASMA_WIDTH_PX + 2.0) * scale)))
+        patch_x = int(round(px + 11.0 * scale))
+    else:
+        patch_w = max(28, int(round(PLASMA_PATCH_W_PX * scale)))
+        patch_x = int(round(px + 13.0 * scale))
     patch_h = max(14, int(round(PLASMA_PATCH_H_PX * scale)))
-    patch_x = int(round(px + 13.0 * scale))
     patch_y = int(round(py + (ph - patch_h) * 0.5))
     return (patch_x, patch_y, patch_w, patch_h, scale)
 
@@ -1372,12 +1847,13 @@ def render_plasma_patch(
     ss = 2
     pw2 = max(24, int(patch_w) * ss)
     ph2 = max(16, int(patch_h) * ss)
+    is_dictation = _is_dictation_model(model)
 
     ar, ag, ab = hex_to_rgb(model.accent_hex)
     hot_r = int(round(ar + (255 - ar) * 0.6))
     hot_g = int(round(ag + (255 - ag) * 0.6))
     hot_b = int(round(ab + (255 - ab) * 0.6))
-    kick = max(0.0, min(1.0, float(model.kick)))
+    kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
 
     margin_x = 1.0 * scale * ss
     draw_w = max(8.0, float(pw2) - 2.0 * margin_x)
@@ -1399,13 +1875,13 @@ def render_plasma_patch(
     glow_w = max(2, int(round(4.2 * scale * ss)))
     for strand in (0, 1):
         pts = strands[strand]
-        glow_a = 56 if strand == 0 else 41
+        glow_a = (28 if strand == 0 else 20) if is_dictation else (56 if strand == 0 else 41)
         body_a = 242 if strand == 0 else 158
         body_w = max(1, int(round((1.6 if strand == 0 else 1.1) * scale * ss)))
 
         glow_draw.line(pts, fill=(ar, ag, ab, glow_a), width=glow_w, joint="curve")
         body_draw.line(pts, fill=(ar, ag, ab, body_a), width=body_w, joint="curve")
-        if strand == 0:
+        if strand == 0 and not is_dictation:
             hot_a = int(round((0.40 + 0.40 * kick) * 255))
             hot_w = max(1, int(round(0.7 * scale * ss)))
             hot_draw.line(pts, fill=(hot_r, hot_g, hot_b, hot_a), width=hot_w, joint="curve")
@@ -1431,6 +1907,101 @@ def render_plasma_patch(
     return patch2.resize((patch_w, patch_h), resample=resampling)
 
 
+def _draw_dictation_glyph_pil(
+    draw: Any,
+    cx: float,
+    cy: float,
+    unit: float,
+    mode: str,
+) -> None:
+    """Draw a stationary vector microphone or closed padlock glyph centered at ``(cx, cy)``."""
+    fg = (255, 255, 255, 240)
+    stroke_w = max(1, int(round(1.6 * unit)))
+    if mode == "locked":
+        shackle_r = 3.2 * unit
+        shackle_top_cy = cy - 3.4 * unit
+        draw.arc(
+            (
+                cx - shackle_r,
+                shackle_top_cy - shackle_r,
+                cx + shackle_r,
+                shackle_top_cy + shackle_r,
+            ),
+            start=180,
+            end=360,
+            fill=fg,
+            width=stroke_w,
+        )
+        draw.line(
+            (cx - shackle_r, shackle_top_cy, cx - shackle_r, cy - 0.8 * unit),
+            fill=fg,
+            width=stroke_w,
+        )
+        draw.line(
+            (cx + shackle_r, shackle_top_cy, cx + shackle_r, cy - 0.8 * unit),
+            fill=fg,
+            width=stroke_w,
+        )
+        body_rad = max(2, int(round(1.9 * unit)))
+        draw.rounded_rectangle(
+            (
+                int(round(cx - 5.0 * unit)),
+                int(round(cy - 1.2 * unit)),
+                int(round(cx + 5.0 * unit)),
+                int(round(cy + 6.6 * unit)),
+            ),
+            radius=body_rad,
+            fill=fg,
+        )
+        kh_r = 1.15 * unit
+        kh_cy = cy + 1.4 * unit
+        draw.ellipse(
+            (cx - kh_r, kh_cy - kh_r, cx + kh_r, kh_cy + kh_r),
+            fill=(0, 0, 0, 235),
+        )
+        draw.line(
+            (cx, kh_cy + 0.3 * unit, cx, cy + 4.1 * unit),
+            fill=(0, 0, 0, 235),
+            width=max(1, int(round(1.3 * unit))),
+        )
+    else:
+        cap_rx = 2.8 * unit
+        cap_rad = max(2, int(round(cap_rx)))
+        draw.rounded_rectangle(
+            (
+                int(round(cx - cap_rx)),
+                int(round(cy - 7.0 * unit)),
+                int(round(cx + cap_rx)),
+                int(round(cy + 1.2 * unit)),
+            ),
+            radius=cap_rad,
+            fill=fg,
+        )
+        cradle_rx = 5.0 * unit
+        cradle_ry = 4.8 * unit
+        cradle_cy = cy - 1.2 * unit
+        draw.arc(
+            (
+                cx - cradle_rx,
+                cradle_cy - cradle_ry,
+                cx + cradle_rx,
+                cradle_cy + cradle_ry,
+            ),
+            start=0,
+            end=180,
+            fill=fg,
+            width=stroke_w,
+        )
+        stem_top = cy + 3.6 * unit
+        stem_bot = cy + 6.5 * unit
+        draw.line((cx, stem_top, cx, stem_bot), fill=fg, width=stroke_w)
+        draw.line(
+            (cx - 3.0 * unit, stem_bot, cx + 3.0 * unit, stem_bot),
+            fill=fg,
+            width=stroke_w,
+        )
+
+
 def _render_static_shell_image(
     width: int,
     height: int,
@@ -1439,6 +2010,7 @@ def _render_static_shell_image(
     secondary_text: str,
     accent_hex: str,
     dpi_scale: Optional[float] = None,
+    dictation_mode: str = "",
 ) -> Any:
     """Render the static 2x supersampled pill shell (shadow + pill + glow + rim + text + badge)."""
     w = max(32, int(width))
@@ -1453,6 +2025,17 @@ def _render_static_shell_image(
     py1 = int(round((py + ph) * ss))
     ph2 = max(16, py1 - py0)
     radius = max(4, ph2 // 2)
+
+    is_dictation = state == "transcribing" or bool(dictation_mode)
+    eff_dict_mode = dictation_mode or ("held" if state == "transcribing" else "")
+    layout = _pill_content_layout(
+        state=state,
+        secondary_text=secondary_text,
+        show_bars=False,
+        show_pulse_dot=False,
+        dictation_mode=eff_dict_mode,
+        scale=scale,
+    )
 
     ar, ag, ab = hex_to_rgb(accent_hex)
 
@@ -1478,7 +2061,7 @@ def _render_static_shell_image(
     ImageDraw.Draw(pill_layer).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=(0, 0, 0, 245))
 
     # 3. Localized soft radial ambient glow behind the Plasma Thread on the left
-    ind_cx = px0 + int(round((14.0 + PLASMA_WIDTH_PX * 0.5) * scale * ss))
+    ind_cx = px0 + int(round((layout.plasma_pad_left + layout.plasma_w * 0.5) * ss))
     ind_cy = py0 + ph2 // 2
     glow_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     g_draw = ImageDraw.Draw(glow_raw)
@@ -1486,20 +2069,22 @@ def _render_static_shell_image(
     ry_outer = int(round(19.0 * scale * ss))
     rx_inner = int(round(18.0 * scale * ss))
     ry_inner = int(round(10.0 * scale * ss))
+    outer_a = 32 if is_dictation else 64
+    inner_a = 26 if is_dictation else 52
     g_draw.ellipse(
         (ind_cx - rx_outer, ind_cy - ry_outer, ind_cx + rx_outer, ind_cy + ry_outer),
-        fill=(ar, ag, ab, 64),
+        fill=(ar, ag, ab, outer_a),
     )
     g_draw.ellipse(
         (ind_cx - rx_inner, ind_cy - ry_inner, ind_cx + rx_inner, ind_cy + ry_inner),
-        fill=(ar, ag, ab, 52),
+        fill=(ar, ag, ab, inner_a),
     )
     glow_blurred = glow_raw.filter(ImageFilter.GaussianBlur(radius=max(3.0, 11.5 * scale)))
     glow_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     glow_clipped.paste(glow_blurred, (0, 0), pill_mask)
     pill_layer = Image.alpha_composite(pill_layer, glow_clipped)
 
-    # 4. Rim + badge + text foreground layer
+    # 4. Rim + badge + text/glyph foreground layer
     fg_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     fg_draw = ImageDraw.Draw(fg_layer)
 
@@ -1510,17 +2095,17 @@ def _render_static_shell_image(
         width=2,
     )
 
-    cursor_x = float(px0) + (14.0 + PLASMA_WIDTH_PX + 10.0) * scale * ss if state != "idle" else float(px0) + 18.0 * scale * ss
+    cursor_x = float(px0) + layout.left_w * ss
     cy = float(py0) + ph2 * 0.5
 
-    primary_font = _load_pil_font("primary", max(10, int(round(PRIMARY_FONT_SIZE_PX * scale * ss))))
+    primary_px = DICTATION_TEXT_FONT_SIZE_PX if is_dictation else PRIMARY_FONT_SIZE_PX
+    primary_font = _load_pil_font("primary", max(10, int(round(primary_px * scale * ss))))
     badge_font = _load_pil_font("badge", max(8, int(round(BADGE_FONT_SIZE_PX * scale * ss))))
 
     if secondary_text:
-        txt_w = float(badge_font.getlength(secondary_text)) if hasattr(badge_font, "getlength") else len(secondary_text) * 14.0
-        badge_w = max(46.0 * scale * ss, txt_w + 18.0 * scale * ss)
+        badge_w = layout.badge_w * ss
         badge_h = 21.0 * scale * ss
-        bx1 = float(px1) - 11.0 * scale * ss
+        bx1 = float(px1) - layout.badge_pad_right * ss
         bx0 = bx1 - badge_w
         by0 = cy - badge_h * 0.5
         by1 = by0 + badge_h
@@ -1541,20 +2126,36 @@ def _render_static_shell_image(
             fill=badge_fg,
             anchor="mm",
         )
-        text_right = bx0 - 10.0 * scale * ss
+        text_right = bx0 - layout.badge_gap * ss
     else:
-        text_right = float(px1) - 17.0 * scale * ss
+        text_right = float(px1) - layout.badge_pad_right * ss
 
-    avail_w = max(24.0, text_right - cursor_x)
-    fitted_text = _ellipsize_to_width(primary_text or "", primary_font, avail_w)
-    if fitted_text:
-        fg_draw.text(
-            (cursor_x, cy),
-            fitted_text,
-            font=primary_font,
-            fill=(255, 255, 255, 255),
-            anchor="lm",
-        )
+    if is_dictation:
+        center_x = (cursor_x + text_right) * 0.5
+        if eff_dict_mode in ("held", "locked"):
+            _draw_dictation_glyph_pil(fg_draw, center_x, cy, scale * ss, eff_dict_mode)
+        elif primary_text:
+            avail_w = max(24.0, text_right - cursor_x)
+            fitted_text = _ellipsize_to_width(primary_text, primary_font, avail_w)
+            if fitted_text:
+                fg_draw.text(
+                    (center_x, cy),
+                    fitted_text,
+                    font=primary_font,
+                    fill=(255, 255, 255, 255),
+                    anchor="mm",
+                )
+    else:
+        avail_w = max(24.0, text_right - cursor_x)
+        fitted_text = _ellipsize_to_width(primary_text or "", primary_font, avail_w)
+        if fitted_text:
+            fg_draw.text(
+                (cursor_x, cy),
+                fitted_text,
+                font=primary_font,
+                fill=(255, 255, 255, 255),
+                anchor="lm",
+            )
 
     pill_layer = Image.alpha_composite(pill_layer, fg_layer)
     canvas = Image.alpha_composite(canvas, pill_layer)
@@ -1682,7 +2283,7 @@ def _composite_marquee_strip(
         if crop_w <= 0:
             return
         cropped = strip.crop((sx, 0, sx + crop_w, strip.height))
-        fade_left = scroll_x > 2.0
+        fade_left = scroll_x > 1.0
         fade_right = scroll_x < (overflow_px - 2.0)
         if fade_left or fade_right:
             feather_px = max(4, int(round(MARQUEE_FEATHER_PX * scale)))
@@ -1709,8 +2310,22 @@ def render_rgba_image(
     w = max(32, int(width))
     h = max(24, int(height))
     px, _py, pw, _ph, scale = _pill_box_for_canvas(w, h, dpi_scale=dpi_scale)
-    _, _, overflow_px = compute_marquee_metrics(model, pw, dpi_scale=scale)
-    use_marquee = overflow_px > 2.0 or model.scroll_x > 0.0
+    is_dictation = _is_dictation_model(model)
+    eff_dict_mode = _effective_dictation_mode(model)
+    scroll_allowed = (model.state in ("listening", "speaking", "error")) and not is_dictation
+    _, _, raw_overflow_px = compute_marquee_metrics(model, pw, dpi_scale=scale)
+    overflow_px = raw_overflow_px if scroll_allowed else 0.0
+    use_marquee = scroll_allowed and (overflow_px > 2.0 or model.scroll_x > 0.0)
+    if (
+        model.state == "listening"
+        and not is_dictation
+        and overflow_px > 2.0
+        and model.marquee_overflow_px <= 0.0
+        and model.scroll_x == 0.0
+    ):
+        effective_scroll_x = overflow_px
+    else:
+        effective_scroll_x = max(0.0, min(overflow_px, float(model.scroll_x)))
 
     out = _render_static_shell_image(
         w,
@@ -1720,6 +2335,7 @@ def render_rgba_image(
         model.secondary_text,
         model.accent_hex,
         dpi_scale=scale,
+        dictation_mode=eff_dict_mode,
     )
 
     if use_marquee and model.primary_text:
@@ -1731,14 +2347,16 @@ def render_rgba_image(
             cursor_x,
             py_int,
             vp_w,
-            model.scroll_x,
+            effective_scroll_x,
             overflow_px,
             scale,
             _build_feather_mask,
         )
 
-    if model.state != "idle" or model.show_bars or model.show_pulse_dot:
-        patch_x, patch_y, patch_w, patch_h, _ = _plasma_patch_box(w, h, dpi_scale=scale)
+    if is_dictation or model.state != "idle" or model.show_bars or model.show_pulse_dot:
+        patch_x, patch_y, patch_w, patch_h, _ = _plasma_patch_box(
+            w, h, dpi_scale=scale, is_dictation=is_dictation
+        )
         patch = render_plasma_patch(model, patch_w, patch_h, scale=scale)
         out.alpha_composite(patch, dest=(patch_x, patch_y))
 
@@ -1959,11 +2577,13 @@ class _PillowRenderer(_DibLayeredBase):
         *,
         include_primary: bool = True,
     ) -> Any:
+        eff_dict_mode = _effective_dictation_mode(model)
         primary_key = model.primary_text if include_primary else ""
         key = (
             int(width),
             int(height),
             model.state,
+            eff_dict_mode,
             primary_key,
             model.secondary_text,
             model.accent_hex,
@@ -1980,6 +2600,7 @@ class _PillowRenderer(_DibLayeredBase):
             model.secondary_text,
             model.accent_hex,
             dpi_scale=scale,
+            dictation_mode=eff_dict_mode,
         )
         self._lru_put(self._shell_cache, key, shell, self._MAX_SHELL_CACHE)
         return shell
@@ -2058,11 +2679,13 @@ class _PillowRenderer(_DibLayeredBase):
         dpi_key: int,
         scale: float,
         overflow_px: float = 0.0,
+        scroll_x: Optional[float] = None,
     ) -> Any:
         left_slice, center_slice, right_slice, left_w, right_w = self._get_shell_slices(
             height, model.accent_hex, dpi_key, scale
         )
-        if width <= left_w + right_w + 2:
+        if _is_dictation_model(model) or width <= left_w + right_w + 2:
+            eff_dict_mode = _effective_dictation_mode(model)
             return _render_static_shell_image(
                 width,
                 height,
@@ -2071,6 +2694,7 @@ class _PillowRenderer(_DibLayeredBase):
                 model.secondary_text,
                 model.accent_hex,
                 dpi_scale=scale,
+                dictation_mode=eff_dict_mode,
             )
 
         frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -2099,15 +2723,28 @@ class _PillowRenderer(_DibLayeredBase):
             text_right = int(round(px + pw - 17.0 * scale))
 
         avail_w = max(0, text_right - cursor_x)
+        if model.listen_locked and avail_w >= int(round(20.0 * scale)):
+            from PIL import ImageDraw as _IDraw
+
+            _draw_dictation_glyph_pil(
+                _IDraw.Draw(frame, "RGBA"),
+                cursor_x + 7.5 * scale,
+                py_int + ph_int * 0.5,
+                scale,
+                "locked",
+            )
+            cursor_x += int(round(19.0 * scale))
+            avail_w = max(0, text_right - cursor_x)
         if model.primary_text and avail_w >= 8:
             strip = self._get_text_strip(model.primary_text, PRIMARY_FONT_SIZE_PX, dpi_key, scale, ph_int)
+            eff_scroll_x = model.scroll_x if scroll_x is None else scroll_x
             _composite_marquee_strip(
                 frame,
                 strip,
                 cursor_x,
                 py_int,
                 avail_w,
-                model.scroll_x,
+                eff_scroll_x,
                 overflow_px,
                 scale,
                 self._get_feather_mask,
@@ -2132,12 +2769,26 @@ class _PillowRenderer(_DibLayeredBase):
 
         _, _, pw, _, scale = _pill_box_for_canvas(w, h)
         dpi_key = int(round(scale * 100))
+        is_dictation = _is_dictation_model(model)
+        scroll_allowed = (model.state in ("listening", "speaking", "error")) and not is_dictation
         _, _, computed_overflow = compute_marquee_metrics(model, pw, dpi_scale=scale)
-        overflow_px = max(computed_overflow, float(model.marquee_overflow_px))
-        use_marquee = overflow_px > 2.0 or model.scroll_x > 0.0
+        overflow_px = max(computed_overflow, float(model.marquee_overflow_px)) if scroll_allowed else 0.0
+        use_marquee = scroll_allowed and (overflow_px > 2.0 or model.scroll_x > 0.0)
+        if (
+            model.state == "listening"
+            and not is_dictation
+            and overflow_px > 2.0
+            and model.marquee_overflow_px <= 0.0
+            and model.scroll_x == 0.0
+        ):
+            effective_scroll_x = overflow_px
+        else:
+            effective_scroll_x = max(0.0, min(overflow_px, float(model.scroll_x)))
 
-        if is_morphing:
-            frame = self._compose_morph_shell(w, h, model, dpi_key, scale, overflow_px=overflow_px)
+        if is_morphing and not is_dictation:
+            frame = self._compose_morph_shell(
+                w, h, model, dpi_key, scale, overflow_px=overflow_px, scroll_x=effective_scroll_x
+            )
         elif use_marquee:
             frame = self._get_static_shell(
                 w, h, model, dpi_key, scale, include_primary=False
@@ -2151,7 +2802,7 @@ class _PillowRenderer(_DibLayeredBase):
                     cursor_x,
                     py_int,
                     vp_w,
-                    model.scroll_x,
+                    effective_scroll_x,
                     overflow_px,
                     scale,
                     self._get_feather_mask,
@@ -2159,8 +2810,10 @@ class _PillowRenderer(_DibLayeredBase):
         else:
             frame = self._get_static_shell(w, h, model, dpi_key, scale, include_primary=True).copy()
 
-        if model.state != "idle" or model.show_bars or model.show_pulse_dot:
-            patch_x, patch_y, patch_w, patch_h, _ = _plasma_patch_box(w, h, dpi_scale=scale)
+        if is_dictation or model.state != "idle" or model.show_bars or model.show_pulse_dot:
+            patch_x, patch_y, patch_w, patch_h, _ = _plasma_patch_box(
+                w, h, dpi_scale=scale, is_dictation=is_dictation
+            )
             patch = render_plasma_patch(model, patch_w, patch_h, scale=scale)
             frame.alpha_composite(patch, dest=(patch_x, patch_y))
 
@@ -2304,7 +2957,8 @@ class _GdiPlusRenderer(_DibLayeredBase):
         hot_r = int(round(ar + (255 - ar) * 0.6))
         hot_g = int(round(ag + (255 - ag) * 0.6))
         hot_b = int(round(ab + (255 - ab) * 0.6))
-        kick = max(0.0, min(1.0, float(model.kick)))
+        is_dictation = _is_dictation_model(model)
+        kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
         strands, spark = _compute_plasma_strands(model, left_x, cy, w, h, num_pts=34)
 
         def _stroke_path(pts: list[tuple[float, float]], argb_val: int, width_px: float) -> None:
@@ -2326,11 +2980,11 @@ class _GdiPlusRenderer(_DibLayeredBase):
 
         for strand in (0, 1):
             pts = strands[strand]
-            glow_a = 56 if strand == 0 else 41
+            glow_a = (28 if strand == 0 else 20) if is_dictation else (56 if strand == 0 else 41)
             body_a = 242 if strand == 0 else 158
             _stroke_path(pts, _argb(glow_a, ar, ag, ab), 4.2 * scale)
             _stroke_path(pts, _argb(body_a, ar, ag, ab), (1.6 if strand == 0 else 1.1) * scale)
-            if strand == 0:
+            if strand == 0 and not is_dictation:
                 hot_a = int(round((0.40 + 0.40 * kick) * 255))
                 _stroke_path(pts, _argb(hot_a, hot_r, hot_g, hot_b), 0.7 * scale)
 
@@ -2347,6 +3001,105 @@ class _GdiPlusRenderer(_DibLayeredBase):
             gp.GdipFillEllipse(graphics, db, sx - dr, sy - dr, dr * 2.0, dr * 2.0)
             gp.GdipDeleteBrush(db)
 
+    def _draw_dictation_glyph_gdip(
+        self,
+        graphics: ctypes.c_void_p,
+        cx: float,
+        cy: float,
+        scale: float,
+        mode: str,
+    ) -> None:
+        gp = self.gdiplus
+        fg_brush = ctypes.c_void_p(0)
+        gp.GdipCreateSolidFill(_argb(240, 255, 255, 255), ctypes.byref(fg_brush))
+        pen = ctypes.c_void_p(0)
+        gp.GdipCreatePen1(_argb(240, 255, 255, 255), 1.6 * scale, 2, ctypes.byref(pen))
+        gp.GdipSetPenLineJoin(pen, 2)
+        gp.GdipSetPenStartCap(pen, 2)
+        gp.GdipSetPenEndCap(pen, 2)
+        try:
+            if mode == "locked":
+                shackle_r = 3.2 * scale
+                shackle_top_cy = cy - 3.4 * scale
+                shackle_path = ctypes.c_void_p(0)
+                gp.GdipCreatePath(0, ctypes.byref(shackle_path))
+                gp.GdipStartPathFigure(shackle_path)
+                gp.GdipAddPathLine(shackle_path, cx - shackle_r, cy - 0.8 * scale, cx - shackle_r, shackle_top_cy)
+                gp.GdipAddPathArc(
+                    shackle_path,
+                    cx - shackle_r,
+                    shackle_top_cy - shackle_r,
+                    shackle_r * 2.0,
+                    shackle_r * 2.0,
+                    180.0,
+                    180.0,
+                )
+                gp.GdipAddPathLine(shackle_path, cx + shackle_r, shackle_top_cy, cx + shackle_r, cy - 0.8 * scale)
+                gp.GdipDrawPath(graphics, pen, shackle_path)
+                gp.GdipDeletePath(shackle_path)
+
+                body_path = self._create_round_rect_path(
+                    cx - 5.0 * scale,
+                    cy - 1.2 * scale,
+                    10.0 * scale,
+                    7.8 * scale,
+                    1.9 * scale,
+                )
+                gp.GdipFillPath(graphics, fg_brush, body_path)
+                gp.GdipDeletePath(body_path)
+
+                kh_brush = ctypes.c_void_p(0)
+                gp.GdipCreateSolidFill(_argb(235, 0, 0, 0), ctypes.byref(kh_brush))
+                kh_r = 1.15 * scale
+                kh_cy = cy + 1.4 * scale
+                gp.GdipFillEllipse(graphics, kh_brush, cx - kh_r, kh_cy - kh_r, kh_r * 2.0, kh_r * 2.0)
+                gp.GdipFillRectangle(
+                    graphics,
+                    kh_brush,
+                    cx - 0.65 * scale,
+                    kh_cy + 0.3 * scale,
+                    1.3 * scale,
+                    2.6 * scale,
+                )
+                gp.GdipDeleteBrush(kh_brush)
+            else:
+                cap_path = self._create_round_rect_path(
+                    cx - 2.8 * scale,
+                    cy - 7.0 * scale,
+                    5.6 * scale,
+                    8.2 * scale,
+                    2.8 * scale,
+                )
+                gp.GdipFillPath(graphics, fg_brush, cap_path)
+                gp.GdipDeletePath(cap_path)
+
+                cradle_path = ctypes.c_void_p(0)
+                gp.GdipCreatePath(0, ctypes.byref(cradle_path))
+                gp.GdipStartPathFigure(cradle_path)
+                gp.GdipAddPathArc(
+                    cradle_path,
+                    cx - 5.0 * scale,
+                    (cy - 1.2 * scale) - 4.8 * scale,
+                    10.0 * scale,
+                    9.6 * scale,
+                    0.0,
+                    180.0,
+                )
+                gp.GdipDrawPath(graphics, pen, cradle_path)
+                gp.GdipDeletePath(cradle_path)
+
+                stem_path = ctypes.c_void_p(0)
+                gp.GdipCreatePath(0, ctypes.byref(stem_path))
+                gp.GdipStartPathFigure(stem_path)
+                gp.GdipAddPathLine(stem_path, cx, cy + 3.6 * scale, cx, cy + 6.5 * scale)
+                gp.GdipStartPathFigure(stem_path)
+                gp.GdipAddPathLine(stem_path, cx - 3.0 * scale, cy + 6.5 * scale, cx + 3.0 * scale, cy + 6.5 * scale)
+                gp.GdipDrawPath(graphics, pen, stem_path)
+                gp.GdipDeletePath(stem_path)
+        finally:
+            gp.GdipDeletePen(pen)
+            gp.GdipDeleteBrush(fg_brush)
+
     def paint_to_dib(self, model: HudRenderModel, width: int, height: int, *, morphing: bool = False) -> None:
         self._ensure_dib(width, height)
         gp = self.gdiplus
@@ -2361,6 +3114,16 @@ class _GdiPlusRenderer(_DibLayeredBase):
             pill_x, pill_y, pill_w, pill_h, scale = _pill_box_for_canvas(width, height)
             radius = pill_h * 0.5
             ar, ag, ab = hex_to_rgb(model.accent_hex)
+            is_dictation = _is_dictation_model(model)
+            eff_dict_mode = _effective_dictation_mode(model)
+            layout = _pill_content_layout(
+                state=model.state,
+                secondary_text=model.secondary_text,
+                show_bars=model.show_bars,
+                show_pulse_dot=model.show_pulse_dot,
+                dictation_mode=eff_dict_mode,
+                scale=scale,
+            )
 
             # Soft multi-ring drop shadow
             if height >= 54:
@@ -2385,9 +3148,10 @@ class _GdiPlusRenderer(_DibLayeredBase):
                 gp.GdipDeleteBrush(bg_brush)
 
                 # Localized left indicator ambient glow behind Plasma Thread
-                glow_cx = pill_x + (14.0 + PLASMA_WIDTH_PX * 0.5) * scale
+                glow_cx = pill_x + layout.plasma_pad_left + layout.plasma_w * 0.5
                 glow_cy = pill_y + pill_h * 0.5
-                for gr, ga in ((24.0, 22), (14.0, 32)):
+                glow_rings = ((24.0, 11), (14.0, 16)) if is_dictation else ((24.0, 22), (14.0, 32))
+                for gr, ga in glow_rings:
                     gb = ctypes.c_void_p(0)
                     gp.GdipCreateSolidFill(_argb(ga, ar, ag, ab), ctypes.byref(gb))
                     gp.GdipFillEllipse(graphics, gb, glow_cx - gr, glow_cy - gr, gr * 2.0, gr * 2.0)
@@ -2402,19 +3166,17 @@ class _GdiPlusRenderer(_DibLayeredBase):
                 gp.GdipDeletePath(pill_path)
 
             center_y = pill_y + pill_h * 0.5
-            if model.state != "idle" or model.show_bars or model.show_pulse_dot:
+            if layout.has_plasma:
                 self._draw_plasma_gdip(
                     graphics,
                     model,
-                    pill_x + 14.0 * scale,
+                    pill_x + layout.plasma_pad_left,
                     center_y,
-                    PLASMA_WIDTH_PX * scale,
+                    layout.plasma_w,
                     PLASMA_HEIGHT_PX * scale,
                     scale,
                 )
-                cursor_x = pill_x + (14.0 + PLASMA_WIDTH_PX + 10.0) * scale
-            else:
-                cursor_x = pill_x + 18.0 * scale
+            cursor_x = pill_x + layout.left_w
 
             class RectF(ctypes.Structure):
                 _fields_ = [
@@ -2424,11 +3186,10 @@ class _GdiPlusRenderer(_DibLayeredBase):
                     ("Height", ctypes.c_float),
                 ]
 
-            badge_reserved = 17.0 * scale
             if model.secondary_text:
-                badge_w = max(46.0 * scale, len(model.secondary_text) * 7.2 * scale + 18.0 * scale)
+                badge_w = layout.badge_w
                 badge_h = 21.0 * scale
-                badge_x = pill_x + pill_w - badge_w - 11.0 * scale
+                badge_x = pill_x + pill_w - badge_w - layout.badge_pad_right
                 badge_y = center_y - badge_h * 0.5
                 badge_path = self._create_round_rect_path(badge_x, badge_y, badge_w, badge_h, badge_h * 0.5)
                 try:
@@ -2460,35 +3221,77 @@ class _GdiPlusRenderer(_DibLayeredBase):
                 )
                 gp.GdipDeleteBrush(badge_txt_brush)
                 gp.GdipDeleteFont(badge_font)
-                badge_reserved = badge_w + 21.0 * scale
-
-            text_w = max(24.0, (pill_x + pill_w - badge_reserved) - cursor_x)
-            font = ctypes.c_void_p(0)
-            gp.GdipCreateFont(self._font_family, PRIMARY_FONT_SIZE_PX * scale, 1, 2, ctypes.byref(font))
-            txt_brush = ctypes.c_void_p(0)
-            gp.GdipCreateSolidFill(_argb(255, 255, 255, 255), ctypes.byref(txt_brush))
-            use_marquee = model.marquee_overflow_px > 2.0 or model.scroll_x > 0.0
-            if use_marquee:
-                gp.GdipSetClipRect(graphics, cursor_x, pill_y, text_w, pill_h, 0)
-                draw_w = max(text_w, text_w + model.scroll_x + model.marquee_overflow_px + 64.0)
-                t_rect = RectF(cursor_x - model.scroll_x, pill_y, draw_w, pill_h)
-                fmt = self._str_fmt_left_nowrap
+                text_right = badge_x - layout.badge_gap
             else:
-                t_rect = RectF(cursor_x, pill_y, text_w, pill_h)
-                fmt = self._str_fmt_left
-            gp.GdipDrawString(
-                graphics,
-                model.primary_text,
-                len(model.primary_text),
-                font,
-                ctypes.byref(t_rect),
-                fmt,
-                txt_brush,
-            )
-            if use_marquee:
-                gp.GdipResetClip(graphics)
-            gp.GdipDeleteBrush(txt_brush)
-            gp.GdipDeleteFont(font)
+                text_right = pill_x + pill_w - layout.badge_pad_right
+
+            text_w = max(24.0, text_right - cursor_x)
+            if is_dictation and eff_dict_mode in ("held", "locked"):
+                self._draw_dictation_glyph_gdip(
+                    graphics,
+                    cursor_x + text_w * 0.5,
+                    center_y,
+                    scale,
+                    eff_dict_mode,
+                )
+            elif is_dictation:
+                if model.primary_text:
+                    font = ctypes.c_void_p(0)
+                    gp.GdipCreateFont(self._font_family, DICTATION_TEXT_FONT_SIZE_PX * scale, 1, 2, ctypes.byref(font))
+                    txt_brush = ctypes.c_void_p(0)
+                    gp.GdipCreateSolidFill(_argb(255, 255, 255, 255), ctypes.byref(txt_brush))
+                    t_rect = RectF(cursor_x, pill_y, text_w, pill_h)
+                    gp.GdipDrawString(
+                        graphics,
+                        model.primary_text,
+                        len(model.primary_text),
+                        font,
+                        ctypes.byref(t_rect),
+                        self._str_fmt_center,
+                        txt_brush,
+                    )
+                    gp.GdipDeleteBrush(txt_brush)
+                    gp.GdipDeleteFont(font)
+            else:
+                if model.listen_locked and text_w >= 26.0 * scale:
+                    self._draw_dictation_glyph_gdip(
+                        graphics,
+                        cursor_x + 7.5 * scale,
+                        center_y,
+                        scale,
+                        "locked",
+                    )
+                    cursor_x += 19.0 * scale
+                    text_w = max(24.0, text_right - cursor_x)
+                font = ctypes.c_void_p(0)
+                gp.GdipCreateFont(self._font_family, PRIMARY_FONT_SIZE_PX * scale, 1, 2, ctypes.byref(font))
+                txt_brush = ctypes.c_void_p(0)
+                gp.GdipCreateSolidFill(_argb(255, 255, 255, 255), ctypes.byref(txt_brush))
+                use_marquee = (model.state in ("listening", "speaking", "error")) and (
+                    model.marquee_overflow_px > 2.0 or model.scroll_x > 0.0
+                )
+                if use_marquee:
+                    sx = max(0.0, float(model.scroll_x))
+                    gp.GdipSetClipRect(graphics, cursor_x, pill_y, text_w, pill_h, 0)
+                    draw_w = max(text_w, text_w + sx + model.marquee_overflow_px + 64.0)
+                    t_rect = RectF(cursor_x - sx, pill_y, draw_w, pill_h)
+                    fmt = self._str_fmt_left_nowrap
+                else:
+                    t_rect = RectF(cursor_x, pill_y, text_w, pill_h)
+                    fmt = self._str_fmt_left
+                gp.GdipDrawString(
+                    graphics,
+                    model.primary_text,
+                    len(model.primary_text),
+                    font,
+                    ctypes.byref(t_rect),
+                    fmt,
+                    txt_brush,
+                )
+                if use_marquee:
+                    gp.GdipResetClip(graphics)
+                gp.GdipDeleteBrush(txt_brush)
+                gp.GdipDeleteFont(font)
         finally:
             gp.GdipDeleteGraphics(graphics)
 
@@ -2527,6 +3330,99 @@ def _get_primary_monitor_rect(user32: Any) -> tuple[int, int, int, int]:
     w = int(user32.GetSystemMetrics(SM_CXSCREEN) or 1920)
     h = int(user32.GetSystemMetrics(SM_CYSCREEN) or 1080)
     return (0, 0, w, h)
+
+
+def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[Any, ...]:
+    """Return a hashable signature of all pixels + geometry for ``UpdateLayeredWindow``."""
+    alpha_byte = max(0, min(255, int(round(model.opacity * 255.0))))
+    is_dictation = _is_dictation_model(model)
+    eff_dict_mode = _effective_dictation_mode(model)
+    is_dict_flat = eff_dict_mode in ("stopping", "pasted", "copied")
+    has_plasma = is_dictation or model.state != "idle" or model.show_bars or model.show_pulse_dot
+    has_audio = (
+        not is_dict_flat
+        and model.state in ("listening", "transcribing", "speaking")
+        and float(model.audio_level) >= 0.005
+    )
+    igniting = 0.0 <= float(model.ignite_t) < 1.0
+    plasma_animates = has_plasma and (
+        has_audio or igniting or (model.state == "thinking" and not is_dictation)
+    )
+    scroll_allowed = (model.state in ("listening", "speaking", "error")) and not is_dictation
+    scroll_key = (
+        int(round(model.scroll_x * 4.0))
+        if scroll_allowed and (model.marquee_overflow_px > 2.0 or model.scroll_x > 0.0)
+        else 0
+    )
+    return (
+        geom.x,
+        geom.y,
+        geom.width,
+        geom.height,
+        alpha_byte,
+        model.state,
+        eff_dict_mode,
+        model.listen_locked,
+        model.accent_hex,
+        model.primary_text,
+        model.secondary_text,
+        model.show_bars,
+        model.show_pulse_dot,
+        scroll_key,
+        int(round(model.marquee_overflow_px)) if scroll_allowed else 0,
+        # Force frame key to vary only when plasma pixels actually animate.
+        (round(model.phase, 3), round(model.audio_level, 3), round(model.kick, 3), round(model.ignite_t, 3))
+        if plasma_animates
+        else None,
+    )
+
+
+class HudZOrderManager:
+    """Tracks Win32 Z-order placement without periodic ``HWND_TOPMOST`` thrashing."""
+
+    def __init__(self) -> None:
+        self.is_shown: bool = False
+        self.last_fg_hwnd: int = 0
+
+    def plan_show_zorder(
+        self,
+        *,
+        self_hwnd: int,
+        fg_hwnd: int,
+        fg_is_topmost: bool,
+        fg_is_fullscreen: bool,
+        self_is_topmost: bool,
+        di_hwnd: int,
+        di_visible: bool,
+        di_topmost: bool,
+    ) -> tuple[bool, int, bool]:
+        """Return ``(should_set_window_pos, insert_after_hwnd, include_swp_show)``."""
+        insert_after = compute_topmost_insert_after(
+            di_hwnd=di_hwnd,
+            di_visible=di_visible,
+            di_topmost=di_topmost,
+            self_hwnd=self_hwnd,
+        )
+        if not self.is_shown:
+            self.is_shown = True
+            self.last_fg_hwnd = int(fg_hwnd or 0)
+            return (True, insert_after, True)
+
+        fg_changed = bool(fg_hwnd) and int(fg_hwnd) != self.last_fg_hwnd
+        if fg_changed:
+            self.last_fg_hwnd = int(fg_hwnd)
+            if fg_hwnd not in (self_hwnd, di_hwnd) and (
+                not self_is_topmost or fg_is_topmost or fg_is_fullscreen
+            ):
+                return (True, insert_after, False)
+        elif not self_is_topmost:
+            return (True, insert_after, False)
+
+        return (False, 0, False)
+
+    def mark_hidden(self) -> None:
+        self.is_shown = False
+        self.last_fg_hwnd = 0
 
 
 def run_hud_loop(
@@ -2588,6 +3484,12 @@ def run_hud_loop(
     user32.DefWindowProcW.restype = ctypes.c_ssize_t
 
     def _wnd_proc(hwnd: Any, msg: int, wparam: Any, lparam: Any) -> int:
+        if msg == 0x0021:  # WM_MOUSEACTIVATE
+            return 3  # MA_NOACTIVATE
+        if msg == 0x0084:  # WM_NCHITTEST
+            return -1  # HTTRANSPARENT
+        if msg == 0x0014:  # WM_ERASEBKGND
+            return 1
         if msg == 0x0010:  # WM_CLOSE
             user32.DestroyWindow(hwnd)
             return 0
@@ -2633,6 +3535,26 @@ def run_hud_loop(
         ctypes.c_void_p,
     ]
     user32.CreateWindowExW.restype = wintypes.HWND
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
 
     hwnd = user32.CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2653,14 +3575,15 @@ def run_hud_loop(
 
     renderer = create_hud_renderer()
     animator = HudSpringAnimator()
-    is_shown = False
-    last_topmost_ts = 0.0
+    zorder = HudZOrderManager()
+    last_render_sig: Optional[tuple[Any, ...]] = None
     SW_HIDE = 0
-    SW_SHOWNOACTIVATE = 4
-    HWND_TOPMOST = wintypes.HWND(-1)
+    GWL_EXSTYLE = -20
     SWP_NOMOVE = 0x0002
     SWP_NOSIZE = 0x0001
     SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOOWNERZORDER = 0x0200
 
     msg = wintypes.MSG()
     PM_REMOVE = 0x0001
@@ -2706,21 +3629,51 @@ def run_hud_loop(
             model = animator.update(raw_model, float(target_pill_w), dt, dpi_scale=dpi)
 
             if model.visible and model.opacity > 0.01:
+                if not zorder.is_shown:
+                    # Re-resolve y_offset right before appearing so Dynamic Island restarts are respected.
+                    controller.refresh_y_offset()
                 geom = compute_pill_geometry(model, screen_rect, y_offset=controller.y_offset, dpi_scale=dpi)
-                renderer.render_to_hwnd(hwnd, geom, model, morphing=animator.is_width_morphing)
-                if not is_shown:
-                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
-                    is_shown = True
-                    last_topmost_ts = now_perf
-                elif (now_perf - last_topmost_ts) >= 0.5:
-                    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                    last_topmost_ts = now_perf
+                render_sig = _hud_visual_signature(geom, model)
+                if (not zorder.is_shown) or (render_sig != last_render_sig):
+                    renderer.render_to_hwnd(hwnd, geom, model, morphing=animator.is_width_morphing)
+                    last_render_sig = render_sig
+
+                fg_hwnd = int(user32.GetForegroundWindow() or 0)
+                di_hwnd = int(user32.FindWindowW("Windhawk.DynamicIslandForWindows", None) or 0)
+                di_visible = bool(di_hwnd and user32.IsWindowVisible(di_hwnd))
+                di_topmost = bool(di_hwnd and (user32.GetWindowLongW(di_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+                self_topmost = bool(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                fg_topmost = bool(fg_hwnd and (user32.GetWindowLongW(fg_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+                fg_fs = bool(fg_hwnd and fg_hwnd != zorder.last_fg_hwnd and _inline_win32_fullscreen_active())
+
+                should_pos, insert_after, include_show = zorder.plan_show_zorder(
+                    self_hwnd=int(hwnd),
+                    fg_hwnd=fg_hwnd,
+                    fg_is_topmost=fg_topmost,
+                    fg_is_fullscreen=fg_fs,
+                    self_is_topmost=self_topmost,
+                    di_hwnd=di_hwnd,
+                    di_visible=di_visible,
+                    di_topmost=di_topmost,
+                )
+                if should_pos:
+                    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                    if include_show:
+                        flags |= SWP_SHOWWINDOW
+                    user32.SetWindowPos(
+                        hwnd,
+                        wintypes.HWND(insert_after),
+                        0,
+                        0,
+                        0,
+                        0,
+                        flags,
+                    )
             else:
-                if is_shown:
+                if zorder.is_shown:
                     user32.ShowWindow(hwnd, SW_HIDE)
-                    is_shown = False
-                    last_topmost_ts = 0.0
+                    zorder.mark_hidden()
+                    last_render_sig = None
 
             interval = model.poll_interval_s
             next_tick += interval

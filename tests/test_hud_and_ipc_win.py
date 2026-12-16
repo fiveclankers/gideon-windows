@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -187,7 +188,7 @@ class TestHudStateController(unittest.TestCase):
         self.assertEqual(m.primary_text, "Listening")
         self.assertEqual(m.secondary_text, "HOT MIC")
 
-        # Thinking with long transcript (>260 chars)
+        # Thinking with long transcript (>260 chars) never displays or scrolls user transcript
         long_transcript = "x" * 320
         ctrl.ingest_payload({
             "state": "thinking",
@@ -199,8 +200,7 @@ class TestHudStateController(unittest.TestCase):
         self.assertLessEqual(len(ctrl.current_snapshot.transcript), 260)
         m = ctrl.step()
         self.assertEqual(m.accent_hex, "#FBBF24")
-        self.assertTrue(m.primary_text.startswith("x"))
-        self.assertTrue(m.primary_text.endswith("..."))
+        self.assertEqual(m.primary_text, "Thinking")
         self.assertEqual(m.secondary_text, "HYDROGEN")
         self.assertFalse(m.show_bars)
         self.assertTrue(m.show_pulse_dot)
@@ -234,7 +234,7 @@ class TestHudStateController(unittest.TestCase):
         })
         self.assertLessEqual(len(ctrl.current_snapshot.reply), 420)
         m = ctrl.step()
-        self.assertEqual(m.accent_hex, "#34D399")
+        self.assertEqual(m.accent_hex, "#FB923C")
         self.assertEqual(m.secondary_text, "CODEX")
         self.assertTrue(m.show_bars)
         self.assertFalse(m.show_pulse_dot)
@@ -324,6 +324,12 @@ class TestHudStateController(unittest.TestCase):
         self.assertEqual(hud_win.format_model_badge("gemini-3-flash-preview", ""), "3 FLASH")
         self.assertEqual(hud_win.format_model_badge("gemini-4-neon", ""), "NEON")
         self.assertEqual(hud_win.format_model_badge("gemini-4-carbon", ""), "CARBON")
+        self.assertEqual(hud_win.format_model_badge("gemini-4-live", ""), "4 LIVE")
+        self.assertEqual(hud_win.format_model_badge("models/gemini-4-live", ""), "4 LIVE")
+        self.assertEqual(hud_win.format_model_badge("gemini-3.8-live", ""), "3.8 LIVE")
+        self.assertEqual(hud_win.format_model_badge("gemini-transcribe-live-1", ""), "LIVE STT")
+        self.assertEqual(hud_win.format_model_badge("", "gemini_live"), "4 LIVE")
+        self.assertEqual(hud_win.format_model_badge("", "gemini_transcribe_live"), "LIVE STT")
         self.assertEqual(hud_win.format_model_badge("", "agy"), "AGY")
         self.assertEqual(hud_win.format_model_badge("", "local_music"), "MUSIC")
         self.assertEqual(hud_win.format_model_badge("", "win_tools"), "FAST")
@@ -346,19 +352,31 @@ class TestHudStateController(unittest.TestCase):
         self.assertEqual(m.primary_text, "Searching files...")
         self.assertEqual(m.secondary_text, "CODEX")
 
-        # Generic thinking detail falls back to transcript
+        # Generic thinking detail (even with >=180-char transcript) renders compact "Thinking" with no marquee
+        long_transcript_180 = (
+            "Please inspect every repository branch, compare the open pull requests, and summarize "
+            "all the pending review comments and test failures across the entire workspace for me."
+        )
+        self.assertGreaterEqual(len(long_transcript_180), 170)
         ctrl.ingest_payload({
             "state": "thinking",
             "detail": "thinking",
-            "transcript": "Play some chill jazz",
+            "transcript": long_transcript_180,
             "engine": "hydrogen",
             "model": "gemini-2.5-flash",
             "ts": 1700000001.0,
             "pid": 100,
         })
         m2 = ctrl.step()
-        self.assertEqual(m2.primary_text, "Play some chill jazz")
+        self.assertEqual(m2.primary_text, "Thinking")
         self.assertEqual(m2.secondary_text, "2.5 FLASH")
+        anim_think = hud_win.HudSpringAnimator()
+        w_think = float(hud_win.compute_target_pill_width(m2, (0, 0, 1920, 1080)))
+        self.assertLess(w_think, float(hud_win.MAX_PILL_WIDTH_PX))
+        for _ in range(25):
+            m_think_anim = anim_think.update(m2, w_think, 0.05)
+        self.assertEqual(m_think_anim.marquee_overflow_px, 0.0)
+        self.assertEqual(m_think_anim.scroll_x, 0.0)
 
     def test_stale_and_parent_pid_handling(self) -> None:
         alive_pids = {101, 202}
@@ -534,22 +552,25 @@ class TestHudStateController(unittest.TestCase):
         _, _, overflow_px = hud_win.compute_marquee_metrics(raw, target_w)
         self.assertGreater(overflow_px, 120.0)
 
-        # Initial hold for 0.65s: scroll_x stays at 0.0
+        self.assertEqual(hud_win.MARQUEE_HOLD_START_S, 0.45)
+        self.assertEqual(hud_win.MARQUEE_SPEED_PX_S, 92.0)
+
+        # Initial hold for 0.45s: scroll_x stays at 0.0
         dt = 0.05
         m = anim.update(raw, target_w, dt)
         self.assertEqual(m.scroll_x, 0.0)
-        for _ in range(11):  # total 0.60s <= 0.65s
+        for _ in range(8):  # total 0.45s <= 0.45s
             wall[0] += dt
             m = anim.update(ctrl.step(), target_w, dt)
             self.assertEqual(m.scroll_x, 0.0)
 
-        # Advance past 0.65s hold -> glides smoothly at ~72 px/s
-        for _ in range(21):  # total 1.65s => 1.00s of glide => ~72px
+        # Advance past 0.45s hold -> glides smoothly at ~92 px/s
+        for _ in range(20):  # total 1.45s => 1.00s of glide => ~92px
             wall[0] += dt
             m = anim.update(ctrl.step(), target_w, dt)
-        expected_mid = min(overflow_px, (1.65 - hud_win.MARQUEE_HOLD_START_S) * hud_win.MARQUEE_SPEED_PX_S)
+        expected_mid = min(overflow_px, (1.45 - hud_win.MARQUEE_HOLD_START_S) * hud_win.MARQUEE_SPEED_PX_S)
         self.assertAlmostEqual(m.scroll_x, expected_mid, delta=1.5)
-        self.assertGreater(m.scroll_x, 50.0)
+        self.assertGreater(m.scroll_x, 70.0)
         self.assertLess(m.scroll_x, overflow_px)
 
         # Advance to end -> clamps cleanly at overflow_px
@@ -585,6 +606,398 @@ class TestHudStateController(unittest.TestCase):
         m_short = anim.update(raw_short, w_short, dt)
         self.assertEqual(m_short.scroll_x, 0.0)
         self.assertEqual(m_short.marquee_overflow_px, 0.0)
+
+        # Marquee is strictly gated to speaking/error (never thinking), while listening tail-tracks
+        thinking_model = hud_win.HudRenderModel(
+            visible=True,
+            opacity=1.0,
+            state="thinking",
+            accent_hex=hud_win.STATE_ACCENT_HEX["thinking"],
+            primary_text=long_reply,
+            secondary_text="CODEX",
+            hot_mic=False,
+            show_bars=False,
+            show_pulse_dot=True,
+            phase=0.0,
+            suppressed_fullscreen=False,
+            poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+        )
+        for _ in range(25):
+            m_blocked = anim.update(thinking_model, float(hud_win.MAX_PILL_WIDTH_PX), dt)
+        self.assertEqual(m_blocked.marquee_overflow_px, 0.0)
+        self.assertEqual(m_blocked.scroll_x, 0.0)
+
+        # Listening with overflowing live transcript immediately pins scroll_x to overflow_px (tail-tracking)
+        listen_long_model = hud_win.HudRenderModel(
+            visible=True,
+            opacity=1.0,
+            state="listening",
+            accent_hex=hud_win.STATE_ACCENT_HEX["listening"],
+            primary_text=long_reply,
+            secondary_text="4 LIVE",
+            hot_mic=False,
+            show_bars=True,
+            show_pulse_dot=False,
+            phase=0.0,
+            suppressed_fullscreen=False,
+            poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+        )
+        _, _, listen_overflow = hud_win.compute_marquee_metrics(
+            listen_long_model, float(hud_win.MAX_PILL_WIDTH_PX)
+        )
+        self.assertGreater(listen_overflow, 80.0)
+        m_tail = anim.update(listen_long_model, float(hud_win.MAX_PILL_WIDTH_PX), dt)
+        self.assertAlmostEqual(m_tail.marquee_overflow_px, listen_overflow, places=3)
+        self.assertAlmostEqual(m_tail.scroll_x, listen_overflow, places=3)
+
+        # Error state with long detail still runs marquee
+        ctrl.ingest_payload({
+            "state": "error",
+            "detail": long_reply,
+            "engine": "codex",
+            "ts": wall[0],
+            "pid": 101,
+        })
+        raw_err = ctrl.step()
+        w_err = float(hud_win.compute_target_pill_width(raw_err, screen))
+        for _ in range(25):
+            wall[0] += dt
+            m_err = anim.update(ctrl.step(), w_err, dt)
+        self.assertGreater(m_err.marquee_overflow_px, 0.0)
+        self.assertGreater(m_err.scroll_x, 0.0)
+
+    def test_live_streaming_listening_text_badges_and_continuation(self) -> None:
+        mono = [200.0]
+        wall = [1700000000.0]
+        ctrl = hud_win.HudStateController(
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+            clock=lambda: mono[0],
+            wall_clock=lambda: wall[0],
+        )
+
+        # 1. Gemini 4 Live listening shows "4 LIVE" badge (and "HOT MIC" overrides it when hot_mic=True)
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "hot_mic": False,
+            "ts": wall[0],
+            "pid": 100,
+        })
+        m0 = ctrl.step()
+        self.assertEqual(m0.primary_text, "Listening")
+        self.assertEqual(m0.secondary_text, "4 LIVE")
+
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "hot_mic": True,
+            "ts": wall[0],
+            "pid": 100,
+        })
+        self.assertEqual(ctrl.step().secondary_text, "HOT MIC")
+
+        # 2. Classic PTT / gemini_transcribe_live keeps badge empty when hot_mic=False
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_transcribe_live",
+            "model": "gemini-transcribe-live-1",
+            "hot_mic": False,
+            "transcript": "Checking my schedule",
+            "ts": wall[0],
+            "pid": 100,
+        })
+        m1 = ctrl.step()
+        self.assertEqual(m1.primary_text, "Checking my schedule")
+        self.assertEqual(m1.secondary_text, "")
+
+        # 3. Streaming transcript > 96 chars is NOT truncated at 96 chars with "..."
+        t_start = mono[0]
+        first_chunk = "Please check my calendar for tomorrow morning"
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "hot_mic": False,
+            "transcript": first_chunk,
+            "ts": 0.0,
+            "pid": 100,
+        })
+        changed_at_first = ctrl._display_text_changed_mono
+        self.assertEqual(changed_at_first, t_start)
+
+        mono[0] += 10.0
+        long_streaming = (
+            "Please check my calendar for tomorrow morning and also remind me if there are any "
+            "conflicts with my afternoon engineering review or dentist appointment"
+        )
+        self.assertGreater(len(long_streaming), 120)
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "hot_mic": False,
+            "transcript": long_streaming,
+            "ts": 0.0,
+            "pid": 100,
+        })
+        m2 = ctrl.step()
+        self.assertEqual(m2.primary_text, long_streaming)
+        self.assertFalse(m2.primary_text.endswith("..."))
+        self.assertEqual(m2.secondary_text, "4 LIVE")
+        # Incremental continuation must not reset _display_text_changed_mono
+        self.assertEqual(ctrl._display_text_changed_mono, changed_at_first)
+        # Transcript change refreshes _last_active_ingest_mono (no stale auto-hide at +10s/+20s)
+        self.assertEqual(ctrl._last_active_ingest_mono, mono[0])
+
+        # Empty transcript in listening must return "Listening" and never leak reply or detail
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "transcript": "",
+            "reply": "Leaked previous reply",
+            "detail": "Leaked detail text",
+            "ts": wall[0],
+            "pid": 100,
+        })
+        m_empty = ctrl.step()
+        self.assertEqual(m_empty.primary_text, "Listening")
+
+    def test_live_speaking_stream_tail_tracking_monotonic_and_sentence_reset(self) -> None:
+        wall = [1700000000.0]
+        ctrl = hud_win.HudStateController(
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+            clock=lambda: wall[0],
+            wall_clock=lambda: wall[0],
+        )
+        anim = hud_win.HudSpringAnimator()
+        screen = (0, 0, 1920, 1080)
+
+        words = [
+            "That",
+            "tangle",
+            "of",
+            "cables",
+            "behind",
+            "your",
+            "primary",
+            "desk",
+            "monitor",
+            "actually",
+            "contains",
+            "the",
+            "dedicated",
+            "audio",
+            "interface",
+            "power",
+            "adapter",
+            "line.",
+        ]
+        # Build 15+ word-by-word incremental updates up to a long overflowing sentence
+        steps_text = [" ".join(words[: idx + 1]) for idx in range(len(words))]
+        self.assertGreaterEqual(len(steps_text), 15)
+
+        dt = 1.0 / 60.0
+        prev_scroll_x = 0.0
+        seen_overflow = False
+        first_change_mono: float | None = None
+
+        for text in steps_text:
+            wall[0] += dt
+            ctrl.ingest_payload({
+                "state": "speaking",
+                "reply": text,
+                "engine": "gemini_live",
+                "model": "gemini-4-live",
+                "ts": wall[0],
+                "pid": 101,
+            })
+            if first_change_mono is None:
+                first_change_mono = ctrl._display_text_changed_mono
+            raw = ctrl.step()
+            self.assertEqual(raw.secondary_text, "4 LIVE")
+            target_w = float(hud_win.compute_target_pill_width(raw, screen))
+            for _ in range(3):
+                wall[0] += dt
+                m = anim.update(raw, target_w, dt)
+                self.assertGreaterEqual(
+                    m.scroll_x,
+                    prev_scroll_x - 1e-9,
+                    f"scroll_x regressed from {prev_scroll_x} to {m.scroll_x} on {text!r}",
+                )
+                if m.marquee_overflow_px > 2.0:
+                    seen_overflow = True
+                    self.assertGreater(m.scroll_x, 0.0)
+                prev_scroll_x = m.scroll_x
+
+        self.assertTrue(seen_overflow)
+        # Incremental speaking extensions must not jitter-reset _display_text_changed_mono
+        self.assertEqual(ctrl._display_text_changed_mono, first_change_mono)
+
+        # Let tail-tracking settle cleanly to exact final overflow_px
+        final_raw = ctrl.step()
+        final_w = float(hud_win.compute_target_pill_width(final_raw, screen))
+        _, _, final_overflow = hud_win.compute_marquee_metrics(final_raw, final_w)
+        self.assertGreater(final_overflow, 60.0)
+        for _ in range(40):
+            wall[0] += dt
+            m_settled = anim.update(final_raw, final_w, dt)
+            self.assertGreaterEqual(m_settled.scroll_x, prev_scroll_x - 1e-9)
+            prev_scroll_x = m_settled.scroll_x
+        self.assertAlmostEqual(m_settled.scroll_x, final_overflow, places=3)
+
+        # Brand-new sentence resets scroll_x cleanly to 0.0 and updates _display_text_changed_mono
+        wall[0] += dt
+        ctrl.ingest_payload({
+            "state": "speaking",
+            "reply": "Now",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "ts": wall[0],
+            "pid": 101,
+        })
+        self.assertGreater(ctrl._display_text_changed_mono, first_change_mono)
+        raw_new = ctrl.step()
+        w_new = float(hud_win.compute_target_pill_width(raw_new, screen))
+        m_new = anim.update(raw_new, w_new, dt)
+        self.assertEqual(m_new.scroll_x, 0.0)
+
+        # Non-LIVE incremental streaming extensions also smoothly tail-track without snapping back to 0.0
+        anim_stream = hud_win.HudSpringAnimator()
+        stream_chunks = [
+            "Checking",
+            "Checking your workspace build pipeline",
+            "Checking your workspace build pipeline and verifying all background audio filters for clear playback right now.",
+        ]
+        prev_sx = 0.0
+        for chunk in stream_chunks:
+            wall[0] += dt
+            m_in = hud_win.HudRenderModel(
+                visible=True,
+                opacity=1.0,
+                state="speaking",
+                accent_hex=hud_win.STATE_ACCENT_HEX["speaking"],
+                primary_text=chunk,
+                secondary_text="HYDROGEN",
+                hot_mic=False,
+                show_bars=True,
+                show_pulse_dot=False,
+                phase=0.0,
+                suppressed_fullscreen=False,
+                poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+            )
+            w_in = float(hud_win.compute_target_pill_width(m_in, screen))
+            for _ in range(4):
+                m_out = anim_stream.update(m_in, w_in, dt)
+                self.assertGreaterEqual(m_out.scroll_x, prev_sx - 1e-9)
+                prev_sx = m_out.scroll_x
+        self.assertGreater(prev_sx, 0.0)
+
+    def test_live_speaking_idle_transition_clears_promptly_without_phantom_linger(self) -> None:
+        mono = [500.0]
+        wall = [1700000000.0]
+        saved_env = os.environ.pop("GIDEON_HUD_IDLE_HOLD_S", None)
+        try:
+            ctrl = hud_win.HudStateController(
+                fade_s=0.26,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            self.assertFalse(ctrl._explicit_idle_hold)
+            long_live_reply = (
+                "I finished checking every open branch and verified that your live audio pipeline, "
+                "microphone routing, and voice island renderer are running cleanly."
+            )
+            ctrl.ingest_payload({
+                "state": "speaking",
+                "reply": long_live_reply,
+                "engine": "gemini_live",
+                "model": "gemini-4-live",
+                "ts": wall[0],
+                "pid": 100,
+            })
+            self.assertTrue(ctrl.step().visible)
+
+            # Transition to idle after Live speech finishes
+            mono[0] += 0.2
+            ctrl.ingest_payload({"state": "idle", "ts": wall[0], "pid": 100})
+
+            # Still visible during crisp 0.65s post-Live hold
+            mono[0] += 0.40
+            m_hold = ctrl.step()
+            self.assertTrue(m_hold.visible)
+            self.assertEqual(m_hold.opacity, 1.0)
+
+            # Fading between 0.65s and 0.65s + 0.26s = 0.91s
+            mono[0] += 0.38  # total 0.78s > 0.65s
+            m_fade = ctrl.step()
+            self.assertTrue(m_fade.visible)
+            self.assertGreater(m_fade.opacity, 0.0)
+            self.assertLess(m_fade.opacity, 1.0)
+
+            # Completely hidden well before 1.2s (no +3.5s / 5.7s phantom linger)
+            mono[0] += 0.20  # total 0.98s > 0.91s
+            m_done = ctrl.step()
+            self.assertFalse(m_done.visible)
+            self.assertEqual(m_done.opacity, 0.0)
+        finally:
+            if saved_env is not None:
+                os.environ["GIDEON_HUD_IDLE_HOLD_S"] = saved_env
+
+    @unittest.skipUnless(sys.platform == "win32" and hud_win._PILLOW_AVAILABLE, "Tail-track Pillow test requires Windows + Pillow")
+    def test_pillow_renderer_listening_tail_tracking(self) -> None:
+        long_transcript = (
+            "Okay Gideon, read my latest unread emails from today, summarize any urgent tasks, "
+            "and queue up my chill late-night focus playlist right now."
+        )
+        ctrl = hud_win.HudStateController(fullscreen_checker=lambda: False)
+        ctrl.ingest_payload({
+            "state": "listening",
+            "transcript": long_transcript,
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "hot_mic": False,
+        })
+        base = ctrl.step()
+        geom = hud_win.compute_pill_geometry(base, (0, 0, 1920, 1080))
+        _, _, overflow_px = hud_win.compute_marquee_metrics(base, float(geom.pill_w))
+        self.assertGreater(overflow_px, 80.0)
+
+        anim = hud_win.HudSpringAnimator()
+        m_tail = anim.update(base, float(geom.pill_w), 1.0 / 60.0)
+        self.assertAlmostEqual(m_tail.scroll_x, overflow_px, places=3)
+
+        renderer = hud_win._PillowRenderer()
+        try:
+            tail_bgra = renderer.paint_to_dib(m_tail, geom.width, geom.height)
+            self.assertEqual(len(tail_bgra), geom.width * geom.height * 4)
+            # Compare against a non-scrolled speaking frame of the same text at scroll_x=0
+            start_model = hud_win.HudRenderModel(
+                visible=True,
+                opacity=1.0,
+                state="speaking",
+                accent_hex=m_tail.accent_hex,
+                primary_text=long_transcript,
+                secondary_text="4 LIVE",
+                hot_mic=False,
+                show_bars=True,
+                show_pulse_dot=False,
+                phase=m_tail.phase,
+                suppressed_fullscreen=False,
+                poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+                scroll_x=0.0,
+                marquee_overflow_px=overflow_px,
+            )
+            start_bgra = renderer.paint_to_dib(start_model, geom.width, geom.height)
+            self.assertNotEqual(tail_bgra, start_bgra)
+        finally:
+            renderer.close()
 
     @unittest.skipUnless(sys.platform == "win32" and hud_win._PILLOW_AVAILABLE, "Marquee Pillow test requires Windows + Pillow")
     def test_pillow_renderer_marquee_scroll_positions(self) -> None:
@@ -805,6 +1218,633 @@ class TestHudStateController(unittest.TestCase):
         finally:
             renderer.close()
 
+    def test_dynamic_island_detection_and_live_y_offset_refresh(self) -> None:
+        # Fallback to FindWindowW when OpenMutexW does not find the mutex
+        with mock.patch.object(hud_win, "find_dynamic_island_hwnd", return_value=0x6905A2):
+            with mock.patch("ctypes.windll.kernel32.OpenMutexW", return_value=0):
+                with mock.patch("ctypes.windll.kernel32.GetLastError", return_value=2):
+                    if sys.platform == "win32":
+                        self.assertTrue(hud_win.detect_dynamic_island_active())
+
+        saved_env = os.environ.pop("GIDEON_HUD_Y_OFFSET", None)
+        try:
+            with mock.patch.object(hud_win, "detect_dynamic_island_active", side_effect=[False, True]):
+                ctrl = hud_win.HudStateController(fullscreen_checker=lambda: False)
+                self.assertEqual(ctrl.y_offset, hud_win.DEFAULT_Y_OFFSET_STANDALONE)
+                self.assertEqual(ctrl.refresh_y_offset(), hud_win.DEFAULT_Y_OFFSET_WITH_ISLAND)
+                self.assertEqual(ctrl.y_offset, hud_win.DEFAULT_Y_OFFSET_WITH_ISLAND)
+
+            # Explicit y_offset or dynamic_island_active is never overwritten by refresh_y_offset()
+            with mock.patch.object(hud_win, "detect_dynamic_island_active", return_value=True):
+                ctrl_pinned = hud_win.HudStateController(y_offset=24, fullscreen_checker=lambda: False)
+                self.assertEqual(ctrl_pinned.refresh_y_offset(), 24)
+        finally:
+            if saved_env is not None:
+                os.environ["GIDEON_HUD_Y_OFFSET"] = saved_env
+
+    def test_zorder_manager_avoids_periodic_topmost_thrashing(self) -> None:
+        self.assertEqual(hud_win.compute_topmost_insert_after(0x6905A2, True, True, self_hwnd=0x100), 0x6905A2)
+        self.assertEqual(hud_win.compute_topmost_insert_after(0x6905A2, False, True, self_hwnd=0x100), -1)
+        self.assertEqual(hud_win.compute_topmost_insert_after(0, False, False, self_hwnd=0x100), -1)
+
+        zm = hud_win.HudZOrderManager()
+        # 1. Initial show places right behind Dynamic Island inside topmost band
+        should_pos, insert_after, include_show = zm.plan_show_zorder(
+            self_hwnd=0x100,
+            fg_hwnd=0x200,
+            fg_is_topmost=False,
+            fg_is_fullscreen=False,
+            self_is_topmost=True,
+            di_hwnd=0x6905A2,
+            di_visible=True,
+            di_topmost=True,
+        )
+        self.assertTrue(should_pos)
+        self.assertEqual(insert_after, 0x6905A2)
+        self.assertTrue(include_show)
+
+        # 2. Steady-state frames with same foreground window never call SetWindowPos
+        for _ in range(120):
+            should_pos, _, _ = zm.plan_show_zorder(
+                self_hwnd=0x100,
+                fg_hwnd=0x200,
+                fg_is_topmost=False,
+                fg_is_fullscreen=False,
+                self_is_topmost=True,
+                di_hwnd=0x6905A2,
+                di_visible=True,
+                di_topmost=True,
+            )
+            self.assertFalse(should_pos)
+
+        # 3. Switching to a normal non-topmost app does not thrash Z-order
+        should_pos, _, _ = zm.plan_show_zorder(
+            self_hwnd=0x100,
+            fg_hwnd=0x300,
+            fg_is_topmost=False,
+            fg_is_fullscreen=False,
+            self_is_topmost=True,
+            di_hwnd=0x6905A2,
+            di_visible=True,
+            di_topmost=True,
+        )
+        self.assertFalse(should_pos)
+
+        # 4. Switching to a fullscreen app re-asserts topmost once (without SWP_SHOWWINDOW)
+        should_pos, insert_after, include_show = zm.plan_show_zorder(
+            self_hwnd=0x100,
+            fg_hwnd=0x400,
+            fg_is_topmost=False,
+            fg_is_fullscreen=True,
+            self_is_topmost=True,
+            di_hwnd=0x6905A2,
+            di_visible=True,
+            di_topmost=True,
+        )
+        self.assertTrue(should_pos)
+        self.assertEqual(insert_after, 0x6905A2)
+        self.assertFalse(include_show)
+
+    def test_listening_zero_jitter_and_monotonic_timestamp_guard(self) -> None:
+        now = [100.0]
+        ctrl = hud_win.HudStateController(
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+            clock=lambda: now[0],
+            wall_clock=lambda: 1700000000.0,
+        )
+        ctrl.ingest_payload({"state": "listening", "transcript": "Hello world", "ts": 100.5, "pid": 10})
+        # Out-of-order older payload (e.g. from slower watcher vs pipe) must be ignored
+        ctrl.ingest_payload({"state": "listening", "transcript": "Hello", "ts": 100.4, "pid": 10})
+        self.assertEqual(ctrl.current_snapshot.transcript, "Hello world")
+
+        anim = hud_win.HudSpringAnimator()
+        screen = (0, 0, 1920, 1080)
+        raw = ctrl.step()
+        base_w = float(hud_win.compute_target_pill_width(raw, screen))
+        m_settled = anim.update(raw, base_w, 1.0 / 60.0)
+        for _ in range(60):
+            m_settled = anim.update(raw, base_w, 1.0 / 60.0)
+        self.assertEqual(m_settled.ignite_t, -1.0)
+        settled_w = m_settled.pill_width_override
+
+        # 1px interim width oscillation while settled in listening must not jitter window width
+        m_jitter = anim.update(raw, base_w + 1.0, 1.0 / 60.0)
+        self.assertEqual(m_jitter.pill_width_override, settled_w)
+        m_jitter_back = anim.update(raw, base_w, 1.0 / 60.0)
+        self.assertEqual(m_jitter_back.pill_width_override, settled_w)
+
+        # Silent listening visual signature stays constant across phase ticks
+        geom = hud_win.compute_pill_geometry(m_settled, screen, y_offset=58)
+        sig1 = hud_win._hud_visual_signature(geom, m_settled)
+        m_next_phase = hud_win.HudRenderModel(
+            **{**m_settled.__dict__, "phase": m_settled.phase + 0.5, "audio_level": 0.0, "ignite_t": -1.0}
+        )
+        sig2 = hud_win._hud_visual_signature(geom, m_next_phase)
+        self.assertEqual(sig1, sig2)
+
+        # Thinking glint varies signature across phase ticks
+        m_think = hud_win.HudRenderModel(
+            **{**m_settled.__dict__, "state": "thinking", "show_bars": False, "show_pulse_dot": True, "phase": 1.0}
+        )
+        m_think2 = hud_win.HudRenderModel(
+            **{**m_think.__dict__, "phase": 1.2}
+        )
+        self.assertNotEqual(
+            hud_win._hud_visual_signature(geom, m_think),
+            hud_win._hud_visual_signature(geom, m_think2),
+        )
+
+    def test_transcribing_dictation_state_palette_plasma_and_backwards_compat(self) -> None:
+        mono = [300.0]
+        wall = [1700000000.0]
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "audio_level.bin"
+            reader = hud_win.AudioLevelReader(path=bin_path, wall_clock=lambda: wall[0])
+            anim = hud_win.HudSpringAnimator(audio_reader=reader)
+            ctrl = hud_win.HudStateController(
+                idle_hold_s=1.0,
+                fade_s=0.25,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+
+            # 1. Direct state == "transcribing" suppresses transcript text, uses calm #9B72CF and fixed 212px
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "transcript": "dictated words should stay hidden on the calm recording pill",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "ts": wall[0],
+                "pid": 100,
+            })
+            m = ctrl.step()
+            self.assertTrue(m.visible)
+            self.assertEqual(m.opacity, 1.0)
+            self.assertEqual(m.state, "transcribing")
+            self.assertEqual(m.dictation_mode, "held")
+            self.assertEqual(m.primary_text, "")
+            self.assertEqual(m.secondary_text, "LIVE STT")
+            self.assertTrue(m.show_bars)
+            self.assertFalse(m.show_pulse_dot)
+            self.assertEqual(m.accent_hex, "#9B72CF")
+            for other in ("listening", "thinking", "speaking", "error", "idle"):
+                self.assertNotEqual(m.accent_hex, hud_win.STATE_ACCENT_HEX[other])
+
+            # 2. Backwards safety: state == "listening" with dictat/transcrib detail maps to transcribing
+            for legacy_detail in ("Dictation active", "Live Transcribing"):
+                ctrl.ingest_payload({
+                    "state": "listening",
+                    "detail": legacy_detail,
+                    "ts": wall[0] + 1.0,
+                    "pid": 100,
+                })
+                m_legacy = ctrl.step()
+                self.assertEqual(m_legacy.state, "transcribing")
+                self.assertEqual(m_legacy.dictation_mode, "held")
+                self.assertEqual(m_legacy.primary_text, "")
+                self.assertEqual(m_legacy.secondary_text, "DICTATE")
+                self.assertEqual(m_legacy.accent_hex, "#9B72CF")
+                self.assertTrue(m_legacy.visible)
+
+            # 3. Fixed 212px width, no drop/ignition, low-amplitude plasma (max_a = h * 0.13)
+            screen = (0, 0, 1920, 1080)
+            target_w = float(hud_win.compute_target_pill_width(m, screen))
+            self.assertEqual(target_w, 212.0)
+            # Silent -> calm straight plasma strands
+            m_silent = anim.update(m, target_w, 1.0 / 60.0)
+            self.assertEqual(m_silent.slide_y, 0.0)
+            self.assertEqual(m_silent.ignite_t, -1.0)
+            self.assertEqual(m_silent.audio_level, 0.0)
+            strands_silent, _ = hud_win._compute_plasma_strands(m_silent, 2.0, 14.0, 44.0, 24.0)
+            for strand in strands_silent:
+                for _px, py in strand:
+                    self.assertAlmostEqual(py, 14.0, places=5)
+
+            # Active mic RMS -> plasma blooms gently with max_a = h * 0.13 (~<=3.12px on 24px)
+            for _ in range(90):
+                mono[0] += 1.0 / 60.0
+                wall[0] += 1.0 / 60.0
+                bin_path.write_bytes(struct.pack("<dd", 0.90, wall[0]))
+                m_active = anim.update(m, target_w, 1.0 / 60.0)
+            self.assertTrue(m_active.visible)
+            self.assertEqual(m_active.kick, 0.0)
+            self.assertEqual(m_active.slide_y, 0.0)
+            self.assertEqual(m_active.ignite_t, -1.0)
+            self.assertGreater(m_active.audio_level, 0.5)
+            strands_active, _ = hud_win._compute_plasma_strands(m_active, 2.0, 14.0, 44.0, 24.0)
+            max_dev = max(abs(py - 14.0) for strand in strands_active for _px, py in strand)
+            self.assertGreater(max_dev, 0.4)
+            self.assertLessEqual(max_dev, 24.0 * 0.13 + 0.05)
+
+            # 4. Pillow render differentiates transcribing (#9B72CF) vs listening (#38BDF8)
+            if sys.platform == "win32" and hud_win._PILLOW_AVAILABLE:
+                ctrl_listen = hud_win.HudStateController(fullscreen_checker=lambda: False)
+                ctrl_listen.ingest_payload({"state": "listening"})
+                m_listen = ctrl_listen.step()
+                geom_t = hud_win.compute_pill_geometry(m_active, screen)
+                geom_l = hud_win.compute_pill_geometry(m_listen, screen)
+                renderer = hud_win._PillowRenderer()
+                try:
+                    bgra_t = renderer.paint_to_dib(m_active, geom_t.width, geom_t.height)
+                    bgra_l = renderer.paint_to_dib(m_listen, geom_l.width, geom_l.height)
+                    self.assertEqual(len(bgra_t), geom_t.width * geom_t.height * 4)
+                    self.assertNotEqual(bgra_t, bgra_l)
+                finally:
+                    renderer.close()
+
+    def test_live_transcript_smooth_glide_revision_resilience_and_tail_window(self) -> None:
+        wall = [1700000000.0]
+        ctrl = hud_win.HudStateController(
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+            clock=lambda: wall[0],
+            wall_clock=lambda: wall[0],
+        )
+        anim = hud_win.HudSpringAnimator()
+        screen = (0, 0, 1920, 1080)
+        dt = 1.0 / 60.0
+
+        # Start in live listening with placeholder -> short preview displays immediately
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "ts": wall[0],
+            "pid": 100,
+        })
+        raw0 = ctrl.step()
+        w0 = float(hud_win.compute_target_pill_width(raw0, screen))
+        anim.update(raw0, w0, dt)
+
+        wall[0] += dt
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "transcript": "Hey gideon",
+            "ts": wall[0],
+            "pid": 100,
+        })
+        raw_short = ctrl.step()
+        self.assertEqual(raw_short.primary_text, "Hey gideon")
+        t_first_text = ctrl._display_text_changed_mono
+        m_short = anim.update(raw_short, float(hud_win.compute_target_pill_width(raw_short, screen)), dt)
+        self.assertTrue(m_short.visible)
+        self.assertEqual(m_short.scroll_x, 0.0)
+
+        # Big overflowing chunk arrives -> glides smoothly (capped speed, no 1-frame teleport)
+        wall[0] += dt
+        chunk1 = (
+            "Hey, Gideon, can you please check my calendar for tomorrow morning and remind me "
+            "about the engineering sync with the platform team"
+        )
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "transcript": chunk1,
+            "ts": wall[0],
+            "pid": 100,
+        })
+        raw1 = ctrl.step()
+        # Punctuation/capitalization tweak ("Hey gideon" -> "Hey, Gideon,") must preserve continuation
+        self.assertEqual(ctrl._display_text_changed_mono, t_first_text)
+        w1 = float(hud_win.compute_target_pill_width(raw1, screen))
+        _, _, overflow1 = hud_win.compute_marquee_metrics(raw1, w1)
+        self.assertGreater(overflow1, 120.0)
+
+        m_step1 = anim.update(raw1, w1, dt)
+        self.assertGreater(m_step1.scroll_x, 0.0)
+        self.assertLess(m_step1.scroll_x, overflow1 * 0.5)
+        self.assertLessEqual(m_step1.scroll_x, hud_win.TAIL_TRACK_MAX_SPEED_PX_S * dt + 1e-6)
+
+        # Advance partway and apply another mild STT revision + extension -> must NOT reset to 0.0
+        prev_sx = m_step1.scroll_x
+        for _ in range(12):
+            wall[0] += dt
+            m_mid = anim.update(raw1, w1, dt)
+            self.assertGreaterEqual(m_mid.scroll_x, prev_sx - 1e-9)
+            self.assertLessEqual(m_mid.scroll_x - prev_sx, hud_win.TAIL_TRACK_MAX_SPEED_PX_S * dt + 1e-6)
+            prev_sx = m_mid.scroll_x
+        self.assertGreater(prev_sx, 20.0)
+
+        wall[0] += dt
+        chunk2 = (
+            "Hey Gideon can you please check my calendar for tomorrow morning and remind me "
+            "about the engineering sync with the platform team and also send the notes to Alex"
+        )
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "transcript": chunk2,
+            "ts": wall[0],
+            "pid": 100,
+        })
+        raw2 = ctrl.step()
+        self.assertEqual(ctrl._display_text_changed_mono, t_first_text)
+        w2 = float(hud_win.compute_target_pill_width(raw2, screen))
+        m_rev = anim.update(raw2, w2, dt)
+        self.assertGreaterEqual(m_rev.scroll_x, prev_sx - 1e-9)
+
+        # Let it glide cleanly at capped speed to final overflow2
+        _, _, overflow2 = hud_win.compute_marquee_metrics(raw2, w2)
+        for _ in range(240):
+            wall[0] += dt
+            m_settled = anim.update(raw2, w2, dt)
+        self.assertAlmostEqual(m_settled.scroll_x, overflow2, places=3)
+
+        # Very long >260-char transcript preserves the latest tail words and keeps gliding without resetting to 0
+        long_340 = chunk2 + (
+            " before five oclock today because the deployment checklist needs final approval "
+            "from everyone on the release channel right away"
+        )
+        self.assertGreater(len(long_340), 280)
+        wall[0] += dt
+        ctrl.ingest_payload({
+            "state": "listening",
+            "engine": "gemini_live",
+            "model": "gemini-4-live",
+            "transcript": long_340,
+            "ts": wall[0],
+            "pid": 100,
+        })
+        raw3 = ctrl.step()
+        self.assertLessEqual(len(raw3.primary_text), 260)
+        self.assertTrue(raw3.primary_text.endswith("release channel right away"))
+        self.assertEqual(ctrl._display_text_changed_mono, t_first_text)
+        m_tail_win = anim.update(raw3, float(hud_win.compute_target_pill_width(raw3, screen)), dt)
+        self.assertGreater(m_tail_win.scroll_x, 100.0)
+
+        # Verify Pillow renderer produces distinct frames at intermediate glide vs settled tail
+        if sys.platform == "win32" and hud_win._PILLOW_AVAILABLE:
+            geom2 = hud_win.compute_pill_geometry(raw2, screen)
+            renderer = hud_win._PillowRenderer()
+            try:
+                m_early = hud_win.HudRenderModel(
+                    **{**m_settled.__dict__, "primary_text": chunk2, "scroll_x": 18.0, "marquee_overflow_px": overflow2}
+                )
+                m_end = hud_win.HudRenderModel(
+                    **{**m_settled.__dict__, "primary_text": chunk2, "scroll_x": overflow2, "marquee_overflow_px": overflow2}
+                )
+                bgra_early = renderer.paint_to_dib(m_early, geom2.width, geom2.height)
+                bgra_end = renderer.paint_to_dib(m_end, geom2.width, geom2.height)
+                self.assertNotEqual(bgra_early, bgra_end)
+            finally:
+                renderer.close()
+
+    def test_calm_dictation_pill_submodes_timing_and_motion(self) -> None:
+        mono = [400.0]
+        wall = [1700000000.0]
+        screen = (0, 0, 1920, 1080)
+        dt = 1.0 / 60.0
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "audio_level.bin"
+            bin_path.write_bytes(struct.pack("<dd", 0.85, wall[0]))
+            reader = hud_win.AudioLevelReader(path=bin_path, wall_clock=lambda: wall[0])
+            anim = hud_win.HudSpringAnimator(audio_reader=reader)
+            ctrl = hud_win.HudStateController(
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+
+            # 1. Held dictation: mic glyph, transcript suppressed, 212x42 fixed pill, 180ms calm fade-in, no slide/ignite
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Transcribing",
+                "transcript": "This long dictated sentence must never resize or scroll the HUD pill",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "ts": wall[0],
+                "pid": 100,
+            })
+            raw_held = ctrl.step()
+            self.assertEqual(raw_held.accent_hex, "#9B72CF")
+            self.assertEqual(raw_held.dictation_mode, "held")
+            self.assertEqual(raw_held.primary_text, "")
+            self.assertEqual(raw_held.secondary_text, "LIVE STT")
+            w_held = hud_win.compute_target_pill_width(raw_held, screen)
+            self.assertEqual(w_held, 212)
+            geom_held = hud_win.compute_pill_geometry(raw_held, screen)
+            self.assertEqual(geom_held.pill_w, 212)
+            self.assertEqual(geom_held.pill_h, 42)
+            _, _, overflow_held = hud_win.compute_marquee_metrics(raw_held, float(w_held))
+            self.assertEqual(overflow_held, 0.0)
+
+            m_held_1 = anim.update(raw_held, float(w_held), dt)
+            self.assertEqual(m_held_1.slide_y, 0.0)
+            self.assertEqual(m_held_1.ignite_t, -1.0)
+            self.assertEqual(m_held_1.kick, 0.0)
+            self.assertAlmostEqual(m_held_1.opacity, dt / 0.18, places=3)
+            self.assertEqual(m_held_1.scroll_x, 0.0)
+            self.assertEqual(m_held_1.marquee_overflow_px, 0.0)
+            # Check phase speed is 40% of normal
+            expected_phase_1 = 0.40 * dt * (1.2 + 2.8 * m_held_1.audio_level)
+            self.assertAlmostEqual(m_held_1.phase, expected_phase_1, places=5)
+
+            # 2. Locked dictation: padlock glyph, exact same 212px width (zero width jump)
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Transcribing (Locked)",
+                "transcript": "Still speaking hands-free",
+                "engine": "groq",
+                "model": "groq",
+                "ts": wall[0],
+                "pid": 100,
+            })
+            raw_locked = ctrl.step()
+            self.assertEqual(raw_locked.dictation_mode, "locked")
+            self.assertEqual(raw_locked.primary_text, "")
+            self.assertEqual(raw_locked.secondary_text, "GROQ")
+            self.assertEqual(raw_locked.accent_hex, "#9B72CF")
+            self.assertEqual(hud_win.compute_target_pill_width(raw_locked, screen), 212)
+
+            # 3. Immediate stop feedback: Finalizing / Stopping / Pasting... -> flat plasma + "Pasting..."
+            for stop_detail in ("Finalizing", "Stopping", "Pasting..."):
+                ctrl.ingest_payload({
+                    "state": "transcribing",
+                    "detail": stop_detail,
+                    "engine": "dictation",
+                    "model": "",
+                    "ts": wall[0],
+                    "pid": 100,
+                })
+                raw_stop = ctrl.step()
+                self.assertEqual(raw_stop.dictation_mode, "stopping")
+                self.assertEqual(raw_stop.primary_text, "Pasting...")
+                self.assertEqual(raw_stop.secondary_text, "DICTATE")
+                self.assertEqual(raw_stop.accent_hex, "#9B72CF")
+                self.assertEqual(hud_win.compute_target_pill_width(raw_stop, screen), 212)
+                m_stop = anim.update(raw_stop, 212.0, dt)
+                strands_stop, spark_stop = hud_win._compute_plasma_strands(m_stop, 2.0, 14.0, 44.0, 24.0)
+                self.assertIsNone(spark_stop)
+                for strand in strands_stop:
+                    for _px, py in strand:
+                        self.assertAlmostEqual(py, 14.0, places=5)
+
+            # 4. Quiet completion: Pasted (0.85s hold + 0.22s fade) without gold flash even when state="thinking"
+            for comp_state in ("thinking", "transcribing"):
+                mono[0] = 500.0
+                ctrl_p = hud_win.HudStateController(
+                    fullscreen_checker=lambda: False,
+                    pid_alive_checker=lambda _pid: True,
+                    clock=lambda: mono[0],
+                    wall_clock=lambda: wall[0],
+                )
+                ctrl_p.ingest_payload({
+                    "state": comp_state,
+                    "detail": "Pasted",
+                    "engine": "dictation",
+                    "model": "gemini-transcribe-live-1",
+                    "reply": "Some dictated words",
+                    "ts": wall[0],
+                    "pid": 100,
+                })
+                m_p = ctrl_p.step()
+                self.assertEqual(m_p.accent_hex, "#9B72CF")
+                self.assertNotEqual(m_p.accent_hex, "#FBBF24")
+                self.assertEqual(m_p.dictation_mode, "pasted")
+                self.assertEqual(m_p.primary_text, "Pasted")
+                self.assertEqual(m_p.secondary_text, "LIVE STT")
+                self.assertEqual(hud_win.compute_target_pill_width(m_p, screen), 212)
+                strands_p, spark_p = hud_win._compute_plasma_strands(
+                    hud_win.HudRenderModel(**{**m_p.__dict__, "audio_level": 0.9, "phase": 1.2}),
+                    2.0, 14.0, 44.0, 24.0,
+                )
+                self.assertIsNone(spark_p)
+                for strand in strands_p:
+                    for _px, py in strand:
+                        self.assertAlmostEqual(py, 14.0, places=5)
+
+                mono[0] += 0.08
+                ctrl_p.ingest_payload({"state": "idle", "ts": wall[0], "pid": 100})
+                mono[0] += 0.80  # < 0.85s hold
+                m_hold = ctrl_p.step()
+                self.assertTrue(m_hold.visible)
+                self.assertEqual(m_hold.opacity, 1.0)
+                self.assertEqual(m_hold.accent_hex, "#9B72CF")
+
+                mono[0] += 0.16  # 0.96s -> midway through 0.22s fade (0.85 .. 1.07)
+                m_fade = ctrl_p.step()
+                self.assertTrue(m_fade.visible)
+                self.assertAlmostEqual(m_fade.opacity, 0.5, places=2)
+
+                mono[0] += 0.15  # 1.11s > 1.07s -> hidden
+                m_done = ctrl_p.step()
+                self.assertFalse(m_done.visible)
+                self.assertEqual(m_done.opacity, 0.0)
+
+            # 5. Quiet completion: Copied (1.4s hold + 0.22s fade) without gold flash
+            mono[0] = 600.0
+            ctrl_c = hud_win.HudStateController(
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            ctrl_c.ingest_payload({
+                "state": "thinking",
+                "detail": "Copied",
+                "engine": "dictation",
+                "model": "groq",
+                "ts": wall[0],
+                "pid": 100,
+            })
+            m_c = ctrl_c.step()
+            self.assertEqual(m_c.accent_hex, "#9B72CF")
+            self.assertEqual(m_c.dictation_mode, "copied")
+            self.assertEqual(m_c.primary_text, "Copied")
+            self.assertEqual(m_c.secondary_text, "GROQ")
+            self.assertEqual(hud_win.compute_target_pill_width(m_c, screen), 212)
+
+            mono[0] += 0.08
+            ctrl_c.ingest_payload({"state": "idle", "ts": wall[0], "pid": 100})
+            mono[0] += 1.35  # < 1.4s hold
+            m_c_hold = ctrl_c.step()
+            self.assertTrue(m_c_hold.visible)
+            self.assertEqual(m_c_hold.opacity, 1.0)
+
+            mono[0] += 0.16  # 1.51s -> midway through 0.22s fade (1.4 .. 1.62)
+            m_c_fade = ctrl_c.step()
+            self.assertTrue(m_c_fade.visible)
+            self.assertAlmostEqual(m_c_fade.opacity, 0.5, places=2)
+
+            mono[0] += 0.15  # 1.66s > 1.62s -> hidden
+            m_c_done = ctrl_c.step()
+            self.assertFalse(m_c_done.visible)
+            self.assertEqual(m_c_done.opacity, 0.0)
+
+            # 6. Pillow & GDI+ renderers differentiate held mic vs locked padlock vs Pasting... / Pasted
+            if sys.platform == "win32" and hud_win._PILLOW_AVAILABLE:
+                renderer = hud_win._PillowRenderer()
+                gdip = hud_win._GdiPlusRenderer()
+                try:
+                    m_mic = hud_win.HudRenderModel(
+                        visible=True, opacity=1.0, state="transcribing", accent_hex="#9B72CF",
+                        primary_text="", secondary_text="LIVE STT", hot_mic=False,
+                        show_bars=True, show_pulse_dot=False, phase=0.2,
+                        suppressed_fullscreen=False, poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+                        dictation_mode="held",
+                    )
+                    m_lock = hud_win.HudRenderModel(**{**m_mic.__dict__, "dictation_mode": "locked"})
+                    m_paste = hud_win.HudRenderModel(
+                        **{**m_mic.__dict__, "primary_text": "Pasting...", "dictation_mode": "stopping"}
+                    )
+                    geom = hud_win.compute_pill_geometry(m_mic, screen)
+                    bgra_mic = renderer.paint_to_dib(m_mic, geom.width, geom.height)
+                    bgra_lock = renderer.paint_to_dib(m_lock, geom.width, geom.height)
+                    bgra_paste = renderer.paint_to_dib(m_paste, geom.width, geom.height)
+                    self.assertNotEqual(bgra_mic, bgra_lock)
+                    self.assertNotEqual(bgra_mic, bgra_paste)
+                    self.assertNotEqual(bgra_lock, bgra_paste)
+
+                    # Also verify GDI+ smoke render on held/locked/stopping
+                    for g_model in (m_mic, m_lock, m_paste):
+                        gdip.paint_to_dib(g_model, geom.width, geom.height)
+                finally:
+                    renderer.close()
+                    gdip.close()
+
+    def test_gideon_vs_jori_accent_colors(self) -> None:
+        wall = [1700000000.0]
+        ctrl = hud_win.HudStateController(
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+            wall_clock=lambda: wall[0],
+        )
+
+        # Jori (gemini_live) keeps Cyan listening / Emerald speaking
+        ctrl.ingest_payload({"state": "listening", "engine": "gemini_live", "model": "gemini-4-live", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#38BDF8")
+        ctrl.ingest_payload({"state": "speaking", "engine": "gemini_live", "model": "gemini-4-live", "reply": "Hi", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#34D399")
+
+        # Gideon owns floor via engine or detail -> Warm Coral-Orange (#FB923C)
+        for eng in ("codex", "hydrogen", "warm_gideon", "gideon"):
+            ctrl.ingest_payload({"state": "listening", "engine": eng, "ts": wall[0]})
+            self.assertEqual(ctrl.step().accent_hex, "#FB923C")
+            ctrl.ingest_payload({"state": "speaking", "engine": eng, "reply": "Done", "ts": wall[0]})
+            self.assertEqual(ctrl.step().accent_hex, "#FB923C")
+
+        ctrl.ingest_payload({"state": "listening", "detail": "Listening (Gideon)", "engine": "", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#FB923C")
+        ctrl.ingest_payload({"state": "speaking", "detail": "Ask Gideon", "reply": "Working", "engine": "", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#FB923C")
+
+        # Thinking (#FBBF24), Error (#FB7185), and Transcribing (#9B72CF) remain preserved
+        ctrl.ingest_payload({"state": "thinking", "engine": "codex", "detail": "Gideon thinking", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#FBBF24")
+        ctrl.ingest_payload({"state": "error", "engine": "hydrogen", "detail": "Gideon error", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#FB7185")
+        ctrl.ingest_payload({"state": "transcribing", "engine": "gideon", "detail": "Dictating", "ts": wall[0]})
+        self.assertEqual(ctrl.step().accent_hex, "#9B72CF")
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Named Pipe tests require win32")
 class TestFluxNamedPipeClient(unittest.TestCase):
@@ -900,15 +1940,33 @@ class TestWindhawkModAndScripts(unittest.TestCase):
             "HideInFullscreen: false",
             "hideInFullscreen = false",
             "FormatModelBadge",
+            "gemini-4-live",
+            "models/gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-transcribe-live-1",
+            "gemini_live",
+            "gemini_transcribe_live",
+            "disp.transcript",
+            "prevSnap.transcript != next.transcript",
+            "tailTrackMode",
+            "liveSpeakingStream",
+            "isLiveSpeakingTurn",
+            "650LL",
             "timeBeginPeriod(1)",
             "MAX_PILL_WIDTH_PX",
-            "MARQUEE_HOLD_START_S",
-            "MARQUEE_SPEED_PX_S",
+            "MARQUEE_HOLD_START_S = 0.45f",
+            "MARQUEE_SPEED_PX_S = 92.0f",
             "MARQUEE_FEATHER_PX",
+            "GideonState::Speaking || disp.state == GideonState::Error",
             "marqueeScrollX",
             "marqueeOverflowPx",
             "PushAxisAlignedClip",
             "ID2D1LinearGradientBrush",
+            "WM_MOUSEACTIVATE",
+            "WM_NCHITTEST",
+            "Windhawk.DynamicIslandForWindows",
+            "ShouldSkipRender",
+            "SWP_NOOWNERZORDER",
         ):
             self.assertIn(token, src)
 

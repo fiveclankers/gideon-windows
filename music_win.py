@@ -88,10 +88,16 @@ _AUDIO_EXTS = {".flac", ".mp3", ".m4a", ".opus", ".ogg", ".wav"}
 class MusicError(Exception):
     """A user-facing error, with the process exit code to use."""
 
-    def __init__(self, message: str, code: int = 1):
+    def __init__(self, message: str, code: int = 1, *, reason: str = ""):
         super().__init__(message)
         self.message = message
         self.code = code
+        self.reason = reason
+
+
+def is_catalog_miss_error(exc: Exception) -> bool:
+    """Return True only when *exc* is a MusicError caused by a local catalog miss."""
+    return isinstance(exc, MusicError) and exc.reason == "catalog_miss"
 
 
 def _safe_print(text: str = "", *, file=None) -> None:
@@ -469,9 +475,9 @@ def load_library(*, force_refresh: bool = False) -> tuple[dict, list[dict]]:
         try:
             data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise MusicError(f"Could not read index {INDEX_PATH}: {exc}")
+            raise MusicError(f"Could not read index {INDEX_PATH}: {exc}", reason="library_error")
         if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
-            raise MusicError(f"Malformed index: {INDEX_PATH}")
+            raise MusicError(f"Malformed index: {INDEX_PATH}", reason="library_error")
         tracks: list[dict] = []
         existing_keys: set[str] = set()
         for item in data["tracks"]:
@@ -487,7 +493,7 @@ def load_library(*, force_refresh: bool = False) -> tuple[dict, list[dict]]:
     else:
         scanned = _scan_music_dir_fallback(force_refresh=force_refresh)
         if not scanned:
-            raise MusicError(f"Index not found ({INDEX_PATH}) and no audio files in {MUSIC_DIR}")
+            raise MusicError(f"Index not found ({INDEX_PATH}) and no audio files in {MUSIC_DIR}", reason="library_error")
         data, tracks = {"genres": [], "moods": MOODS, "tracks": scanned}, scanned
 
     find_rows = _build_find_rows(tracks)
@@ -526,7 +532,7 @@ def resolve_mood(value: str) -> str:
     key = value.strip().casefold().replace("_", "-").replace(" ", "-")
     if key in MOODS:
         return key
-    raise MusicError(f"Unknown mood {value!r}. Valid moods: {', '.join(MOODS)}", code=2)
+    raise MusicError(f"Unknown mood {value!r}. Valid moods: {', '.join(MOODS)}", code=2, reason="catalog_miss")
 
 
 def resolve_genre(value: str) -> str:
@@ -537,7 +543,7 @@ def resolve_genre(value: str) -> str:
     if key in GENRE_LABELS:
         return key
     valid = ", ".join(f"{slug} ({label})" for slug, label in GENRE_LABELS.items())
-    raise MusicError(f"Unknown genre {value!r}. Valid genres: {valid}", code=2)
+    raise MusicError(f"Unknown genre {value!r}. Valid genres: {valid}", code=2, reason="catalog_miss")
 
 
 def _listify(value) -> list:
@@ -589,6 +595,7 @@ _OPEN_EXISTING = 3
 _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 _ERROR_PIPE_BUSY = 231
 _ERROR_BROKEN_PIPE = 109
+_ERROR_ACCESS_DENIED = 5
 
 _kernel32.CreateFileW.argtypes = [
     wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
@@ -625,10 +632,12 @@ class MPVClient:
         self.handle = None
         self.buf = b""
         self.request_id = 0
+        self.last_error = 0
 
     def connect(self) -> bool:
         if self.handle is not None:
             return True
+        self.last_error = 0
         deadline = time.monotonic() + min(self.timeout, 0.5)
         while True:
             h = _kernel32.CreateFileW(
@@ -643,8 +652,10 @@ class MPVClient:
             if h != _INVALID_HANDLE_VALUE:
                 self.handle = h
                 self.buf = b""
+                self.last_error = 0
                 return True
             err = ctypes.get_last_error()
+            self.last_error = err
             if err == _ERROR_PIPE_BUSY and time.monotonic() < deadline:
                 _kernel32.WaitNamedPipeW(self.pipe_name, 100)
                 continue
@@ -664,12 +675,12 @@ class MPVClient:
         avail = wintypes.DWORD(0)
         while True:
             if self.handle is None:
-                raise MusicError("mpv is not running")
+                raise MusicError("mpv is not running", reason="playback_error")
             ok = _kernel32.PeekNamedPipe(self.handle, None, 0, None, ctypes.byref(avail), None)
             if not ok:
                 err = ctypes.get_last_error()
                 self.close()
-                raise MusicError(f"mpv IPC pipe closed ({err})")
+                raise MusicError(f"mpv IPC pipe closed ({err})", reason="playback_error")
             if avail.value > 0:
                 to_read = min(65536, avail.value)
                 buf = ctypes.create_string_buffer(to_read)
@@ -677,13 +688,13 @@ class MPVClient:
                 if not _kernel32.ReadFile(self.handle, buf, to_read, ctypes.byref(read_n), None):
                     err = ctypes.get_last_error()
                     self.close()
-                    raise MusicError(f"mpv IPC read error ({err})")
+                    raise MusicError(f"mpv IPC read error ({err})", reason="playback_error")
                 if read_n.value == 0:
                     self.close()
-                    raise MusicError("mpv IPC connection closed")
+                    raise MusicError("mpv IPC connection closed", reason="playback_error")
                 return buf.raw[: read_n.value]
             if time.monotonic() >= deadline:
-                raise MusicError("mpv IPC timed out")
+                raise MusicError("mpv IPC timed out", reason="playback_error")
             time.sleep(0.01)
 
     def _recv_response(self, rid: int):
@@ -700,16 +711,16 @@ class MPVClient:
                 if message.get("request_id") != rid:
                     continue
                 if message.get("error") != "success":
-                    raise MusicError(f"mpv: {message.get('error')}")
+                    raise MusicError(f"mpv: {message.get('error')}", reason="playback_error")
                 return message.get("data")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise MusicError("mpv IPC timed out")
+                raise MusicError("mpv IPC timed out", reason="playback_error")
             self.buf += self._read_chunk(remaining)
 
     def command(self, command: str, *args):
         if self.handle is None and not self.connect():
-            raise MusicError("mpv is not running")
+            raise MusicError("mpv is not running", reason="playback_error")
         self.request_id += 1
         rid = self.request_id
         raw = (json.dumps({"command": [command, *args], "request_id": rid}, ensure_ascii=False) + "\n").encode("utf-8")
@@ -718,7 +729,7 @@ class MPVClient:
         if not ok or written.value != len(raw):
             err = ctypes.get_last_error()
             self.close()
-            raise MusicError(f"mpv IPC write error ({err})")
+            raise MusicError(f"mpv IPC write error ({err})", reason="playback_error")
         return self._recv_response(rid)
 
     def get(self, name: str, default=_UNSET):
@@ -803,8 +814,8 @@ def _kill_orphan_bundled_mpv() -> None:
 
 
 def _build_mpv_launch_command(mpv_bin: str) -> list[str]:
-    rg_preamp = os.environ.get("GIDEON_MPV_RG_PREAMP", "4").strip() or "4"
-    rg_fallback = os.environ.get("GIDEON_MPV_RG_FALLBACK", "-2").strip() or "-2"
+    rg_preamp = os.environ.get("GIDEON_MPV_RG_PREAMP", "6").strip() or "6"
+    rg_fallback = os.environ.get("GIDEON_MPV_RG_FALLBACK", "0").strip() or "0"
     command = [
         mpv_bin,
         "--idle=yes",
@@ -866,11 +877,20 @@ def _sync_dynamic_island_lyrics_best_effort(
 
 
 def ensure_mpv() -> None:
-    if mpv_is_available():
-        return
+    probe = MPVClient(timeout=0.35)
+    try:
+        if probe.connect():
+            return
+        if probe.last_error == _ERROR_ACCESS_DENIED:
+            raise MusicError(
+                "mpv is already running elevated on IPC pipe; control it from an elevated process or close elevated mpv",
+                reason="playback_error",
+            )
+    finally:
+        probe.close()
     mpv_bin = find_mpv_bin()
     if not mpv_bin:
-        raise MusicError("mpv binary not found (install portable mpv into bin/mpv/ or PATH)")
+        raise MusicError("mpv binary not found (install portable mpv into bin/mpv/ or PATH)", reason="playback_error")
 
     _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -907,7 +927,7 @@ def ensure_mpv() -> None:
                     close_fds=True,
                 )
         except OSError as exc:
-            raise MusicError(f"Could not start mpv: {exc}")
+            raise MusicError(f"Could not start mpv: {exc}", reason="playback_error")
 
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -927,7 +947,7 @@ def ensure_mpv() -> None:
         except OSError:
             pass
         detail = f": {tail}" if tail else ""
-        raise MusicError(f"mpv did not start within 3 seconds{detail}")
+        raise MusicError(f"mpv did not start within 3 seconds{detail}", reason="playback_error")
     finally:
         if hmutex:
             if acquired:
@@ -943,7 +963,7 @@ def mpv_client(start: bool = True) -> MPVClient:
         ensure_mpv()
     client = MPVClient(timeout=1.2)
     if not client.connect():
-        raise MusicError("mpv is not running")
+        raise MusicError("mpv is not running", reason="playback_error")
     return client
 
 
@@ -1035,7 +1055,7 @@ def playlist_names() -> list[str]:
 def _find_playlist(name: str) -> Path:
     wanted = name.strip()
     if not wanted or "/" in wanted or "\\" in wanted or wanted in {".", ".."}:
-        raise MusicError(f"Invalid playlist name: {name!r}", code=2)
+        raise MusicError(f"Invalid playlist name: {name!r}", code=2, reason="invalid_argument")
     files = playlist_files()
     matches: list[Path] = []
     for path in files:
@@ -1051,9 +1071,9 @@ def _find_playlist(name: str) -> Path:
             matches.append(path)
     if not matches:
         available = ", ".join(playlist_names()) or "(none)"
-        raise MusicError(f"Playlist {name!r} not found. Available playlists: {available}", code=2)
+        raise MusicError(f"Playlist {name!r} not found. Available playlists: {available}", code=2, reason="catalog_miss")
     if len(matches) > 1:
-        raise MusicError(f"Playlist name {name!r} is ambiguous", code=2)
+        raise MusicError(f"Playlist name {name!r} is ambiguous", code=2, reason="ambiguous")
     return matches[0]
 
 
@@ -1085,7 +1105,7 @@ def _playlist_tracks(paths: list[str], by_path: dict[str, dict]) -> list[dict]:
         if not os.path.isabs(path):
             path = str((PLAYLISTS_DIR / path).resolve())
         if not os.path.exists(path):
-            raise MusicError(f"Playlist references missing file: {path}", code=2)
+            raise MusicError(f"Playlist references missing file: {path}", code=2, reason="file_missing")
         selected.append(by_path.get(path_key(path)) or _pseudo_track(path))
     return selected
 
@@ -1095,7 +1115,7 @@ def load_playlist(name: str, by_path: dict[str, dict]) -> dict:
     try:
         text = file.read_text(encoding="utf-8")
     except OSError as exc:
-        raise MusicError(f"Could not read playlist {file}: {exc}")
+        raise MusicError(f"Could not read playlist {file}: {exc}", reason="library_error")
 
     if file.suffix.casefold() in {".m3u", ".m3u8"}:
         paths = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -1112,9 +1132,9 @@ def load_playlist(name: str, by_path: dict[str, dict]) -> dict:
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise MusicError(f"Invalid JSON playlist {file}: {exc}", code=2)
+        raise MusicError(f"Invalid JSON playlist {file}: {exc}", code=2, reason="library_error")
     if not isinstance(data, dict):
-        raise MusicError(f"Invalid JSON playlist {file}: expected an object", code=2)
+        raise MusicError(f"Invalid JSON playlist {file}: expected an object", code=2, reason="library_error")
 
     mood_values = [resolve_mood(str(v)) for v in _listify(data.get("moods"))]
     genre_values = [resolve_genre(str(v)) for v in _listify(data.get("genres"))]
@@ -1137,7 +1157,7 @@ def load_playlist(name: str, by_path: dict[str, dict]) -> dict:
 def _find_track(tracks: list[dict], query: str) -> dict:
     needle = query.strip().casefold()
     if not needle:
-        raise MusicError("--track needs a non-empty search string", code=2)
+        raise MusicError("--track needs a non-empty search string", code=2, reason="invalid_argument")
     scored = []
     for position, track in enumerate(tracks):
         artist = track.get("artist") or ""
@@ -1149,7 +1169,7 @@ def _find_track(tracks: list[dict], query: str) -> dict:
         if found:
             scored.append((0 if exact else 1, position, track))
     if not scored:
-        raise MusicError(f"No track matched --track {query!r}", code=2)
+        raise MusicError(f"No track matched --track {query!r}", code=2, reason="catalog_miss")
     scored.sort(key=lambda item: (item[0], item[1]))
     return scored[0][2]
 
@@ -1157,6 +1177,56 @@ def _find_track(tracks: list[dict], query: str) -> dict:
 def _norm_find_text(value: str | None) -> str:
     cleaned = re.sub(r"[^\w\s]", " ", (value or "").casefold())
     return " ".join(cleaned.split())
+
+
+def _phonetic_key(value: str | None) -> str:
+    """Normalize common STT phonetic confusions for local fuzzy music matching."""
+    text = _norm_find_text(value)
+    if not text:
+        return ""
+    text = text.replace("ph", "f").replace("sh", "s").replace("ck", "k").replace("qu", "k")
+    text = re.sub(r"([a-z])\1+", r"\1", text)
+    text = re.sub(r"(?<=[a-z])h(?=[aeiou]|$)", "", text)
+    return text
+
+
+def _fuzzy_pair_score(query: str | None, candidate: str | None) -> float:
+    """Return normalized + compact + phonetic similarity in [0.0, 1.0]."""
+    a = _norm_find_text(query)
+    b = _norm_find_text(candidate)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    r1 = difflib.SequenceMatcher(None, a, b).ratio()
+    a_comp = a.replace(" ", "")
+    b_comp = b.replace(" ", "")
+    r2 = difflib.SequenceMatcher(None, a_comp, b_comp).ratio()
+    pa = _phonetic_key(a).replace(" ", "")
+    pb = _phonetic_key(b).replace(" ", "")
+    r3 = 0.92 * difflib.SequenceMatcher(None, pa, pb).ratio() if (pa and pb) else 0.0
+    r4 = 0.0
+    if len(pa) >= 6 and len(pb) >= 6 and pa[:2] == pb[:2]:
+        sa = pa[0] + re.sub(r"[aeiouy]", "", pa[1:])
+        sb = pb[0] + re.sub(r"[aeiouy]", "", pb[1:])
+        if len(sa) >= 3 and len(sb) >= 3:
+            r4 = 0.88 * difflib.SequenceMatcher(None, sa, sb).ratio()
+    return max(r1, r2, r3, r4)
+
+
+def _artist_match_score(query_artist: str | None, cand_artist: str | None) -> float:
+    """Score artist similarity, allowing single-word STT mishearings like Kenshiko -> Kensuke."""
+    q_norm = _norm_find_text(query_artist)
+    c_norm = _norm_find_text(cand_artist)
+    if not q_norm or not c_norm:
+        return 0.0
+    best = _fuzzy_pair_score(q_norm, c_norm)
+    q_words = q_norm.split()
+    if len(q_words) == 1 and len(q_words[0]) >= 4:
+        for tok in c_norm.split():
+            if len(tok) >= 4:
+                best = max(best, 0.96 * _fuzzy_pair_score(q_words[0], tok))
+    return best
 
 
 def find_tracks(query: str, limit: int = 8) -> list[dict]:
@@ -1194,7 +1264,7 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
     q_words = q.split()
     q_tokens = [tok for tok in q_words if len(tok) >= 2]
     max_limit = max(1, limit)
-    max_candidates = max(20, max_limit * 3)
+    max_candidates = max(32, max_limit * 5)
 
     cand_scores: Counter[int] = Counter()
     for tok in q_words:
@@ -1229,6 +1299,10 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
         return []
 
     field_sm = difflib.SequenceMatcher(None, "", q)
+    q_comp = q.replace(" ", "")
+    q_phon = _phonetic_key(q).replace(" ", "")
+    comp_sm = difflib.SequenceMatcher(None, "", q_comp)
+    phon_sm = difflib.SequenceMatcher(None, "", q_phon)
     tok_matchers = [(qt, max(1, int(len(qt) * 0.35)), difflib.SequenceMatcher(None, "", qt)) for qt in q_tokens]
     scored: list[tuple[float, float, dict]] = []
     for idx in candidate_indices:
@@ -1243,21 +1317,37 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
                     ratio = field_sm.ratio()
                     if ratio > best_ratio:
                         best_ratio = ratio
+                if best_ratio < 0.85:
+                    fld_comp = fld.replace(" ", "")
+                    comp_sm.set_seq1(fld_comp)
+                    if comp_sm.real_quick_ratio() > best_ratio and comp_sm.quick_ratio() > best_ratio:
+                        best_ratio = max(best_ratio, comp_sm.ratio())
+                    fld_phon = _phonetic_key(fld).replace(" ", "")
+                    if q_phon and fld_phon:
+                        phon_sm.set_seq1(fld_phon)
+                        if 0.92 * phon_sm.real_quick_ratio() > best_ratio and 0.92 * phon_sm.quick_ratio() > best_ratio:
+                            best_ratio = max(best_ratio, 0.92 * phon_sm.ratio())
 
         if tok_matchers and c_tokens:
             tset = c_token_sets[idx]
-            hits = 0
+            hits = 0.0
             for qt, max_diff, tsm in tok_matchers:
                 if qt in tset or any(qt in ct for ct in c_tokens):
-                    hits += 1
+                    hits += 1.0
                     continue
                 qt_len = len(qt)
+                best_tok = 0.0
                 for ct in c_tokens:
                     if abs(qt_len - len(ct)) <= max_diff:
                         tsm.set_seq1(ct)
                         if tsm.quick_ratio() >= 0.8 and tsm.ratio() >= 0.8:
-                            hits += 1
+                            best_tok = 1.0
                             break
+                        if qt_len >= 4 and len(ct) >= 4:
+                            f_tok = _fuzzy_pair_score(qt, ct)
+                            if f_tok >= 0.75:
+                                best_tok = max(best_tok, 0.85 * f_tok)
+                hits += best_tok
             token_score = hits / len(tok_matchers)
         else:
             token_score = 0.0
@@ -1270,7 +1360,15 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
 
 
 _WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis)\s*[,:]?\s*", re.I)
-_POLITE_PREFIX_RE = re.compile(r"^(?:can|could|would|will)\s+you\s+(?:please\s+)?|^please\s+", re.I)
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:can|could|would|will)\s+you\s+(?:please\s+)?"
+    r"|please\s+"
+    r"|i\s+(?:want|would\s+like|'d\s+like)\s+(?:you\s+)?to\s+"
+    r"|i\s+(?:wanna|want\s+to)\s+"
+    r")",
+    re.I,
+)
 _MUSIC_VERB_RE = re.compile(
     r"^(?:(?:go\s+ahead\s+and|just)\s+)?"
     r"(?:play|put\s+on|listen\s+to|spin|throw\s+on|start)"
@@ -1342,33 +1440,67 @@ def analyze_local_music_query(text: str, *, min_score: float = 0.72, limit: int 
         return result
 
     search_query = query
+    title_part = ""
+    artist_part = ""
     if " by " in query.casefold():
         parts = re.split(r"\s+by\s+", query, maxsplit=1, flags=re.I)
         if len(parts) == 2:
-            title_part, artist_part = parts[0].strip(), parts[1].strip()
-            if title_part.casefold() in {"", "something", "some", "anything", "a song", "a track"}:
-                search_query = artist_part
+            raw_title_part, raw_artist_part = parts[0].strip(), parts[1].strip()
+            if raw_title_part.casefold() in {"", "something", "some", "anything", "a song", "a track"}:
+                search_query = raw_artist_part
                 explicit_by_artist = True
             else:
+                title_part = raw_title_part
+                artist_part = raw_artist_part
                 search_query = f"{title_part} {artist_part}".strip()
 
-    matches = find_tracks(search_query, limit=limit)
-    result["matches"] = matches
+    matches = find_tracks(search_query, limit=max(limit, 8))
+    if title_part and artist_part:
+        seen_paths = {path_key(m.get("path")) for m in matches if m.get("path")}
+        for extra in find_tracks(artist_part, limit=5):
+            ep = path_key(extra.get("path"))
+            if ep and ep not in seen_paths:
+                seen_paths.add(ep)
+                matches.append(extra)
+    matches = matches[: max(limit, 8)] if (title_part and artist_part) else matches[:limit]
+    result["matches"] = matches[:limit]
     if not matches:
         return result
+
+    if title_part and artist_part:
+        best_split_score = -1.0
+        best_split_track: dict | None = None
+        for cand in matches:
+            t_sc = _fuzzy_pair_score(title_part, cand.get("title"))
+            a_sc = _artist_match_score(artist_part, cand.get("artist"))
+            if t_sc >= 0.55 and a_sc >= 0.55:
+                comb_sc = 0.5 * t_sc + 0.5 * a_sc
+                if comb_sc > best_split_score:
+                    best_split_score = comb_sc
+                    best_split_track = cand
+        if best_split_track is not None and best_split_score >= min_score:
+            scored_top = dict(best_split_track)
+            scored_top["score"] = round(best_split_score, 3)
+            rest = [m for m in matches if path_key(m.get("path")) != path_key(scored_top.get("path"))]
+            result["matches"] = [scored_top, *rest][:limit]
+            result["kind"] = "track"
+            result["value"] = f"{scored_top.get('artist', '')} - {scored_top.get('title', '')}".strip(" -")
+            result["track"] = scored_top
+            return result
 
     top = matches[0]
     norm_q = _norm_find_text(search_query)
     norm_artist = _norm_find_text(top.get("artist"))
     norm_title = _norm_find_text(top.get("title"))
 
-    artist_ratio = difflib.SequenceMatcher(None, norm_q, norm_artist).ratio() if norm_artist else 0.0
-    title_ratio = difflib.SequenceMatcher(None, norm_q, norm_title).ratio() if norm_title else 0.0
+    artist_ratio = _artist_match_score(norm_q, norm_artist) if norm_artist else 0.0
+    title_ratio = _fuzzy_pair_score(norm_q, norm_title) if norm_title else 0.0
 
-    if explicit_by_artist or (artist_ratio >= 0.88 and title_ratio < 0.80):
-        result["kind"] = "artist"
-        result["value"] = top.get("artist") or search_query
-        result["track"] = top
+    if explicit_by_artist or (artist_ratio >= 0.85 and title_ratio < 0.80):
+        if not explicit_by_artist or artist_ratio >= 0.72:
+            result["kind"] = "artist"
+            result["value"] = top.get("artist") or search_query
+            result["track"] = top
     elif top.get("score", 0.0) >= min_score:
         result["kind"] = "track"
         result["value"] = f"{top.get('artist', '')} - {top.get('title', '')}".strip(" -")
@@ -1387,6 +1519,152 @@ def match_local_music_request(text: str, *, min_score: float = 0.72) -> dict | N
     return info
 
 
+_EXACT_GENERIC_MUSIC_QUERIES = frozenset({
+    "",
+    "music",
+    "some music",
+    "play music",
+    "play something",
+    "play some music",
+    "put on some music",
+    "put on something",
+    "something",
+    "something locally",
+    "anything",
+    "anything locally",
+    "local",
+    "local music",
+    "local songs",
+    "local tracks",
+    "my music",
+    "my songs",
+    "my tracks",
+    "my library",
+    "all songs",
+    "all tracks",
+    "random",
+    "random music",
+    "random song",
+    "random track",
+    "shuffle",
+    "shuffle music",
+    "shuffle my library",
+    "shuffle local music",
+    "shuffle library",
+})
+
+_GENERIC_PLAY_UTTERANCES = _EXACT_GENERIC_MUSIC_QUERIES | frozenset({
+    "play something locally",
+    "play local music",
+    "play some local music",
+    "play local songs",
+    "play local tracks",
+    "play my music",
+    "play my songs",
+    "play my tracks",
+    "play my library",
+    "play all songs",
+    "play all tracks",
+    "play anything",
+    "play anything locally",
+    "play random music",
+    "play random song",
+    "play random track",
+    "put on local music",
+    "put on some local music",
+    "put on my music",
+    "put on anything",
+    "shuffle songs",
+    "shuffle tracks",
+    "shuffle the library",
+    "shuffle all songs",
+    "shuffle all tracks",
+    "shuffle my songs",
+    "shuffle my tracks",
+})
+
+_INVENTED_GENERIC_MUSIC_QUERIES: dict[str, tuple[str, ...]] = {
+    "popular music": ("popular",),
+    "popular songs": ("popular",),
+    "popular tracks": ("popular",),
+    "good music": ("good",),
+    "good songs": ("good",),
+    "top hits": ("top", "hits"),
+    "top songs": ("top",),
+    "top tracks": ("top",),
+    "trending music": ("trending",),
+    "trending songs": ("trending",),
+    "trending hits": ("trending", "hits"),
+    "nice music": ("nice",),
+    "nice songs": ("nice",),
+    "favorite music": ("favorite", "favorites", "favourite", "favourites"),
+    "favorite songs": ("favorite", "favorites", "favourite", "favourites"),
+    "favorites": ("favorite", "favorites", "favourite", "favourites"),
+    "favourites": ("favorite", "favorites", "favourite", "favourites"),
+}
+
+
+def _normalize_generic_text(text: str) -> str:
+    cleaned = re.sub(r"[.!?,\s]+$", "", (text or "").strip())
+    return " ".join(cleaned.lower().split())
+
+
+def _is_generic_play_utterance(user_utterance: str) -> bool:
+    raw = (user_utterance or "").strip()
+    if not raw:
+        return True
+    import reflex_win
+
+    tier0 = reflex_win.parse_tier0(raw)
+    if isinstance(tier0, dict) and tier0.get("intent") == "music_play_local_shuffle":
+        return True
+
+    cleaned = _WAKE_PREFIX_RE.sub("", raw).strip()
+    cleaned = _POLITE_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = re.sub(r"^(?:yes|ready|yeah(?:\s*,\s*go)?)(?:\s*[?!.,:]+\s*|\s+)", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"[.!?,\s]+$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+(?:please|for\s+me|right\s+now|now)$", "", cleaned, flags=re.I).strip()
+    norm = _normalize_generic_text(cleaned)
+    if norm in _GENERIC_PLAY_UTTERANCES or norm in reflex_win._LOCAL_PLAY_LITERALS:
+        return True
+    stripped_local = re.sub(r"\s+(?:on\s+local|locally)$", "", norm).strip()
+    return stripped_local in _GENERIC_PLAY_UTTERANCES or stripped_local in reflex_win._LOCAL_PLAY_LITERALS
+
+
+def normalize_play_music_request(
+    query: str,
+    mode: str = "auto",
+    *,
+    user_utterance: str = "",
+) -> tuple[str, str]:
+    """Normalize generic or hallucinated ``play_music`` parameters into local shuffle."""
+    norm_mode = (mode or "auto").strip().lower()
+    raw_query = (query or "").strip()
+    if norm_mode == "shuffle":
+        return ("shuffle", "")
+    if norm_mode not in {"auto", "local"}:
+        return (norm_mode, raw_query)
+
+    import reflex_win
+
+    norm_query = _normalize_generic_text(raw_query)
+    if norm_query in _EXACT_GENERIC_MUSIC_QUERIES or norm_query in reflex_win._LOCAL_PLAY_LITERALS:
+        return ("shuffle", "")
+
+    invented_tokens = _INVENTED_GENERIC_MUSIC_QUERIES.get(norm_query)
+    if invented_tokens is not None:
+        if norm_mode == "local":
+            return ("shuffle", "")
+        utt_lower = (user_utterance or "").lower()
+        explicit_in_utterance = any(
+            re.search(rf"\b{re.escape(tok)}\b", utt_lower) for tok in invented_tokens
+        )
+        if not explicit_in_utterance and _is_generic_play_utterance(user_utterance):
+            return ("shuffle", "")
+
+    return (norm_mode, raw_query)
+
+
 def select_tracks(args) -> tuple[list[dict], dict]:
     data, tracks = load_library()
     by_path = path_map(tracks)
@@ -1395,18 +1673,18 @@ def select_tracks(args) -> tuple[list[dict], dict]:
     if raw_paths:
         resolved = [resolve_track_path(p) for p in raw_paths if p and str(p).strip()]
         if not resolved:
-            raise MusicError("--path requires a non-empty file path", code=2)
+            raise MusicError("--path requires a non-empty file path", code=2, reason="invalid_argument")
         selected: list[dict] = []
         for p in resolved:
             if not os.path.exists(p):
-                raise MusicError(f"Track file not found: {p}", code=2)
+                raise MusicError(f"Track file not found: {p}", code=2, reason="file_missing")
             selected.append(by_path.get(path_key(p)) or _pseudo_track(p))
         return selected, {"data": data, "playlist": None, "shuffle": False, "limit": len(selected)}
 
     arg_track = getattr(args, "track", None)
     arg_playlist = getattr(args, "playlist", None)
     if arg_track and arg_playlist:
-        raise MusicError("Use --track or --playlist, not both", code=2)
+        raise MusicError("Use --track or --playlist, not both", code=2, reason="invalid_argument")
 
     playlist = None
     candidates = list(tracks)
@@ -1436,7 +1714,7 @@ def select_tracks(args) -> tuple[list[dict], dict]:
     if arg_track:
         candidates = [_find_track(candidates, arg_track)]
     if not candidates:
-        raise MusicError("No tracks matched the selection", code=2)
+        raise MusicError("No tracks matched the selection", code=2, reason="catalog_miss")
 
     arg_shuffle = getattr(args, "shuffle", None)
     shuffle = not (arg_playlist or arg_track) if arg_shuffle is None else bool(arg_shuffle)
@@ -1464,7 +1742,7 @@ def write_queue(tracks: list[dict]) -> None:
     for track in tracks:
         path = track.get("path")
         if not path or "\n" in path or "\r" in path:
-            raise MusicError("Refusing to queue a track with an invalid path")
+            raise MusicError("Refusing to queue a track with an invalid path", reason="playback_error")
         lines.append(path)
     temp = RUNTIME_DIR / f".music-queue.{os.getpid()}.m3u"
     try:
@@ -1472,7 +1750,7 @@ def write_queue(tracks: list[dict]) -> None:
         os.replace(temp, QUEUE_FILE)
     except OSError as exc:
         temp.unlink(missing_ok=True)
-        raise MusicError(f"Could not write queue file {QUEUE_FILE}: {exc}")
+        raise MusicError(f"Could not write queue file {QUEUE_FILE}: {exc}", reason="playback_error")
 
 
 def selection_payload(selected: list[dict], meta: dict, dry_run: bool) -> dict:
@@ -1532,7 +1810,16 @@ def _split_display_title(raw: str | None) -> tuple[str | None, str | None]:
 def get_status() -> dict:
     client = MPVClient(timeout=0.6)
     if not client.connect():
+        err = client.last_error
         client.close()
+        if err == _ERROR_ACCESS_DENIED:
+            return {
+                "ok": True,
+                "mpv": True,
+                "playing": None,
+                "elevated": True,
+                "error": "mpv IPC access denied (mpv is running elevated)",
+            }
         return {"ok": True, "mpv": False, "playing": False}
 
     try:
@@ -1616,6 +1903,8 @@ def get_status() -> dict:
 def status_line(status: dict) -> str:
     if not status.get("mpv"):
         return "mpv not running"
+    if status.get("elevated") and not status.get("path"):
+        return "mpv is running elevated (IPC access denied from non-elevated shell)"
     if not status.get("path"):
         return "Stopped (mpv idle)"
     state = "Paused" if status.get("paused") else "Playing"
@@ -1915,9 +2204,13 @@ def _build_online_loadfile_options(track_info: dict) -> dict[str, str]:
         or track_info.get("watch_url")
         or ""
     ).strip()
-    opts: dict[str, str] = {"force-media-title": display}
     artist = str(track_info.get("artist") or "").strip()
     title = str(track_info.get("title") or "").strip()
+    if not artist and title:
+        split_a, split_t = _split_display_title(title)
+        if split_a and split_t:
+            artist, title = split_a, split_t
+    opts: dict[str, str] = {"force-media-title": title or display}
     script_opts: list[str] = []
     if artist:
         script_opts.append(f"gideon_online_artist_hex={artist.encode('utf-8').hex()}")
@@ -1926,6 +2219,35 @@ def _build_online_loadfile_options(track_info: dict) -> dict[str, str]:
     if script_opts:
         opts["script-opts"] = ",".join(script_opts)
     return opts
+
+
+def _apply_online_metadata_ipc(client: MPVClient, track_info: dict) -> None:
+    """Best-effort IPC fallback to ensure mpv SMTC has artist & title immediately."""
+    artist = str(track_info.get("artist") or "").strip()
+    title = str(track_info.get("title") or "").strip()
+    if not artist and title:
+        split_a, split_t = _split_display_title(title)
+        if split_a and split_t:
+            artist, title = split_a, split_t
+    artist_set = True
+    if artist:
+        try:
+            if (client.get("metadata/by-key/artist", "") or "").strip() != artist:
+                client.set("metadata/by-key/artist", artist)
+        except MusicError:
+            artist_set = False
+    if title:
+        try:
+            if (client.get("metadata/by-key/title", "") or "").strip() != title:
+                client.set("metadata/by-key/title", title)
+        except MusicError:
+            pass
+        desired_media = title if artist_set else (f"{artist} — {title}" if artist else title)
+        try:
+            if (client.get("media-title", "") or "").strip() != desired_media:
+                client.set("file-local-options/force-media-title", desired_media)
+        except MusicError:
+            pass
 
 
 def _extract_online_stream_with_fallbacks(item: dict) -> dict:
@@ -2089,6 +2411,8 @@ def _load_and_verify_online(item: dict, *, append: bool = False, expected_gen: i
                     client.set("pause", False)
                 status = _verify_mpv_online_playback(client, stream_url, timeout_s=4.0, append=append, expected_gen=expected_gen)
                 if status == "ok":
+                    if not append or was_idle:
+                        _apply_online_metadata_ipc(client, extracted)
                     return extracted
                 if status == "superseded":
                     superseded = True
@@ -2113,6 +2437,8 @@ def _load_and_verify_online(item: dict, *, append: bool = False, expected_gen: i
                 client.set("pause", False)
             status = _verify_mpv_online_playback(client, downloaded["stream_url"], timeout_s=2.5, append=append, expected_gen=expected_gen)
             if status == "ok":
+                if not append or was_idle:
+                    _apply_online_metadata_ipc(client, downloaded)
                 return downloaded
             if status == "superseded":
                 raise MusicError("Playback stopped or superseded")
@@ -2283,7 +2609,7 @@ def _execute_play(args, *, background_lyrics: bool = False) -> tuple[dict, str]:
         if not getattr(args, "dry_run", False):
             selected = [t for t in selected if Path(str(t.get("path") or "")).is_file()]
             if not selected:
-                raise MusicError("No playable local files found on disk", code=2)
+                raise MusicError("No playable local files found on disk", code=2, reason="file_missing")
     except MusicError as exc:
         if getattr(args, "online", False) and not getattr(args, "dry_run", False) and exc.code == 2:
             fallback_query = _online_query_from_play_args(args)
@@ -2344,15 +2670,15 @@ def _execute_play(args, *, background_lyrics: bool = False) -> tuple[dict, str]:
                     break
                 time.sleep(0.05)
             if not started_track:
-                raise MusicError("mpv did not start the requested queue", code=2)
+                raise MusicError("mpv did not start the requested queue", code=2, reason="playback_error")
             payload["active_track"] = track_summary(started_track)
     finally:
         client.close()
 
     if queue_count == 0:
-        raise MusicError("mpv did not load the queue")
+        raise MusicError("mpv did not load the queue", reason="playback_error")
     if append and (not active_path or idle_active):
-        raise MusicError("mpv loaded the queue but could not start playback", code=2)
+        raise MusicError("mpv loaded the queue but could not start playback", code=2, reason="playback_error")
     _sync_dynamic_island_lyrics_best_effort(
         selected,
         active_track=started_track or selected[0],

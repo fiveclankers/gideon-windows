@@ -48,15 +48,36 @@ class TestWave2STTSilenceAndTrim(unittest.TestCase):
         full_pcm = silence_1s + speech_200ms + silence_1s
 
         trimmed = stt_win.trim_pcm16_silence(full_pcm, sample_rate=16000, channels=1)
-        # Expected: 160ms pad + 200ms speech + 160ms pad = 520ms (~16,640 bytes)
+        # Expected: 320ms pad + 200ms speech + 320ms pad = 840ms (~26,880 bytes)
         self.assertLess(len(trimmed), len(full_pcm) // 2)
-        self.assertGreaterEqual(len(trimmed), int(16000 * 2 * 0.45))
+        self.assertGreaterEqual(len(trimmed), int(16000 * 2 * 0.80))
 
         stt = stt_win.WinSTT(backend="groq")
-        with patch.object(stt, "transcribe_wav_bytes", return_value="hello world") as m_wav:
+        with (
+            patch.object(stt, "transcribe_wav_bytes", return_value="hello world") as m_wav,
+            self.assertLogs(stt_win.logger, level="INFO") as cm,
+        ):
             out = stt.transcribe_pcm(full_pcm, sample_rate=16000, channels=1)
         self.assertEqual(out, "hello world")
         m_wav.assert_called_once()
+        self.assertTrue(any("[STT] Trimmed audio" in msg for msg in cm.output))
+
+    def test_trim_pcm16_silence_preserves_quiet_trailing_speech_and_320ms_padding(self):
+        self.assertAlmostEqual(stt_win.TRIM_ACTIVE_PEAK, 0.0018, places=6)
+        self.assertEqual(stt_win.TRIM_PADDING_MS, 320)
+        # 0.6s silence + 0.2s loud speech + 0.3s quiet trailing speech (peak ~0.0022) + 1.0s silence
+        lead_silence = b"\x00\x00" * int(16000 * 0.6)
+        main_speech = struct.pack("<h", 4000) * int(16000 * 0.2)
+        quiet_tail = struct.pack("<h", 72) * int(16000 * 0.3)  # 72 / 32768 ~= 0.0022
+        trail_silence = b"\x00\x00" * 16000
+        full_pcm = lead_silence + main_speech + quiet_tail + trail_silence
+
+        trimmed = stt_win.trim_pcm16_silence(full_pcm, sample_rate=16000, channels=1)
+        # Expected: 320ms pad + 200ms main + 300ms quiet tail + 320ms pad = 1140ms
+        self.assertGreaterEqual(len(trimmed), int(16000 * 2 * 1.10))
+        self.assertLess(len(trimmed), len(full_pcm))
+        # Quiet tail bytes must remain intact near the end (before the 320ms trailing silence pad)
+        self.assertIn(quiet_tail, trimmed)
 
 
 class TestWave2EnginesPolish(unittest.TestCase):
@@ -1161,6 +1182,109 @@ class TestLiveSentenceSyncAndHudCleanText(unittest.TestCase):
                 turns_file = Path(tmpdir) / "turns.jsonl"
                 records = [json.loads(ln) for ln in turns_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 self.assertEqual(records[-1]["reply"], raw_full)
+            finally:
+                gideon_win.LOG_DIR = orig_log_dir
+
+
+class TestPersonaAndConversationBackendToggle(unittest.TestCase):
+    def test_persona_anti_disclaimer_directives_present_in_codex_and_doc(self):
+        eng = engines_win.WinCodexEngine(MagicMock(), MagicMock())
+        low_pre = eng.preamble.lower()
+        self.assertIn("prose", low_pre)
+        self.assertIn("check the terms", low_pre)
+        self.assertIn("it may vary", low_pre)
+        self.assertIn("boilerplate", low_pre)
+
+        doc_path = ROOT / "GIDEON_WIN.md"
+        doc_txt = doc_path.read_text(encoding="utf-8").lower()
+        self.assertIn("no robotic disclaimers", doc_txt)
+        self.assertIn("check the offer terms", doc_txt)
+        self.assertIn("results may vary", doc_txt)
+
+    def test_conversation_backend_toggle_hydrogen_vs_default_codex(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_log_dir = gideon_win.LOG_DIR
+            try:
+                gideon_win.LOG_DIR = Path(tmpdir)
+
+                # 1. Default ("codex") keeps conversation on Codex primary
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("GIDEON_CONVERSATION_BACKEND", None)
+                    daemon_def = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+                    daemon_def.hydrogen.api_keys = ("fake-key",)
+                    daemon_def.hydrogen._keys_file = None
+                    daemon_def.hydrogen.send_prompt = AsyncMock(side_effect=AssertionError("Hydrogen must not run by default"))
+                    daemon_def.codex.send_prompt = AsyncMock(return_value="Codex default answer.")
+                    daemon_def.decision.classify = MagicMock(return_value=("conversation", 0.99, {}))
+
+                    r_def = asyncio.run(daemon_def.handle_utterance("Why is the sky blue?"))
+                    self.assertEqual(r_def["engine"], "codex")
+                    daemon_def.codex.send_prompt.assert_awaited_once()
+                    daemon_def.hydrogen.send_prompt.assert_not_awaited()
+
+                # 2. GIDEON_CONVERSATION_BACKEND=hydrogen routes conversation, web_search, screen_context to Hydrogen,
+                #    while desktop_task & music_play_online stay on Codex
+                with patch.dict(os.environ, {"GIDEON_CONVERSATION_BACKEND": "hydrogen"}, clear=False):
+                    daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+                    daemon.hydrogen.api_keys = ("fake-key",)
+                    daemon.hydrogen._keys_file = None
+                    daemon.hydrogen.last_call_meta = {"model": "gemini-2.5-flash", "thinking_level": "medium"}
+                    daemon.hydrogen.send_prompt = AsyncMock(return_value="Hydrogen fast reply.")
+                    daemon.codex.send_prompt = AsyncMock(return_value="Codex tool reply.")
+
+                    # 2a. conversation -> Hydrogen
+                    daemon.decision.classify = MagicMock(return_value=("conversation", 0.99, {}))
+                    r_conv = asyncio.run(daemon.handle_utterance("Should I add a two rupee item for cashback?"))
+                    self.assertEqual(r_conv["engine"], "hydrogen")
+                    self.assertEqual(r_conv["reply"], "Hydrogen fast reply.")
+                    daemon.hydrogen.send_prompt.assert_awaited_once()
+                    daemon.codex.send_prompt.assert_not_awaited()
+
+                    # 2b. web_search -> Hydrogen with use_search=True
+                    daemon.hydrogen.send_prompt.reset_mock()
+                    daemon.decision.classify = MagicMock(return_value=("web_search", 0.99, {}))
+                    r_web = asyncio.run(daemon.handle_utterance("Latest Tokyo weather"))
+                    self.assertEqual(r_web["engine"], "hydrogen")
+                    self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs.get("use_search"))
+                    daemon.codex.send_prompt.assert_not_awaited()
+
+                    # 2c. screen_context -> Hydrogen with inline screenshot image_paths
+                    shot_file = Path(tmpdir) / "shot.png"
+                    shot_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+                    daemon.hydrogen.send_prompt.reset_mock()
+                    daemon.decision.classify = MagicMock(return_value=("screen_context", 0.99, {}))
+                    with patch.object(win_tools, "take_screenshot", return_value={"ok": True, "path": str(shot_file)}):
+                        r_scr = asyncio.run(daemon.handle_utterance("What is on my screen?"))
+                    self.assertEqual(r_scr["engine"], "hydrogen")
+                    self.assertEqual(daemon.hydrogen.send_prompt.await_args.kwargs.get("image_paths"), [str(shot_file)])
+                    daemon.codex.send_prompt.assert_not_awaited()
+
+                    # 2d. desktop_task -> still Codex (never Hydrogen)
+                    daemon.hydrogen.send_prompt.reset_mock()
+                    daemon.codex.send_prompt.reset_mock()
+                    daemon.decision.classify = MagicMock(return_value=("desktop_task", 0.99, {}))
+                    r_desk = asyncio.run(daemon.handle_utterance("Check my downloads folder"))
+                    self.assertEqual(r_desk["engine"], "codex")
+                    daemon.codex.send_prompt.assert_awaited_once()
+                    daemon.hydrogen.send_prompt.assert_not_awaited()
+
+                    # 2e. music_play_online -> still Codex (never Hydrogen)
+                    daemon.codex.send_prompt.reset_mock()
+                    daemon.decision.classify = MagicMock(return_value=("music_play_online", 0.99, {}))
+                    with patch.object(daemon.decision, "library_context_for", return_value="[Local library matches: none]"):
+                        r_mus = asyncio.run(daemon.handle_utterance("Play something obscure from YouTube"))
+                    self.assertEqual(r_mus["engine"], "codex")
+                    daemon.codex.send_prompt.assert_awaited_once()
+                    daemon.hydrogen.send_prompt.assert_not_awaited()
+
+                    # 2f. HydrogenUnavailableError on conversation falls back cleanly to Codex
+                    daemon.codex.send_prompt.reset_mock()
+                    daemon.hydrogen.send_prompt = AsyncMock(side_effect=engines_win.HydrogenUnavailableError("503 down"))
+                    daemon.decision.classify = MagicMock(return_value=("conversation", 0.99, {}))
+                    r_fb = asyncio.run(daemon.handle_utterance("Fallback check"))
+                    self.assertEqual(r_fb["engine"], "codex")
+                    self.assertEqual(r_fb["reply"], "Codex tool reply.")
+                    daemon.codex.send_prompt.assert_awaited_once()
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
 

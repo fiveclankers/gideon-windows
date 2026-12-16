@@ -1,6 +1,7 @@
 """Zero-idle-RAM Speech-to-Text for Windows Gideon.
 
-Supports two backends selected by ``GIDEON_STT_BACKEND=auto|groq|whispercpp``:
+Supports real-time streaming ``gemini-transcribe-live-1`` (Keys #3-#4 pool)
+with automatic fallback to:
 1. ``groq``: Cloud Groq Whisper (``whisper-large-v3``) when ``GROQ_API_KEY`` is set.
 2. ``whispercpp``: On-demand ``bin\\whisper\\whisper-cli.exe`` with ``ggml-base.en-q5_1.bin``
    spawned only during transcription and exiting immediately to 0 MB RAM.
@@ -8,14 +9,21 @@ Supports two backends selected by ``GIDEON_STT_BACKEND=auto|groq|whispercpp``:
 from __future__ import annotations
 
 import array
+import asyncio
+import base64
+from collections import deque
+import inspect
 import io
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
-from typing import Optional
+import threading
+import time
+from typing import Any, Callable, Optional, Sequence
 import wave
 
 import httpx
@@ -25,6 +33,39 @@ logger = logging.getLogger("gideon.win.stt")
 ROOT = Path(__file__).resolve().parent
 WHISPER_DIR = ROOT / "bin" / "whisper"
 WHISPER_MODEL_DEFAULT = WHISPER_DIR / "ggml-base.en-q5_1.bin"
+
+GEMINI_TRANSCRIBE_LIVE_MODEL = "models/gemini-transcribe-live-1"
+GEMINI_LIVE_WS_URL = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+_BASE_LIVE_VOCAB_TERMS: tuple[str, ...] = (
+    "Gideon",
+    "Antigravity",
+    "Codex",
+    "Hydrogen",
+    "NectarLink",
+    "Windhawk",
+    "Dynamic Island",
+    "Sinh",
+    "mpv",
+    "Spotify",
+    "T3 Code",
+    "PowerShell",
+    "Jori",
+    "Kore",
+    "Zephyr",
+    "Fenrir",
+    "Charon",
+    "Puck",
+    "Classic mode",
+    "Live mode",
+)
+_VOCAB_CACHE_TTL_S = 300.0
+_VOCAB_CACHE_LOCK = threading.Lock()
+_VOCAB_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
+_LIVE_KEY_COOLDOWN_S = 30.0
 
 WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset({
     "thank you",
@@ -51,8 +92,8 @@ _NON_SPEECH_TAG_RE = re.compile(r"^\s*(?:\[[^\]]+\]|\([^)]+\))\s*$")
 SILENCE_PEAK_THRESHOLD = 0.002
 SILENCE_RMS_THRESHOLD = 0.0008
 TRIM_FRAME_MS = 20
-TRIM_PADDING_MS = 160
-TRIM_ACTIVE_PEAK = 0.004
+TRIM_PADDING_MS = 320
+TRIM_ACTIVE_PEAK = 0.0018
 
 
 def _find_whisper_cli() -> Optional[Path]:
@@ -129,7 +170,7 @@ def trim_pcm16_silence(
     padding_ms: int = TRIM_PADDING_MS,
     active_peak: float = TRIM_ACTIVE_PEAK,
 ) -> bytes:
-    """Trim excessive leading/trailing dead silence while preserving ~160ms padding."""
+    """Trim excessive leading/trailing dead silence while preserving ~320ms padding."""
     even_len = len(pcm_bytes) & ~1
     if even_len < 4:
         return pcm_bytes[:even_len]
@@ -162,12 +203,896 @@ def trim_pcm16_silence(
     return pcm_bytes[start_sample * 2 : end_sample * 2]
 
 
+def active_speech_seconds(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+) -> float:
+    """Estimate active (non-silent) speech duration in seconds from PCM16 audio."""
+    even_len = len(pcm_bytes) & ~1
+    if even_len < 4:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:even_len])
+    total_samples = len(samples)
+    if total_samples <= 0:
+        return 0.0
+    overall_peak = max(abs(min(samples)), abs(max(samples))) / 32768.0
+    if overall_peak < SILENCE_PEAK_THRESHOLD:
+        return 0.0
+    frame_samples = max(1, (sample_rate * max(1, channels) * TRIM_FRAME_MS) // 1000)
+    thresh_peak = max(TRIM_ACTIVE_PEAK, min(0.006, overall_peak * 0.12))
+    thresh_int = int(thresh_peak * 32768.0)
+    active_frames = 0
+    for start in range(0, total_samples, frame_samples):
+        frame = samples[start : start + frame_samples]
+        if not frame:
+            continue
+        if max(abs(min(frame)), abs(max(frame))) >= thresh_int:
+            active_frames += 1
+    return active_frames * (frame_samples / float(max(1, sample_rate * max(1, channels))))
+
+
+def split_pcm16_chunks(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    channels: int = 1,
+    max_chunk_s: float = 120.0,
+    search_window_s: float = 30.0,
+) -> list[bytes]:
+    """Split long PCM16 audio into <=max_chunk_s chunks at quiet frame boundaries."""
+    frame_bytes = max(2, max(1, int(channels)) * 2)
+    aligned_len = (len(pcm_bytes) // frame_bytes) * frame_bytes
+    if aligned_len <= 0:
+        return []
+    bytes_per_sec = max(frame_bytes, int(sample_rate) * frame_bytes)
+    max_bytes = max(frame_bytes, int(max(1.0, float(max_chunk_s)) * bytes_per_sec))
+    max_bytes = (max_bytes // frame_bytes) * frame_bytes
+    if aligned_len <= max_bytes:
+        return [pcm_bytes[:aligned_len]]
+
+    win_bytes = max(frame_bytes, int(max(0.0, float(search_window_s)) * bytes_per_sec))
+    step_bytes = max(frame_bytes, ((bytes_per_sec // 10) // frame_bytes) * frame_bytes)  # ~100ms
+    chunks: list[bytes] = []
+    offset = 0
+    while offset < aligned_len:
+        end = min(aligned_len, offset + max_bytes)
+        if end < aligned_len and (end - offset) > win_bytes:
+            search_start = max(offset + frame_bytes, end - win_bytes)
+            best_split = end
+            best_energy: Optional[int] = None
+            samples = array.array("h")
+            pos = search_start
+            while pos + step_bytes <= end:
+                samples.frombytes(pcm_bytes[pos : pos + step_bytes])
+                energy = sum(s * s for s in samples)
+                del samples[:]
+                if best_energy is None or energy < best_energy:
+                    best_energy = energy
+                    best_split = pos + (step_bytes // 2)
+                    best_split = (best_split // frame_bytes) * frame_bytes
+                pos += step_bytes
+            if best_split > offset:
+                end = best_split
+        chunks.append(pcm_bytes[offset:end])
+        offset = end
+    return chunks
+
+
+def _load_gemini_api_keys() -> tuple[str, ...]:
+    """Load Gemini API keys from ``decision_router`` if available."""
+    try:
+        from decision_router import gemini_api_keys
+
+        return tuple(gemini_api_keys())
+    except Exception:
+        return ()
+
+
+def select_live_stt_keys(all_keys: Sequence[str]) -> tuple[str, ...]:
+    """Select Keys #3+ for live STT when 3+ keys exist, else fall back to all keys."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in all_keys:
+        key = str(raw or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    if len(cleaned) >= 3:
+        return tuple(cleaned[2:])
+    return tuple(cleaned)
+
+
+def build_live_stt_vocabulary(
+    max_terms: int = 300,
+    tracks_path: Optional[Path] = None,
+) -> list[str]:
+    """Build a TTL-cached custom vocabulary seeded with GIDEON + music library terms."""
+    if max_terms <= 0:
+        return []
+    cap = min(int(max_terms), 1000)
+
+    if tracks_path is not None:
+        resolved_path = Path(tracks_path).expanduser()
+    else:
+        music_dir = Path(os.environ.get("GIDEON_MUSIC_DIR", str(Path.home() / "Music"))).expanduser()
+        resolved_path = music_dir / ".music-meta" / "tracks.json"
+
+    cache_key = (str(resolved_path), cap)
+    now = time.monotonic()
+    with _VOCAB_CACHE_LOCK:
+        cached = _VOCAB_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _VOCAB_CACHE_TTL_S:
+            return list(cached[1])
+
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add_term(raw: Any) -> bool:
+        if len(terms) >= cap:
+            return False
+        val = str(raw or "").strip()
+        if not val or len(val) > 100 or not any(ch.isalnum() for ch in val):
+            return True
+        norm = val.casefold()
+        if norm not in seen:
+            seen.add(norm)
+            terms.append(val)
+        return len(terms) < cap
+
+    for seed in _BASE_LIVE_VOCAB_TERMS:
+        if not _add_term(seed):
+            break
+
+    if len(terms) < cap and resolved_path.is_file():
+        try:
+            data = json.loads(resolved_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_tracks = data.get("tracks", [])
+            elif isinstance(data, list):
+                raw_tracks = data
+            else:
+                raw_tracks = []
+            if isinstance(raw_tracks, list):
+                artists: list[Any] = []
+                titles: list[Any] = []
+                albums: list[Any] = []
+                for item in raw_tracks:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("artist"):
+                        artists.append(item.get("artist"))
+                    if item.get("title"):
+                        titles.append(item.get("title"))
+                    if item.get("album"):
+                        albums.append(item.get("album"))
+                for group in (artists, titles, albums):
+                    for entry in group:
+                        if not _add_term(entry):
+                            break
+                    if len(terms) >= cap:
+                        break
+        except (OSError, ValueError, TypeError) as exc:
+            logger.debug("[STT] Vocabulary tracks load fallback (%s): %s", resolved_path, exc)
+
+    with _VOCAB_CACHE_LOCK:
+        _VOCAB_CACHE[cache_key] = (time.monotonic(), list(terms))
+    return list(terms)
+
+
+async def _open_ws_connection(connector: Optional[Callable[..., Any]], url: str) -> tuple[Any, Any]:
+    """Open a WebSocket via injected test connector or ``websockets.connect``."""
+    if connector is not None:
+        res = connector(url)
+    else:
+        import websockets
+
+        res = websockets.connect(url, open_timeout=5.0, close_timeout=1.5)
+
+    if hasattr(res, "__aenter__"):
+        ws = await res.__aenter__()
+        return ws, res
+    if inspect.isawaitable(res):
+        awaited = await res
+        if hasattr(awaited, "__aenter__"):
+            ws = await awaited.__aenter__()
+            return ws, awaited
+        return awaited, None
+    return res, None
+
+
+async def _close_ws_connection(ws: Any, cm: Any) -> None:
+    if cm is not None:
+        try:
+            await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=1.5)
+            return
+        except Exception:
+            pass
+    if ws is not None and hasattr(ws, "close"):
+        try:
+            await asyncio.wait_for(ws.close(), timeout=1.5)
+        except Exception:
+            pass
+
+
+def _normalize_transcript_prefix(text: str) -> str:
+    """Lowercase, strip punctuation, and collapse whitespace for prefix/overlap matching."""
+    return " ".join(re.sub(r"[^\w\s]", "", str(text or "").lower()).split())
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
+class GeminiTranscribeLiveSession:
+    """Real-time WebSocket session for ``gemini-transcribe-live-1``.
+
+    When ``continuous=True`` (used for long-form dictation), finalized segments are
+    accumulated across pauses (``turnComplete`` / ``generationComplete`` boundaries)
+    until ``finish()`` sends ``audioStreamEnd`` and the final turn completes.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_keys: Optional[Sequence[str]] = None,
+        vocabulary: Optional[Sequence[str]] = None,
+        on_interim: Optional[Callable[[str], None]] = None,
+        sample_rate: int = 16000,
+        ws_connector: Optional[Callable[..., Any]] = None,
+        on_key_failure: Optional[Callable[[str, str], None]] = None,
+        on_key_success: Optional[Callable[[str], None]] = None,
+        continuous: bool = False,
+    ) -> None:
+        if api_keys is None:
+            resolved_keys = select_live_stt_keys(_load_gemini_api_keys())
+        else:
+            resolved_keys = tuple(str(k).strip() for k in api_keys if k and str(k).strip())
+        self._api_keys: tuple[str, ...] = resolved_keys
+        self._vocabulary: list[str] = (
+            list(vocabulary) if vocabulary is not None else build_live_stt_vocabulary()
+        )
+        self._on_interim = on_interim
+        self._sample_rate = max(8000, int(sample_rate))
+        self._ws_connector = ws_connector
+        self._on_key_failure = on_key_failure
+        self._on_key_success = on_key_success
+        self._continuous = bool(continuous)
+
+        self._lock = threading.Lock()
+        self._pcm_queue: deque[bytes] = deque(maxlen=8000)
+        self._done_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._async_wake: Optional[asyncio.Event] = None
+        self._main_task: Optional[asyncio.Task[Any]] = None
+
+        self._started = False
+        self._ready = False
+        self._failed = False
+        self._cancelled = False
+        self._finish_requested = False
+        self._audio_stream_end_sent = False
+        self._last_interim = ""
+        self._committed_parts: list[str] = []
+        self._active_segment: str = ""
+        self._bytes_sent = 0
+        self._bytes_sent_at_last_rx = 0
+        self._setup_ms: Optional[float] = None
+        self._generation_complete = False
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return self._ready and not self._cancelled and not self._failed
+
+    @property
+    def failed(self) -> bool:
+        with self._lock:
+            return self._failed
+
+    @property
+    def last_interim(self) -> str:
+        with self._lock:
+            return self._last_interim
+
+    @property
+    def bytes_sent(self) -> int:
+        with self._lock:
+            return self._bytes_sent
+
+    @property
+    def bytes_sent_at_last_rx(self) -> int:
+        with self._lock:
+            return self._bytes_sent_at_last_rx
+
+    @property
+    def setup_ms(self) -> Optional[float]:
+        with self._lock:
+            return self._setup_ms
+
+    def _wake_async_loop(self) -> None:
+        with self._lock:
+            loop = self._loop
+            wake = self._async_wake
+        if loop is not None and wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass
+
+    def start_preconnect(self) -> None:
+        """Non-blocking WS connect + setup (sends zero audio bytes)."""
+        with self._lock:
+            if self._started or self._cancelled:
+                return
+            self._started = True
+            if not self._api_keys:
+                self._failed = True
+                self._done_event.set()
+                return
+            thread = threading.Thread(
+                target=self._thread_entry,
+                name="gideon-stt-live",
+                daemon=True,
+            )
+            self._thread = thread
+        thread.start()
+
+    def push_pcm(self, pcm_chunk: bytes) -> None:
+        """Thread-safe, non-blocking enqueue of 16 kHz mono PCM16 frames."""
+        if not pcm_chunk:
+            return
+        try:
+            chunk = bytes(pcm_chunk)
+        except Exception:
+            return
+        if not chunk:
+            return
+        with self._lock:
+            if self._cancelled or self._finish_requested or self._failed:
+                return
+            self._pcm_queue.append(chunk)
+            loop = self._loop
+            wake = self._async_wake
+        if loop is not None and wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass
+
+    def finish(self, timeout_s: float = 2.5) -> Optional[str]:
+        """Flush buffered audio, send ``audioStreamEnd``, and return filtered text."""
+        with self._lock:
+            if not self._started or self._cancelled:
+                return None
+            self._finish_requested = True
+            loop = self._loop
+            wake = self._async_wake
+        if loop is not None and wake is not None:
+            try:
+                loop.call_soon_threadsafe(wake.set)
+            except RuntimeError:
+                pass
+
+        wait_s = max(0.05, float(timeout_s))
+        effective_wait = wait_s
+        if self._continuous:
+            with self._lock:
+                has_final = bool(self._committed_parts or self._active_segment)
+                bytes_gap = max(0, self._bytes_sent - self._bytes_sent_at_last_rx)
+            # If the user paused briefly before releasing keys, Gemini Live STT often
+            # already sent turnComplete for the final segment and won't emit a second one
+            # after audioStreamEnd. Don't sit idle for 3.5s and throw away good text.
+            if has_final and bytes_gap <= int(self._sample_rate * 2 * 1.2):
+                effective_wait = min(wait_s, 0.9)
+
+        if not self._done_event.wait(timeout=effective_wait):
+            with self._lock:
+                combined_now = self._combined_text_locked()
+                salvaged = (
+                    combined_now
+                    if (self._continuous and not self._cancelled and not self._failed and combined_now)
+                    else ""
+                )
+            if salvaged and not is_hallucination(salvaged):
+                logger.info("[STT-Live] Using finalized continuous transcript after %.2fs tail wait", effective_wait)
+                self.cancel()
+                return salvaged
+            logger.warning("[STT-Live] Timed out waiting for final transcript (%.2fs)", effective_wait)
+            self.cancel()
+            return None
+
+        with self._lock:
+            if self._cancelled or self._failed:
+                return None
+            combined = self._combined_text_locked()
+
+        if not combined or is_hallucination(combined):
+            return None
+        return combined
+
+    def cancel(self) -> None:
+        """Abort and close the WebSocket cleanly."""
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            self._ready = False
+            self._pcm_queue.clear()
+            started = self._started
+            loop = self._loop
+            wake = self._async_wake
+            main_task = self._main_task
+        if not started:
+            self._done_event.set()
+            return
+        if loop is not None:
+            if wake is not None:
+                try:
+                    loop.call_soon_threadsafe(wake.set)
+                except RuntimeError:
+                    pass
+            if main_task is not None:
+                try:
+                    loop.call_soon_threadsafe(main_task.cancel)
+                except RuntimeError:
+                    pass
+
+    def _thread_entry(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            task = loop.create_task(self._run_async(loop))
+            with self._lock:
+                self._loop = loop
+                self._main_task = task
+            loop.run_until_complete(task)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("[STT-Live] Worker error: %s", exc)
+            with self._lock:
+                self._failed = True
+                self._ready = False
+        finally:
+            with self._lock:
+                self._ready = False
+                self._loop = None
+                self._async_wake = None
+                self._main_task = None
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            try:
+                loop.close()
+            except Exception:
+                pass
+            self._done_event.set()
+
+    def _combined_text_locked(self) -> str:
+        parts = list(self._committed_parts)
+        if self._active_segment:
+            parts.append(self._active_segment)
+        return " ".join(parts).strip()
+
+    def _strip_committed_prefix_locked(self, cleaned: str) -> str:
+        """Remove or reconcile already-committed prefix when the model re-emits cumulative text across turns.
+
+        Handles both exact cumulative extensions ("seg1 seg2") and mid-sentence revisions
+        where Gemini Live STT re-emits from the opening words of the utterance with slightly
+        altered wording later in the sentence (replacing the overlapping committed tail instead
+        of appending a duplicate copy).
+        """
+        if not self._committed_parts or not cleaned:
+            return cleaned
+        norm_new = _normalize_transcript_prefix(cleaned)
+        if not norm_new:
+            return ""
+        new_words = norm_new.split()
+        tokens = cleaned.split()
+
+        # 1. Check exact prefix match against full committed text or last committed segment
+        candidates = [" ".join(self._committed_parts).strip(), self._committed_parts[-1].strip()]
+        for prefix in candidates:
+            if not prefix:
+                continue
+            if cleaned.lower().startswith(prefix.lower()):
+                rem = cleaned[len(prefix) :].strip()
+                return rem if _normalize_transcript_prefix(rem) else ""
+            norm_prefix = _normalize_transcript_prefix(prefix)
+            if not norm_prefix:
+                continue
+            if norm_new == norm_prefix:
+                return ""
+            if norm_new.startswith(norm_prefix + " "):
+                prefix_words = norm_prefix.split()
+                consumed_words: list[str] = []
+                tok_idx = 0
+                while tok_idx < len(tokens) and len(consumed_words) < len(prefix_words):
+                    tok_norm = _normalize_transcript_prefix(tokens[tok_idx])
+                    if tok_norm:
+                        consumed_words.extend(tok_norm.split())
+                    tok_idx += 1
+                if consumed_words == prefix_words:
+                    rem = " ".join(tokens[tok_idx:]).strip()
+                    return rem if _normalize_transcript_prefix(rem) else ""
+
+        # 2. Detect revised cumulative re-emission: if incoming text shares the same opening
+        #    phrase (>= 6 leading words or >= 28 leading chars) as a suffix of _committed_parts
+        #    (most commonly the full committed history or the last segment), drop the superseded
+        #    committed segment(s) so the revised utterance replaces them cleanly without repeating.
+        for start_idx in range(len(self._committed_parts)):
+            tail_text = " ".join(self._committed_parts[start_idx:]).strip()
+            norm_tail = _normalize_transcript_prefix(tail_text)
+            if not norm_tail:
+                continue
+            tail_words = norm_tail.split()
+            common_words = 0
+            for w1, w2 in zip(tail_words, new_words):
+                if w1 == w2:
+                    common_words += 1
+                else:
+                    break
+            common_chars = len(" ".join(tail_words[:common_words])) if common_words else 0
+            if common_words >= 6 or common_chars >= 28:
+                if len(norm_new) >= len(norm_tail) * 0.75:
+                    del self._committed_parts[start_idx:]
+                    return cleaned
+                # Shorter truncated re-emission of already-committed text — drop it
+                return ""
+
+        return cleaned
+
+    def _merge_active_segment_locked(self, incoming: str) -> None:
+        cleaned = self._strip_committed_prefix_locked(incoming)
+        if not cleaned:
+            return
+        prev = self._active_segment
+        if not prev:
+            self._active_segment = cleaned
+            return
+        norm_prev = _normalize_transcript_prefix(prev)
+        norm_new = _normalize_transcript_prefix(cleaned)
+        if not norm_new:
+            return
+        if not norm_prev:
+            self._active_segment = cleaned
+            return
+        if norm_new == norm_prev:
+            self._active_segment = cleaned
+            return
+        if (len(norm_prev) >= 3 and norm_new.startswith(norm_prev)) or norm_new.startswith(norm_prev + " "):
+            self._active_segment = cleaned
+            return
+        if (len(norm_new) >= 3 and norm_prev.startswith(norm_new)) or norm_prev.startswith(norm_new + " "):
+            return
+        cp = _common_prefix_len(norm_prev, norm_new)
+        min_len = min(len(norm_prev), len(norm_new))
+        if cp >= 12 or (min_len >= 6 and cp >= 0.60 * min_len):
+            self._active_segment = cleaned
+            return
+        self._active_segment = f"{prev} {cleaned}".strip()
+
+    def _commit_active_segment_locked(self) -> None:
+        seg = self._active_segment.strip()
+        self._active_segment = ""
+        if not seg:
+            return
+        if not self._committed_parts:
+            self._committed_parts.append(seg)
+            return
+        rem = self._strip_committed_prefix_locked(seg)
+        if rem:
+            self._committed_parts.append(rem)
+
+    def _emit_interim(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._bytes_sent_at_last_rx = max(self._bytes_sent_at_last_rx, self._bytes_sent)
+            if self._continuous and self._committed_parts:
+                accumulated = " ".join(self._committed_parts).strip()
+                stripped = self._strip_committed_prefix_locked(cleaned)
+                if stripped != cleaned:
+                    preview = cleaned if stripped else accumulated
+                elif accumulated:
+                    preview = f"{accumulated} {cleaned}".strip()
+                else:
+                    preview = cleaned
+            else:
+                preview = cleaned
+            if preview == self._last_interim:
+                return
+            self._last_interim = preview
+            cb = self._on_interim
+        if cb is not None:
+            try:
+                cb(preview)
+            except Exception:
+                pass
+
+    def _record_final_segment(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        emit_preview = ""
+        cb: Optional[Callable[[str], None]] = None
+        with self._lock:
+            self._bytes_sent_at_last_rx = max(self._bytes_sent_at_last_rx, self._bytes_sent)
+            self._merge_active_segment_locked(cleaned)
+            if self._continuous:
+                accumulated = self._combined_text_locked()
+                if accumulated and accumulated != self._last_interim:
+                    self._last_interim = accumulated
+                    emit_preview = accumulated
+                    cb = self._on_interim
+        if cb is not None and emit_preview:
+            try:
+                cb(emit_preview)
+            except Exception:
+                pass
+
+    async def _connect_and_setup(self, key: str) -> tuple[Any, Any]:
+        url = f"{GEMINI_LIVE_WS_URL}?key={key}"
+        t_start = time.perf_counter()
+        ws, cm = await _open_ws_connection(self._ws_connector, url)
+        try:
+            setup_payload = {
+                "setup": {
+                    "model": GEMINI_TRANSCRIBE_LIVE_MODEL,
+                    "generationConfig": {"responseModalities": ["TEXT"]},
+                    "inputAudioTranscription": {
+                        "languageCodes": ["en-US"],
+                        "customVocabulary": list(self._vocabulary),
+                        "mode": "SMART",
+                    },
+                }
+            }
+            await ws.send(json.dumps(setup_payload))
+            deadline = time.monotonic() + 5.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for setupComplete")
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                msg = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else {}
+                if not isinstance(msg, dict):
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(f"Setup error: {msg['error']}")
+                if "setupComplete" in msg:
+                    setup_ms = (time.perf_counter() - t_start) * 1000.0
+                    with self._lock:
+                        self._setup_ms = setup_ms
+                        self._ready = True
+                    return ws, cm
+        except Exception:
+            await _close_ws_connection(ws, cm)
+            raise
+
+    async def _send_loop(self, ws: Any, wake: asyncio.Event) -> bool:
+        """Stream queued PCM16 chunks and finally ``audioStreamEnd``; return whether any audio was sent."""
+        mime = f"audio/pcm;rate={self._sample_rate}"
+        while True:
+            with self._lock:
+                if self._cancelled or self._failed:
+                    return False
+                chunk = self._pcm_queue.popleft() if self._pcm_queue else None
+                finishing = self._finish_requested
+                sent_so_far = self._bytes_sent
+
+            if chunk is not None:
+                payload = {
+                    "realtimeInput": {
+                        "audio": {
+                            "mimeType": mime,
+                            "data": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    }
+                }
+                await ws.send(json.dumps(payload))
+                with self._lock:
+                    self._bytes_sent += len(chunk)
+                continue
+
+            if finishing:
+                if sent_so_far > 0:
+                    with self._lock:
+                        self._audio_stream_end_sent = True
+                    await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                    return True
+                return False
+
+            wake.clear()
+            with self._lock:
+                should_wait = (
+                    not self._pcm_queue
+                    and not self._finish_requested
+                    and not self._cancelled
+                    and not self._failed
+                )
+            if should_wait:
+                await wake.wait()
+
+    async def _recv_loop(self, ws: Any, active_key: str) -> None:
+        while True:
+            with self._lock:
+                if self._cancelled:
+                    return
+            try:
+                raw = await ws.recv()
+            except Exception as exc:
+                name = type(exc).__name__
+                with self._lock:
+                    done = (
+                        self._generation_complete
+                        or self._cancelled
+                        or (self._continuous and self._audio_stream_end_sent)
+                    )
+                if "ConnectionClosedOK" in name:
+                    if done:
+                        return
+                    logger.warning("[STT-Live] WebSocket closed before stream end; triggering fallback.")
+                    with self._lock:
+                        self._failed = True
+                    self._wake_async_loop()
+                    return
+                if done:
+                    return
+                if self._on_key_failure is not None:
+                    try:
+                        self._on_key_failure(active_key, str(exc))
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._failed = True
+                self._wake_async_loop()
+                raise
+
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8", errors="replace")
+            if not isinstance(raw, str):
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "error" in msg:
+                if self._on_key_failure is not None:
+                    try:
+                        self._on_key_failure(active_key, str(msg.get("error")))
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._failed = True
+                self._wake_async_loop()
+                return
+
+            sc = msg.get("serverContent")
+            if not isinstance(sc, dict):
+                continue
+            interim = sc.get("interimInputTranscription")
+            if isinstance(interim, dict):
+                self._emit_interim(str(interim.get("text") or ""))
+
+            final_tr = sc.get("inputTranscription")
+            if isinstance(final_tr, dict):
+                self._record_final_segment(str(final_tr.get("text") or ""))
+
+            if sc.get("generationComplete") or sc.get("turnComplete"):
+                with self._lock:
+                    self._commit_active_segment_locked()
+                    end_sent = self._audio_stream_end_sent
+                    continuous = self._continuous
+                    if not continuous or end_sent:
+                        self._generation_complete = True
+                if not continuous or end_sent:
+                    return
+
+    async def _run_async(self, loop: asyncio.AbstractEventLoop) -> None:
+        wake = asyncio.Event()
+        with self._lock:
+            self._async_wake = wake
+            if self._cancelled:
+                return
+
+        ws = None
+        cm = None
+        active_key: Optional[str] = None
+        last_exc: Optional[BaseException] = None
+
+        for key in self._api_keys:
+            with self._lock:
+                if self._cancelled:
+                    return
+            try:
+                ws, cm = await self._connect_and_setup(key)
+                active_key = key
+                if self._on_key_success is not None:
+                    try:
+                        self._on_key_success(key)
+                    except Exception:
+                        pass
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("[STT-Live] Connect/setup failed (%s): %s", type(exc).__name__, exc)
+                if self._on_key_failure is not None:
+                    try:
+                        self._on_key_failure(key, str(exc))
+                    except Exception:
+                        pass
+
+        if ws is None or active_key is None:
+            with self._lock:
+                self._failed = True
+                self._ready = False
+            if last_exc is not None:
+                logger.warning("[STT-Live] All live STT keys failed; falling back.")
+            return
+
+        try:
+            with self._lock:
+                if self._cancelled:
+                    return
+            send_task = asyncio.create_task(self._send_loop(ws, wake))
+            recv_task = asyncio.create_task(self._recv_loop(ws, active_key))
+            try:
+                sent_audio = await send_task
+                if sent_audio:
+                    await recv_task
+                else:
+                    recv_task.cancel()
+                    await asyncio.gather(recv_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                send_task.cancel()
+                recv_task.cancel()
+                await asyncio.gather(send_task, recv_task, return_exceptions=True)
+                raise
+            except Exception as exc:
+                logger.warning("[STT-Live] Streaming error: %s", exc)
+                if self._on_key_failure is not None:
+                    try:
+                        self._on_key_failure(active_key, str(exc))
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._failed = True
+                send_task.cancel()
+                recv_task.cancel()
+                await asyncio.gather(send_task, recv_task, return_exceptions=True)
+        finally:
+            with self._lock:
+                self._ready = False
+            await _close_ws_connection(ws, cm)
+
+
 class WinSTT:
-    """Stateless, zero-idle-RAM speech transcriber."""
+    """Stateless, zero-idle-RAM speech transcriber with live streaming support."""
 
     def __init__(self, backend: Optional[str] = None) -> None:
         self.backend = (backend or os.environ.get("GIDEON_STT_BACKEND") or "auto").strip().lower()
         self._http: Optional[httpx.Client] = None
+        self._live_key_lock = threading.Lock()
+        self._live_key_index = 0
+        self._live_key_cooldowns: dict[str, float] = {}
 
     def close(self) -> None:
         if self._http is not None:
@@ -177,12 +1102,142 @@ class WinSTT:
                 pass
             self._http = None
 
-    def active_backend(self) -> str:
+    def _batch_backend(self) -> str:
         if self.backend in {"groq", "whispercpp"}:
             return self.backend
         if os.environ.get("GROQ_API_KEY", "").strip():
             return "groq"
         return "whispercpp"
+
+    def active_backend(self) -> str:
+        if self.backend == "live":
+            return "live"
+        return self._batch_backend()
+
+    def live_streaming_enabled(self) -> bool:
+        if self.backend not in {"auto", "live"}:
+            return False
+        raw = os.environ.get("GIDEON_LIVE_STT_ENABLED", "").strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            return False
+        return bool(select_live_stt_keys(_load_gemini_api_keys()))
+
+    def _record_live_key_failure(self, key: str, reason: str = "") -> None:
+        with self._live_key_lock:
+            self._live_key_cooldowns[key] = time.monotonic() + _LIVE_KEY_COOLDOWN_S
+
+    def _record_live_key_success(self, key: str) -> None:
+        with self._live_key_lock:
+            self._live_key_cooldowns.pop(key, None)
+
+    def _next_live_keys(self) -> tuple[str, ...]:
+        pool = select_live_stt_keys(_load_gemini_api_keys())
+        if not pool:
+            return ()
+        now = time.monotonic()
+        with self._live_key_lock:
+            usable = [k for k in pool if self._live_key_cooldowns.get(k, 0.0) <= now]
+            if not usable:
+                return ()
+            start = self._live_key_index % len(usable)
+            rotated = tuple(usable[(start + i) % len(usable)] for i in range(len(usable)))
+            self._live_key_index = (start + 1) % len(usable)
+            return rotated
+
+    def create_live_session(
+        self,
+        on_interim: Optional[Callable[[str], None]] = None,
+        sample_rate: int = 16000,
+        *,
+        continuous: bool = False,
+    ) -> Optional[GeminiTranscribeLiveSession]:
+        if not self.live_streaming_enabled():
+            return None
+        keys = self._next_live_keys()
+        if not keys:
+            logger.warning("[STT-Live] All live STT keys are cooling down; using fallback STT.")
+            return None
+        vocab = build_live_stt_vocabulary()
+        return GeminiTranscribeLiveSession(
+            api_keys=keys,
+            vocabulary=vocab,
+            on_interim=on_interim,
+            sample_rate=sample_rate,
+            on_key_failure=self._record_live_key_failure,
+            on_key_success=self._record_live_key_success,
+            continuous=continuous,
+        )
+
+    def _live_transcript_looks_truncated(
+        self,
+        live_session: GeminiTranscribeLiveSession,
+        live_text: str,
+        fallback_pcm: bytes,
+        *,
+        sample_rate: int,
+        channels: int,
+    ) -> bool:
+        if not fallback_pcm:
+            return False
+        bytes_per_sec = max(1, int(sample_rate) * max(1, int(channels)) * 2)
+        pcm_len = len(fallback_pcm) & ~1
+        pcm_dur_s = pcm_len / float(bytes_per_sec)
+        sent_bytes = int(live_session.bytes_sent or 0)
+        if pcm_dur_s >= 2.0 and sent_bytes < max(0, pcm_len - int(bytes_per_sec * 1.5)):
+            logger.warning(
+                "[STT-Live] Sent audio shorter than captured buffer (%.2fs vs %.2fs); falling back",
+                sent_bytes / float(bytes_per_sec),
+                pcm_dur_s,
+            )
+            return True
+        last_rx_bytes = int(getattr(live_session, "bytes_sent_at_last_rx", 0) or 0)
+        if last_rx_bytes > 0 and (pcm_len - last_rx_bytes) > int(bytes_per_sec * 2.5):
+            tail_speech_s = active_speech_seconds(
+                fallback_pcm[last_rx_bytes:pcm_len],
+                sample_rate=sample_rate,
+                channels=channels,
+            )
+            if tail_speech_s >= 2.0:
+                logger.warning(
+                    "[STT-Live] %.2fs active speech after last live transcript update; falling back",
+                    tail_speech_s,
+                )
+                return True
+        if pcm_dur_s >= 8.0:
+            active_s = active_speech_seconds(fallback_pcm[:pcm_len], sample_rate=sample_rate, channels=channels)
+            word_count = len(live_text.split())
+            if active_s >= 8.0 and word_count < max(3, int(active_s * 0.4)):
+                logger.warning(
+                    "[STT-Live] Suspiciously short transcript (%d words for %.2fs active speech); falling back",
+                    word_count,
+                    active_s,
+                )
+                return True
+        return False
+
+    def transcribe_with_live_fallback(
+        self,
+        live_session: Optional[GeminiTranscribeLiveSession],
+        fallback_pcm: bytes,
+        *,
+        sample_rate: int = 16000,
+        channels: int = 1,
+    ) -> tuple[str, str]:
+        if live_session is not None:
+            wait_s = 3.5 if getattr(live_session, "_continuous", False) else 2.5
+            live_text = live_session.finish(timeout_s=wait_s)
+            if live_text and not is_hallucination(live_text):
+                if not self._live_transcript_looks_truncated(
+                    live_session,
+                    live_text,
+                    fallback_pcm,
+                    sample_rate=sample_rate,
+                    channels=channels,
+                ):
+                    return live_text.strip(), "gemini_transcribe_live"
+        fallback_text = self.transcribe_pcm(fallback_pcm, sample_rate=sample_rate, channels=channels)
+        fallback_backend = self._batch_backend() if self.backend == "live" else self.active_backend()
+        return fallback_text, fallback_backend
 
     def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1) -> str:
         """Pre-filter pure silence, trim dead air padding, and transcribe PCM16 audio."""
@@ -193,13 +1248,37 @@ class WinSTT:
             logger.info("[STT] Dropped pure-silence clip before upload (peak=%.5f, rms=%.5f)", peak, rms)
             return ""
         trimmed = trim_pcm16_silence(pcm_bytes, sample_rate=sample_rate, channels=channels)
-        wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate, channels=channels)
-        return self.transcribe_wav_bytes(wav_bytes) or ""
+        bytes_per_sec = max(1, sample_rate * max(1, channels) * 2)
+        raw_s = (len(pcm_bytes) & ~1) / bytes_per_sec
+        trimmed_s = len(trimmed) / bytes_per_sec
+        if (raw_s - trimmed_s) > 0.5:
+            logger.info("[STT] Trimmed audio %.2fs -> %.2fs", raw_s, trimmed_s)
+        chunks = split_pcm16_chunks(
+            trimmed,
+            sample_rate=sample_rate,
+            channels=channels,
+            max_chunk_s=120.0,
+        )
+        if len(chunks) <= 1:
+            wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate, channels=channels)
+            return self.transcribe_wav_bytes(wav_bytes) or ""
+
+        logger.info("[STT] Chunking %.2fs audio into %d <=120s segments", trimmed_s, len(chunks))
+        parts: list[str] = []
+        for chunk in chunks:
+            c_peak, c_rms = pcm16_peak_and_rms(chunk)
+            if c_peak < SILENCE_PEAK_THRESHOLD or c_rms < SILENCE_RMS_THRESHOLD:
+                continue
+            wav_bytes = pcm16_to_wav_bytes(chunk, sample_rate=sample_rate, channels=channels)
+            seg = self.transcribe_wav_bytes(wav_bytes)
+            if seg:
+                parts.append(seg)
+        return " ".join(parts).strip()
 
     def transcribe_wav_bytes(self, wav_bytes: bytes) -> Optional[str]:
         if not wav_bytes or len(wav_bytes) < 1024:
             return None
-        mode = self.active_backend()
+        mode = self._batch_backend()
         text: Optional[str] = None
         if mode == "groq":
             text = self._transcribe_groq(wav_bytes)
@@ -218,7 +1297,7 @@ class WinSTT:
         path = Path(wav_path)
         if not path.is_file():
             return None
-        mode = self.active_backend()
+        mode = self._batch_backend()
         if mode == "groq":
             return self.transcribe_wav_bytes(path.read_bytes())
         text = self._run_whispercpp_file(path)
@@ -232,7 +1311,7 @@ class WinSTT:
         if not key:
             return None
         if self._http is None or self._http.is_closed:
-            self._http = httpx.Client(timeout=15.0)
+            self._http = httpx.Client(timeout=30.0)
         try:
             resp = self._http.post(
                 "https://api.groq.com/openai/v1/audio/transcriptions",

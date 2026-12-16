@@ -34,6 +34,13 @@ _LOCAL_PLAY_LITERALS = frozenset({
     "put on some music",
     "put on something",
     "play music",
+    "play something locally",
+    "play local music",
+    "play my music",
+    "shuffle music",
+    "shuffle my library",
+    "shuffle local music",
+    "play random music",
 })
 
 _TRANSPORT_LITERALS: dict[str, dict[str, str]] = {
@@ -79,6 +86,31 @@ _LOOP_PLAYLIST_RE = re.compile(
 )
 _LOOP_OFF_RE = re.compile(
     r"^(?:stop\s+(?:looping|repeating)|(?:turn\s+off|disable)\s+(?:loop|repeat|looping|repeating)|turn\s+(?:loop|repeat)\s+off|(?:loop|repeat)\s+off|unloop)$",
+    re.I,
+)
+
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:please\s+)?pause(?:\s+(?:the\s+)?(?:music|playback|song|track|audio))?$",
+    re.I,
+)
+_MEDIA_RESUME_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:resume|unpause)(?:\s+(?:the\s+)?(?:music|playback|song|track|audio))?|continue\s+(?:the\s+)?(?:music|playback|song|track)|keep\s+playing(?:\s+(?:the\s+)?(?:music|song|track))?)$",
+    re.I,
+)
+_MEDIA_TOGGLE_RE = re.compile(
+    r"^(?:please\s+)?(?:toggle(?:\s+(?:the\s+)?(?:music|playback|pause|play\s*[/-]?\s*pause))?|play\s*[/-]?\s*pause(?:\s+(?:the\s+)?(?:music|playback))?)$",
+    re.I,
+)
+_MEDIA_STOP_RE = re.compile(
+    r"^(?:please\s+)?(?:stop\s+(?:the\s+)?(?:music|playback|playing(?:\s+music)?|song|track|audio|mpv)|turn\s+off\s+(?:the\s+)?(?:music|playback|audio|player)|turn\s+(?:the\s+)?(?:music|playback|audio|player)\s+off|shut\s+off\s+(?:the\s+)?(?:music|playback|audio|player)|music\s+off)$",
+    re.I,
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"^(?:please\s+)?(?:skip(?:\s+(?:this|the))?(?:\s+(?:song|track|one))?|next\s+(?:song|track)|play\s+(?:the\s+)?next\s+(?:song|track))$",
+    re.I,
+)
+_MEDIA_PREV_RE = re.compile(
+    r"^(?:please\s+)?(?:prev(?:ious)?\s+(?:song|track)|play\s+(?:the\s+)?(?:previous|last)\s+(?:song|track)|(?:go\s+)?back\s+(?:a\s+)?(?:song|track))$",
     re.I,
 )
 
@@ -148,4 +180,24 @@ def parse_fast_loop_control(text: str) -> Optional[dict[str, Any]]:
         return {"action": "loop_playlist", "enabled": True}
     if _LOOP_TRACK_RE.match(norm):
         return {"action": "loop_track", "enabled": True}
+    return None
+
+
+def parse_fast_media_control(text: str) -> Optional[dict[str, Any]]:
+    """Deterministically parse crisp imperative media transport commands."""
+    norm = _POLITE_TRAIL_RE.sub("", normalize_literal(text)).strip()
+    if not norm:
+        return None
+    if _MEDIA_PAUSE_RE.match(norm):
+        return {"action": "pause"}
+    if _MEDIA_RESUME_RE.match(norm):
+        return {"action": "resume"}
+    if _MEDIA_TOGGLE_RE.match(norm):
+        return {"action": "toggle"}
+    if _MEDIA_STOP_RE.match(norm):
+        return {"action": "stop"}
+    if _MEDIA_NEXT_RE.match(norm):
+        return {"action": "next"}
+    if _MEDIA_PREV_RE.match(norm):
+        return {"action": "previous"}
     return None

@@ -25,6 +25,7 @@ import time
 from typing import Any, Callable, Optional
 import uuid
 
+import local_files_win
 import win_tools
 
 LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
@@ -158,24 +159,7 @@ def _is_ignored_search_path(path: Path) -> bool:
 
 def validate_transfer_file(path: Path) -> tuple[bool, str]:
     """Validate that *path* is an existing, non-empty, completed local file."""
-    try:
-        if not path.exists():
-            return False, f"File does not exist: {path.name}"
-        if path.is_dir():
-            return False, f"'{path.name}' is a folder, not a file."
-        if not path.is_file():
-            return False, f"'{path.name}' is not a regular file."
-        name_cf = path.name.casefold()
-        if name_cf in _IGNORED_FILENAMES or path.name.startswith("~$"):
-            return False, f"'{path.name}' is a temporary/system file."
-        if path.suffix.lower() in PARTIAL_DOWNLOAD_SUFFIXES:
-            return False, f"'{path.name}' appears to be an incomplete download ({path.suffix})."
-        st = path.stat()
-        if st.st_size <= 0:
-            return False, f"'{path.name}' is empty (0 bytes)."
-        return True, ""
-    except OSError as exc:
-        return False, f"Cannot access '{path.name}': {exc}"
+    return local_files_win.validate_local_file(path)
 
 
 def _file_meta(path: Path) -> dict[str, Any]:
@@ -307,6 +291,7 @@ def resolve_file_for_phone(
         ok, err = validate_transfer_file(shot_path)
         if not ok:
             return {"ok": False, "status": "error", "error": err}
+        local_files_win.get_session_context().record_selected_file(shot_path, source="new_screenshot")
         meta = _file_meta(shot_path)
         return {
             "ok": True,
@@ -323,7 +308,9 @@ def resolve_file_for_phone(
             ok, err = validate_transfer_file(explicit)
             if not ok:
                 return {"ok": False, "status": "invalid", "error": err}
-            meta = _file_meta(explicit.resolve())
+            resolved_path = explicit.resolve()
+            local_files_win.get_session_context().record_selected_file(resolved_path, source="explicit_path")
+            meta = _file_meta(resolved_path)
             return {
                 "ok": True,
                 "status": "resolved",
@@ -342,6 +329,7 @@ def resolve_file_for_phone(
         candidates.sort(key=lambda item: item[1], reverse=True)
         if candidates:
             best = candidates[0][0]
+            local_files_win.get_session_context().record_selected_file(best, source="latest_screenshot")
             meta = _file_meta(best)
             return {
                 "ok": True,
@@ -358,6 +346,7 @@ def resolve_file_for_phone(
                     continue
                 ok, _ = validate_transfer_file(p)
                 if ok:
+                    local_files_win.get_session_context().record_selected_file(p, source="latest_screenshot")
                     meta = _file_meta(p)
                     return {
                         "ok": True,
@@ -368,111 +357,38 @@ def resolve_file_for_phone(
                     }
         return {"ok": False, "status": "not_found", "error": "No recent screenshot found."}
 
-    # 4. Latest download shortcut (with optional file-type filter like "latest pdf")
-    if kind_norm == "download" or (kind_norm == "auto" and q_raw and _LATEST_DOWNLOAD_RE.search(q_raw)):
-        dl_dir = downloads_dir if downloads_dir is not None else _default_downloads_dir()
-        ext_filter = _exts_from_query(q_raw)
-        candidates = _scan_dir_files(dl_dir, allowed_exts=ext_filter)
-        if candidates:
-            best = candidates[0][0]
-            meta = _file_meta(best)
-            return {
-                "ok": True,
-                "status": "resolved",
-                "resolution": "latest_download",
-                "volatile_capture": False,
-                **meta,
-            }
-        label = "PDF" if ext_filter == frozenset({".pdf"}) else "file"
-        return {"ok": False, "status": "not_found", "error": f"No completed recent {label} found in Downloads."}
+    # 4. Delegate download-scoped and general/pronoun queries to shared local_files_win resolver
+    #    (Never drop a business/supplier query like "latest SRJ quotation" to grab an unrelated PDF.)
+    dl_dir = downloads_dir if downloads_dir is not None else local_files_win.get_known_folder("downloads")
+    effective_folder = "downloads" if kind_norm == "download" else ""
+    effective_query = q_raw if q_raw else ("latest download" if kind_norm == "download" else "")
 
-    # 5. General filename / Everything query
-    q_clean = _clean_search_query(q_raw)
-    if not q_clean:
-        return {"ok": False, "status": "invalid", "error": "Missing file name to search for."}
-
-    seen_keys: set[str] = set()
-    valid_paths: list[Path] = []
-
-    def _add_candidate(p: Path) -> None:
-        if _is_ignored_search_path(p):
-            return
-        ok, _ = validate_transfer_file(p)
-        if not ok:
-            return
-        key = _norm_path_key(p)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            valid_paths.append(p)
-
-    # Check common user folders first for direct/fast matches (also works when Everything isn't running)
-    dl_dir = downloads_dir if downloads_dir is not None else _default_downloads_dir()
-    quick_dirs = [dl_dir, Path.home() / "Desktop", Path.home() / "Documents"]
-    if screenshot_dirs:
-        quick_dirs.extend(screenshot_dirs)
-    else:
-        quick_dirs.extend(_default_screenshot_dirs())
-
-    q_tokens = [tok for tok in re.split(r"[\s_\-.]+", q_clean.casefold()) if tok]
-    for qdir in quick_dirs:
-        for p, _, _ in _scan_dir_files(qdir):
-            name_cf = p.name.casefold()
-            if q_clean.casefold() in name_cf or (q_tokens and all(tok in name_cf for tok in q_tokens)):
-                _add_candidate(p)
-
-    ev_res = win_tools.everything_search(q_clean, limit=max(12, limit * 3), sort="date_modified_desc")
-    if ev_res.get("ok"):
-        for item in ev_res.get("results") or []:
-            raw_p = str(item.get("path") or "").strip()
-            if raw_p:
-                _add_candidate(Path(raw_p))
-
-    if not valid_paths:
-        if not ev_res.get("ok") and ev_res.get("error"):
-            return {
-                "ok": False,
-                "status": "not_found",
-                "error": f"No file matching '{q_clean}' found in your folders ({ev_res['error']}).",
-            }
-        return {"ok": False, "status": "not_found", "error": f"No matching non-empty file found for '{q_clean}'."}
-
-    scored: list[tuple[int, float, Path]] = []
-    for p in valid_paths:
-        try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        scored.append((_rank_match_tier(p, q_clean), float(mtime), p))
-    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
-
-    if len(scored) == 1:
-        best = scored[0][2]
-        return {
-            "ok": True,
-            "status": "resolved",
-            "resolution": "search_match",
-            "volatile_capture": _is_in_captures_dir(best),
-            **_file_meta(best),
+    resolved = local_files_win.resolve_local_file(
+        effective_query,
+        folder=effective_folder,
+        limit=limit,
+        allow_ambiguous=True,
+        downloads_dir=dl_dir,
+        screenshot_dirs=screenshot_dirs if screenshot_dirs is not None else _default_screenshot_dirs(),
+    )
+    if not resolved.get("ok"):
+        out_err: dict[str, Any] = {
+            "ok": False,
+            "status": str(resolved.get("status") or "not_found"),
+            "error": str(resolved.get("error") or f"No matching non-empty file found for '{q_raw}'."),
         }
+        if resolved.get("candidates"):
+            out_err["candidates"] = resolved["candidates"]
+        return out_err
 
-    top_tier, _, top_path = scored[0]
-    second_tier, _, _ = scored[1]
-    if top_tier > second_tier or _LATEST_MODIFIER_RE.search(q_raw):
-        return {
-            "ok": True,
-            "status": "resolved",
-            "resolution": "search_match",
-            "volatile_capture": _is_in_captures_dir(top_path),
-            **_file_meta(top_path),
-        }
-
-    # Same relevance tier and no "latest" modifier -> ask user to disambiguate cleanly
-    top_candidates = [_file_meta(row[2]) for row in scored[: max(2, min(5, int(limit)))]]
+    best_path = Path(str(resolved["path"]))
+    meta = _file_meta(best_path)
     return {
-        "ok": False,
-        "status": "ambiguous",
-        "error": f"Found {len(top_candidates)} matching files for '{q_clean}'; please clarify which one to send.",
-        "candidates": top_candidates,
+        "ok": True,
+        "status": "resolved",
+        "resolution": str(resolved.get("resolution") or "search_match"),
+        "volatile_capture": _is_in_captures_dir(best_path),
+        **meta,
     }
 
 
@@ -889,6 +805,8 @@ class PhoneTransferManager:
             "error": None,
         }
         self._record_job(job)
+        if src_path.exists():
+            local_files_win.get_session_context().record_sent_file(src_path, source="phone_transfer")
 
         if background:
             worker = threading.Thread(

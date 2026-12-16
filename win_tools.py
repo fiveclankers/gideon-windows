@@ -25,9 +25,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 BRAIN_DIR = Path(
     os.environ.get(
@@ -40,6 +42,12 @@ CAPTURES_DIR = (
     / "gideon-win"
     / "captures"
 )
+DEFAULT_BOOKMARKS_PATH = (
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    / "gideon-win"
+    / "bookmarks.json"
+)
+_BOOKMARKS_LOCK = threading.Lock()
 
 APP_MAP: dict[str, str] = {
     "obsidian": "obsidian://open?vault=Obsidian%20Vault",
@@ -124,22 +132,99 @@ _PROTECTED_WINDOW_CLASSES = frozenset({
 _PROTECTED_WINDOW_CLASSES_CF = frozenset(c.casefold() for c in _PROTECTED_WINDOW_CLASSES)
 
 _WINDOW_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
+    "browser": (
+        "ego.exe",
+        "ego-lite.exe",
+        "ego-browser.exe",
+        "ego",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "zen.exe",
+        "arc.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "helium.exe",
+        "chromium.exe",
+    ),
+    "web browser": (
+        "ego.exe",
+        "ego-lite.exe",
+        "ego-browser.exe",
+        "ego",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "zen.exe",
+        "arc.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "helium.exe",
+        "chromium.exe",
+    ),
+    "web": (
+        "ego.exe",
+        "ego-lite.exe",
+        "ego-browser.exe",
+        "ego",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "zen.exe",
+        "arc.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "helium.exe",
+        "chromium.exe",
+    ),
+    "terminal": (
+        "windowsterminal.exe",
+        "wt.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "wezterm-gui.exe",
+        "windows terminal",
+    ),
+    "shell": (
+        "windowsterminal.exe",
+        "wt.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "wezterm-gui.exe",
+        "windows terminal",
+    ),
+    "console": (
+        "windowsterminal.exe",
+        "wt.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "wezterm-gui.exe",
+        "windows terminal",
+    ),
+    "editor": ("t3 code", "t3 code (nightly).exe", "code.exe", "cursor.exe"),
+    "ide": ("t3 code", "t3 code (nightly).exe", "code.exe", "cursor.exe"),
     "vs code": ("visual studio code", "code.exe"),
     "vscode": ("visual studio code", "code.exe"),
     "visual studio code": ("visual studio code", "code.exe"),
-    "ego": ("ego", "ego.exe", "ego-browser.exe", "ego-lite"),
-    "ego browser": ("ego", "ego.exe", "ego-browser.exe", "ego-lite"),
+    "ego": ("ego.exe", "ego-lite.exe", "ego-browser.exe", "ego"),
+    "ego browser": ("ego.exe", "ego-lite.exe", "ego-browser.exe", "ego"),
     "t3": ("t3 code", "t3 code (nightly).exe"),
     "t3 code": ("t3 code", "t3 code (nightly).exe"),
     "chrome": ("google chrome", "chrome.exe"),
     "google chrome": ("google chrome", "chrome.exe"),
     "edge": ("microsoft edge", "msedge.exe"),
     "microsoft edge": ("microsoft edge", "msedge.exe"),
-    "terminal": ("windows terminal", "windowsterminal.exe"),
     "windows terminal": ("windows terminal", "windowsterminal.exe"),
     "explorer": ("file explorer", "explorer.exe"),
     "file explorer": ("file explorer", "explorer.exe"),
-    "notepad": ("notepad", "notepad.exe"),
+    "notepad": ("notepad.exe", "notepad"),
+    "notes": ("notepad.exe", "notepad"),
     "discord": ("discord", "discord.exe"),
     "spotify": ("spotify", "spotify.exe"),
     "obsidian": ("obsidian", "obsidian.exe"),
@@ -514,6 +599,15 @@ def _read_window_identity(user32: Any, kernel32: Any, hwnd: int) -> tuple[str, s
     return title, proc_name, pid_val, cls_name
 
 
+def get_foreground_hwnd() -> int:
+    """Return the current Win32 foreground window handle (0 on failure)."""
+    try:
+        user32, _kernel32 = _win32()
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
 def get_active_window_info() -> dict[str, Any]:
     """Return foreground window title, executable name, PID, and fullscreen flag."""
     try:
@@ -594,6 +688,10 @@ def _enum_top_windows(
     return windows
 
 
+def _compact_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").casefold())
+
+
 def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional[dict[str, Any]]:
     cleaned = " ".join(str(target or "").split()).strip()
     cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
@@ -602,7 +700,7 @@ def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional
         return None
 
     q = cleaned.casefold()
-    q_compact = q.replace(" ", "")
+    q_compact = _compact_alnum(q)
     q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if tok]
     aliases = _WINDOW_TARGET_ALIASES.get(q, ())
 
@@ -613,21 +711,28 @@ def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional
         proc_cf = str(win.get("process") or "").casefold()
         proc_stem = Path(proc_cf).stem if proc_cf else ""
         cls_cf = str(win.get("class") or "").casefold()
+        title_alnum = _compact_alnum(title_cf)
+        proc_alnum = _compact_alnum(proc_stem)
+        haystack_tokens = re.sub(r"[^a-z0-9]+", " ", f"{title_cf} {proc_cf} {cls_cf}")
 
         score = 0
         if q in {title_cf, proc_cf, proc_stem, cls_cf}:
             score = 500
-        elif aliases and any(
-            al == proc_cf or al == proc_stem or al in title_cf or al in proc_cf
-            for al in aliases
-        ):
-            score = 400
-        elif q in title_cf or q in proc_cf or q in cls_cf:
-            score = 300
-        elif q_tokens and all(tok in f"{title_cf} {proc_cf} {cls_cf}" for tok in q_tokens):
-            score = 200
-        elif len(q_compact) >= 4 and q_compact in title_cf.replace(" ", ""):
-            score = 100
+        elif len(q_compact) >= 3 and q_compact in {title_alnum, proc_alnum}:
+            score = 480
+        elif aliases:
+            for idx, al in enumerate(aliases):
+                if al == proc_cf or al == proc_stem or al in title_cf or al in proc_cf:
+                    score = max(score, 450 - idx)
+                    break
+
+        if score == 0:
+            if q in title_cf or q in proc_cf or q in cls_cf:
+                score = 300
+            elif q_tokens and all(tok in haystack_tokens for tok in q_tokens):
+                score = 200
+            elif len(q_compact) >= 4 and (q_compact in title_alnum or q_compact in proc_alnum):
+                score = 150
 
         if score > best_score:
             best_score = score
@@ -706,13 +811,24 @@ def window_control(action: str, target: str = "") -> dict[str, Any]:
                     }
                 chosen = candidates[0]
 
-            _focus_hwnd(user32, int(chosen["hwnd"]))
+            target_hwnd = int(chosen["hwnd"])
+            _focus_hwnd(user32, target_hwnd)
+            fg_after = int(user32.GetForegroundWindow() or 0)
+            if fg_after != target_hwnd:
+                for _ in range(5):
+                    time.sleep(0.01)
+                    fg_after = int(user32.GetForegroundWindow() or 0)
+                    if fg_after == target_hwnd:
+                        break
             return {
                 "ok": True,
                 "action": "switch",
-                "hwnd": int(chosen["hwnd"]),
+                "hwnd": target_hwnd,
                 "title": chosen["title"],
                 "process": chosen["process"],
+                "verified_foreground": fg_after == target_hwnd,
+                "foreground_hwnd": fg_after,
+                "silent": True,
             }
 
         # minimize / maximize / restore / close
@@ -759,6 +875,7 @@ def window_control(action: str, target: str = "") -> dict[str, Any]:
             "hwnd": hwnd,
             "title": title,
             "process": proc_name,
+            "silent": True,
         }
     except Exception as exc:
         return {"ok": False, "action": act, "error": str(exc)}
@@ -881,8 +998,14 @@ def _make_keyboard_input(vk: int, *, keyup: bool = False) -> _INPUT:
     return inp
 
 
-def paste_text(text: str, *, settle_s: float = 0.04, trailing_space: bool = False) -> dict[str, Any]:
-    """Copy text to the clipboard, clear held modifier keys, and send Ctrl+V via SendInput."""
+def paste_text(
+    text: str,
+    *,
+    settle_s: float = 0.04,
+    trailing_space: bool = False,
+    expected_hwnd: Optional[int] = None,
+) -> dict[str, Any]:
+    """Copy text to the clipboard, verify focus if expected_hwnd is set, and send Ctrl+V."""
     payload = text if isinstance(text, str) else str(text or "")
     if not payload:
         return {"ok": False, "error": "Empty text", "chars": 0}
@@ -898,6 +1021,21 @@ def paste_text(text: str, *, settle_s: float = 0.04, trailing_space: bool = Fals
 
     try:
         user32, _kernel32 = _win32()
+        if expected_hwnd is not None and int(expected_hwnd) > 0:
+            current_hwnd = int(user32.GetForegroundWindow() or 0)
+            if current_hwnd != int(expected_hwnd):
+                return {
+                    "ok": False,
+                    "action": "copied",
+                    "copied": True,
+                    "pasted": False,
+                    "focus_changed": True,
+                    "expected_hwnd": int(expected_hwnd),
+                    "actual_hwnd": current_hwnd,
+                    "chars": len(payload),
+                    "text": payload,
+                    "error": "Active window changed; copied to clipboard instead of pasting.",
+                }
         events: list[_INPUT] = []
         for mod_vk in _RELEASE_MODIFIER_VKS:
             if user32.GetAsyncKeyState(mod_vk) & 0x8000:
@@ -1731,10 +1869,571 @@ def _search_shortcuts(needle: str) -> Optional[Path]:
     return None
 
 
-def resolve_app(query: str) -> dict[str, Any]:
-    cleaned = re.sub(r"^(?:open|launch|start|run|pull\s+up|bring\s+up)\s+", "", query.strip(), flags=re.I).strip()
+def _clean_launch_query(query: str) -> str:
+    cleaned = re.sub(r"^(?:open|launch|start|run|pull\s+up|bring\s+up)\s+", "", str(query or "").strip(), flags=re.I).strip()
     cleaned = re.sub(r"\s+(?:app|application|program|please|for\s+me)[.!?]*$", "", cleaned, flags=re.I).strip()
     cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
+    return cleaned
+
+
+def default_bookmarks_path(path: Optional[Path | str] = None) -> Path:
+    if path is not None:
+        return Path(path)
+    override = os.environ.get("GIDEON_BOOKMARKS_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return DEFAULT_BOOKMARKS_PATH
+
+
+def _atomic_write_json_file(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(serialized)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _normalize_bookmark_record(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    name = " ".join(str(raw.get("name") or "").split()).strip()
+    url = str(raw.get("url") or "").strip()
+    if not name or not url:
+        return None
+    browser = " ".join(str(raw.get("browser") or "").split()).strip()
+    ego_space = " ".join(str(raw.get("ego_space") or "").split()).strip()
+    raw_aliases = raw.get("aliases") or []
+    aliases: list[str] = []
+    seen = {_compact_alnum(name)}
+    if isinstance(raw_aliases, (list, tuple)):
+        for item in raw_aliases:
+            al = " ".join(str(item or "").split()).strip()
+            if not al:
+                continue
+            al_key = _compact_alnum(al)
+            if not al_key or al_key in seen:
+                continue
+            seen.add(al_key)
+            aliases.append(al)
+    return {
+        "name": name,
+        "url": url,
+        "ego_space": ego_space,
+        "aliases": aliases,
+        "browser": browser,
+    }
+
+
+def load_bookmarks(path: Optional[Path | str] = None) -> list[dict[str, Any]]:
+    target = default_bookmarks_path(path)
+    with _BOOKMARKS_LOCK:
+        if not target.exists():
+            return []
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            data = json.loads(raw_text) if raw_text.strip() else []
+        except (OSError, json.JSONDecodeError):
+            return []
+        items = data.get("bookmarks") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in items:
+            rec = _normalize_bookmark_record(item)
+            if rec is not None:
+                out.append(rec)
+        return out
+
+
+def save_bookmark(
+    name: str,
+    url: str,
+    aliases: Optional[list[str]] = None,
+    browser: str = "",
+    ego_space: str = "",
+    *,
+    path: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    clean_name = " ".join(str(name or "").split()).strip()
+    clean_url = str(url or "").strip()
+    if not clean_name:
+        raise ValueError("Bookmark name is required.")
+    if not clean_url:
+        raise ValueError("Bookmark URL is required.")
+    parsed = urlparse(clean_url)
+    if not parsed.scheme:
+        clean_url = f"https://{clean_url}"
+        parsed = urlparse(clean_url)
+    if parsed.scheme.lower() not in {"http", "https"} and "://" not in clean_url:
+        raise ValueError(f"Unsupported bookmark URL: '{url}'")
+
+    rec = _normalize_bookmark_record(
+        {
+            "name": clean_name,
+            "url": clean_url,
+            "ego_space": ego_space,
+            "aliases": list(aliases or []),
+            "browser": browser,
+        }
+    )
+    if rec is None:
+        raise ValueError("Invalid bookmark fields.")
+
+    target = default_bookmarks_path(path)
+    name_key = _compact_alnum(clean_name)
+    with _BOOKMARKS_LOCK:
+        existing: list[dict[str, Any]] = []
+        if target.exists():
+            try:
+                raw_text = target.read_text(encoding="utf-8")
+                data = json.loads(raw_text) if raw_text.strip() else []
+                items = data.get("bookmarks") if isinstance(data, dict) else data
+                if isinstance(items, list):
+                    for item in items:
+                        norm = _normalize_bookmark_record(item)
+                        if norm is not None:
+                            existing.append(norm)
+            except (OSError, json.JSONDecodeError):
+                existing = []
+
+        updated = False
+        for idx, item in enumerate(existing):
+            if _compact_alnum(item["name"]) == name_key:
+                existing[idx] = rec
+                updated = True
+                break
+        if not updated:
+            existing.append(rec)
+
+        _atomic_write_json_file(target, {"version": 1, "bookmarks": existing})
+    return rec
+
+
+def remove_bookmark(name: str, *, path: Optional[Path | str] = None) -> bool:
+    clean_name = " ".join(str(name or "").split()).strip()
+    if not clean_name:
+        return False
+    name_key = _compact_alnum(clean_name)
+    target = default_bookmarks_path(path)
+    with _BOOKMARKS_LOCK:
+        if not target.exists():
+            return False
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            data = json.loads(raw_text) if raw_text.strip() else []
+        except (OSError, json.JSONDecodeError):
+            return False
+        items = data.get("bookmarks") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return False
+        kept: list[dict[str, Any]] = []
+        removed = False
+        for item in items:
+            norm = _normalize_bookmark_record(item)
+            if norm is None:
+                continue
+            if _compact_alnum(norm["name"]) == name_key:
+                removed = True
+                continue
+            kept.append(norm)
+        if removed:
+            _atomic_write_json_file(target, {"version": 1, "bookmarks": kept})
+        return removed
+
+
+def resolve_bookmark(query: str, *, path: Optional[Path | str] = None) -> Optional[dict[str, Any]]:
+    cleaned = _clean_launch_query(query)
+    if not cleaned:
+        return None
+    q_cf = cleaned.casefold()
+    q_alnum = _compact_alnum(cleaned)
+    q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q_cf) if tok]
+    bookmarks = load_bookmarks(path)
+
+    best_score = 0
+    best_bm: Optional[dict[str, Any]] = None
+    for bm in bookmarks:
+        candidates = [bm["name"], *(bm.get("aliases") or [])]
+        for cand in candidates:
+            c_cf = cand.casefold()
+            c_alnum = _compact_alnum(cand)
+            c_tokens = [tok for tok in re.split(r"[^a-z0-9]+", c_cf) if tok]
+            score = 0
+            if q_cf == c_cf:
+                score = 500
+            elif q_alnum and q_alnum == c_alnum:
+                score = 450
+            elif len(q_tokens) >= 2 and c_tokens and all(tok in c_tokens for tok in q_tokens):
+                score = 300
+            elif len(q_alnum) >= 5 and (q_alnum in c_alnum or c_alnum in q_alnum):
+                score = 200
+            if score > best_score:
+                best_score = score
+                best_bm = bm
+    return best_bm
+
+
+def _find_ego_exe() -> Optional[str]:
+    try:
+        user32, kernel32 = _win32()
+        for w in _enum_top_windows(user32, kernel32, include_protected=False):
+            proc = str(w.get("process") or "").casefold()
+            if proc in {"ego.exe", "ego-lite.exe", "ego-browser.exe"} and w.get("pid"):
+                h = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(w["pid"]))
+                if h:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        sz = ctypes.c_uint(1024)
+                        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)) and buf.value:
+                            if Path(buf.value).is_file():
+                                return buf.value
+                    finally:
+                        kernel32.CloseHandle(h)
+    except Exception:
+        pass
+
+    for name in ("ego", "ego-lite", "ego-browser"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    for cand in (
+        prog_files / "Citro Labs" / "ego lite" / "Application" / "ego.exe",
+        local_app / "Citro Labs" / "ego lite" / "Application" / "ego.exe",
+        local_app / "Programs" / "ego" / "ego.exe",
+        local_app / "Programs" / "ego-lite" / "ego.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _run_ego_browser_script(js_code: str, *, timeout_s: float = 8.0) -> tuple[bool, str]:
+    ego_cli = shutil.which("ego-browser")
+    if not ego_cli:
+        return False, "ego-browser CLI not found"
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".mjs", delete=False) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(js_code)
+        uri = tmp_path.as_uri()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            [ego_cli, "nodejs", "-e", f"await import('{uri}')"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=creationflags,
+        )
+        return proc.returncode == 0, (proc.stdout or proc.stderr or "").strip()
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _parse_ego_json_tail(ok: bool, out: str) -> Any:
+    if not ok or not out:
+        return None
+    for line in reversed(out.splitlines()):
+        s = line.strip()
+        if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _query_ego_spaces(*, timeout_s: float = 5.0) -> list[dict[str, Any]]:
+    ok, out = _run_ego_browser_script(
+        "const spaces = await listTaskSpaces();\nconsole.log(JSON.stringify(spaces));\n",
+        timeout_s=timeout_s,
+    )
+    parsed = _parse_ego_json_tail(ok, out)
+    if isinstance(parsed, list):
+        return [sp for sp in parsed if isinstance(sp, dict)]
+    return []
+
+
+def _match_ego_space(spaces: list[dict[str, Any]], ego_space: str) -> Optional[dict[str, Any]]:
+    want_cf = " ".join(str(ego_space or "").split()).strip().casefold()
+    want_alnum = _compact_alnum(want_cf)
+    want_tokens = [tok for tok in re.split(r"[^a-z0-9]+", want_cf) if tok]
+    if not want_cf:
+        return None
+    for sp in spaces:
+        for field in ("name", "profileName"):
+            val = " ".join(str(sp.get(field) or "").split()).strip()
+            if not val:
+                continue
+            if val.casefold() == want_cf or (want_alnum and _compact_alnum(val) == want_alnum):
+                return sp
+    for sp in spaces:
+        for field in ("name", "profileName"):
+            val = " ".join(str(sp.get(field) or "").split()).strip().casefold()
+            val_tokens = [tok for tok in re.split(r"[^a-z0-9]+", val) if tok]
+            if (
+                len(val) >= 4
+                and len(want_cf) >= 4
+                and want_tokens
+                and val_tokens
+                and (all(t in val_tokens for t in want_tokens) or all(t in want_tokens for t in val_tokens))
+            ):
+                return sp
+    return None
+
+
+def _find_open_window_for_bookmark(
+    bookmark: dict[str, Any],
+    cleaned_query: str = "",
+) -> Optional[dict[str, Any]]:
+    ego_space = str(bookmark.get("ego_space") or "").strip()
+    # Never guess an ego_space destination by matching a generic Win32 window title
+    # (e.g. "Chat — Muse - ego" could belong to a personal space instead of AF Enterprises).
+    if ego_space:
+        return None
+
+    try:
+        user32, kernel32 = _win32()
+        windows = _enum_top_windows(user32, kernel32, include_protected=False)
+    except Exception:
+        return None
+
+    parsed = urlparse(str(bookmark.get("url") or ""))
+    host_stem = (parsed.hostname or "").split(".")[0]
+    candidates = [bookmark.get("name") or "", cleaned_query, *(bookmark.get("aliases") or [])]
+    if len(host_stem) >= 3:
+        candidates.append(host_stem)
+
+    for cand in candidates:
+        c = str(cand or "").strip()
+        if not c:
+            continue
+        hit = _match_window_target(windows, c)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _open_url_in_ego_space(url: str, ego_space: str, bookmark_name: str = "") -> dict[str, Any]:
+    spaces = _query_ego_spaces()
+    matched = _match_ego_space(spaces, ego_space)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    if matched is None:
+        return {
+            "ok": False,
+            "source": "bookmark",
+            "action": "ego_space_unavailable",
+            "label": bookmark_name or url,
+            "target": url,
+            "ego_space": ego_space,
+            "error": (
+                f"Could not find or verify ego-lite space '{ego_space}'; "
+                "refused to open in another profile or browser."
+            ),
+        }
+
+    verified_space = str(matched.get("name") or matched.get("profileName") or ego_space).strip()
+    ownership = str(matched.get("ownership") or "").strip()
+    has_task_name = bool(matched.get("name")) or (ownership == "agent" and matched.get("id") is not None)
+
+    if has_task_name:
+        space_ref = json.dumps(matched["name"] if matched.get("name") else matched["id"])
+        url_js = json.dumps(url)
+        accessor = (
+            "claimTaskSpace"
+            if ownership == "user"
+            else ("takeOverTaskSpace" if ownership == "agentDelegatedToUser" else "useTaskSpace")
+        )
+        script = (
+            f"const targetUrl = new URL({url_js});\n"
+            f"const targetHost = targetUrl.hostname.toLowerCase();\n"
+            f"const hostMatches = (rawUrl) => {{\n"
+            f"  try {{\n"
+            f"    const h = new URL(String(rawUrl || '')).hostname.toLowerCase();\n"
+            f"    return Boolean(h) && (h === targetHost || h.endsWith('.' + targetHost));\n"
+            f"  }} catch {{ return false; }}\n"
+            f"}};\n"
+            f"const task = await {accessor}({space_ref});\n"
+            f"const tabs = await task.tabs();\n"
+            f"let hit = tabs.find((t) => hostMatches(t.url));\n"
+            f"let page = hit?.page;\n"
+            f"if (!page) {{\n"
+            f"  page = await task.newPage();\n"
+            f"  await page.goto({url_js});\n"
+            f"}}\n"
+            f"const finalUrl = typeof page.url === 'function' ? await page.url() : '';\n"
+            f"if (finalUrl && !hostMatches(finalUrl)) {{\n"
+            f"  throw new Error('Destination hostname mismatch: ' + finalUrl);\n"
+            f"}}\n"
+            f"await task.handOff();\n"
+            f"console.log(JSON.stringify({{ ok: true, reused: Boolean(hit), finalUrl }}));\n"
+        )
+        ok, out = _run_ego_browser_script(script, timeout_s=10.0)
+        receipt = _parse_ego_json_tail(ok, out)
+        if isinstance(receipt, dict) and receipt.get("ok") is True:
+            window_control("switch", target="ego")
+            return {
+                "ok": True,
+                "source": "bookmark",
+                "action": "opened_ego_space",
+                "label": bookmark_name or url,
+                "target": url,
+                "ego_space": ego_space,
+                "verified_space": verified_space,
+                "launched": True,
+                "silent": True,
+            }
+
+    profile_id = str(matched.get("profileId") or "").strip()
+    ego_exe = _find_ego_exe()
+    if ego_exe and profile_id:
+        subprocess.Popen(
+            [ego_exe, f"--profile-directory={profile_id}", url],
+            creationflags=creationflags,
+        )
+        return {
+            "ok": True,
+            "source": "bookmark",
+            "action": "opened_ego_space",
+            "label": bookmark_name or url,
+            "target": url,
+            "ego_space": ego_space,
+            "profile_id": profile_id,
+            "verified_space": verified_space,
+            "launched": True,
+            "silent": True,
+        }
+
+    if profile_id and shutil.which("ego-browser"):
+        url_js = json.dumps(url)
+        prof_js = json.dumps(profile_id)
+        space_title = json.dumps(f"gideon-{_compact_alnum(bookmark_name or ego_space) or 'bookmark'}-{int(time.time())}")
+        script = (
+            f"const targetHost = new URL({url_js}).hostname.toLowerCase();\n"
+            f"const task = await createTaskSpace({space_title}, {{ profileId: {prof_js} }});\n"
+            f"const p1 = task.page('p1');\n"
+            f"await p1.goto({url_js});\n"
+            f"const finalUrl = typeof p1.url === 'function' ? await p1.url() : '';\n"
+            f"await task.finish({{ keep: 'all' }});\n"
+            f"console.log(JSON.stringify({{ ok: true, targetHost, finalUrl }}));\n"
+        )
+        ok, out = _run_ego_browser_script(script, timeout_s=12.0)
+        receipt = _parse_ego_json_tail(ok, out)
+        if isinstance(receipt, dict) and receipt.get("ok") is True:
+            window_control("switch", target="ego")
+            return {
+                "ok": True,
+                "source": "bookmark",
+                "action": "opened_ego_space",
+                "label": bookmark_name or url,
+                "target": url,
+                "ego_space": ego_space,
+                "profile_id": profile_id,
+                "verified_space": verified_space,
+                "launched": True,
+                "silent": True,
+            }
+
+    return {
+        "ok": False,
+        "source": "bookmark",
+        "action": "ego_space_unavailable",
+        "label": bookmark_name or url,
+        "target": url,
+        "ego_space": ego_space,
+        "error": (
+            f"Could not access or verify ego-lite space '{ego_space}'; "
+            "refused to fall back to default browser or profile."
+        ),
+    }
+
+
+def open_bookmark(bookmark: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    url = str(bookmark.get("url") or "").strip()
+    name = str(bookmark.get("name") or url).strip()
+    ego_space = str(bookmark.get("ego_space") or "").strip()
+    browser = str(bookmark.get("browser") or "").strip()
+    if not url:
+        return {"ok": False, "error": f"Bookmark '{name}' has no URL."}
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "source": "bookmark",
+            "label": name,
+            "target": url,
+            "ego_space": ego_space,
+            "bookmark": bookmark,
+        }
+
+    try:
+        if ego_space:
+            return _open_url_in_ego_space(url, ego_space, bookmark_name=name)
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if browser:
+            b_cf = browser.casefold()
+            if "ego" in b_cf:
+                ego_exe = _find_ego_exe()
+                if ego_exe:
+                    subprocess.Popen([ego_exe, url], creationflags=creationflags)
+                    return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+            b_exe = shutil.which(browser)
+            if b_exe:
+                subprocess.Popen([b_exe, url], creationflags=creationflags)
+                return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+
+        ego_exe = _find_ego_exe()
+        if ego_exe:
+            subprocess.Popen([ego_exe, url], creationflags=creationflags)
+            return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+
+        os.startfile(url)
+        return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+    except OSError:
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.Popen(["cmd", "/c", "start", "", url], creationflags=creationflags)
+            return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to open bookmark '{name}': {exc}"}
+
+
+def resolve_app(query: str) -> dict[str, Any]:
+    cleaned = _clean_launch_query(query)
     if not cleaned:
         return {"ok": False, "error": "Empty launch target"}
 
@@ -1759,6 +2458,53 @@ def resolve_app(query: str) -> dict[str, Any]:
 
 
 def launch_app(query: str, *, dry_run: bool = False) -> dict[str, Any]:
+    cleaned = _clean_launch_query(query)
+    if not cleaned:
+        return {"ok": False, "error": "Empty launch target"}
+
+    # 1. Workspace / URL Bookmarks (focus open matching tab/window first, else open URL / ego_space)
+    bm = resolve_bookmark(cleaned)
+    if bm is not None:
+        open_hit = _find_open_window_for_bookmark(bm, cleaned_query=cleaned)
+        if open_hit is not None:
+            if not dry_run:
+                user32, _ = _win32()
+                _focus_hwnd(user32, int(open_hit["hwnd"]))
+            return {
+                "ok": True,
+                "action": "focused_open_window",
+                "hwnd": int(open_hit["hwnd"]),
+                "title": open_hit["title"],
+                "process": open_hit["process"],
+                "target": bm["url"],
+                "bookmark": bm["name"],
+                "silent": True,
+                **({"dry_run": True} if dry_run else {}),
+            }
+        return open_bookmark(bm, dry_run=dry_run)
+
+    # 2. Currently open windows (e.g. "ChatMuse" -> focuses "Chat — Muse - ego")
+    try:
+        user32, kernel32 = _win32()
+        windows = _enum_top_windows(user32, kernel32, include_protected=False)
+        chosen = _match_window_target(windows, cleaned)
+        if chosen is not None:
+            if not dry_run:
+                _focus_hwnd(user32, int(chosen["hwnd"]))
+            return {
+                "ok": True,
+                "action": "focused_open_window",
+                "hwnd": int(chosen["hwnd"]),
+                "title": chosen["title"],
+                "process": chosen["process"],
+                "target": f"{chosen['title']} ({chosen['process']})",
+                "silent": True,
+                **({"dry_run": True} if dry_run else {}),
+            }
+    except Exception:
+        pass
+
+    # 3. Installed Start Menu / APP_MAP / PATH lookup
     resolved = resolve_app(query)
     if not resolved.get("ok"):
         return resolved
@@ -1767,12 +2513,12 @@ def launch_app(query: str, *, dry_run: bool = False) -> dict[str, Any]:
     target = resolved["target"]
     try:
         os.startfile(target)
-        return {**resolved, "launched": True}
+        return {**resolved, "launched": True, "silent": True}
     except OSError:
         try:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=creationflags)
-            return {**resolved, "launched": True}
+            return {**resolved, "launched": True, "silent": True}
         except Exception as exc:
             return {"ok": False, "error": f"Failed to launch {resolved['label']}: {exc}"}
 
@@ -1921,6 +2667,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     ct_p.add_argument("--limit", type=int, default=8)
     ct_p.add_argument("--json", action="store_true")
 
+    bm_p = sub.add_parser("bookmark")
+    bm_sub = bm_p.add_subparsers(dest="bm_cmd", required=True)
+    bm_sub.add_parser("list")
+    bm_add = bm_sub.add_parser("add")
+    bm_add.add_argument("name")
+    bm_add.add_argument("url")
+    bm_add.add_argument("--aliases", default="")
+    bm_add.add_argument("--ego-space", default="")
+    bm_add.add_argument("--browser", default="")
+    bm_rm = bm_sub.add_parser("remove")
+    bm_rm.add_argument("name")
+
     args = parser.parse_args(argv)
     if args.cmd == "agy-status":
         res = get_agy_status(include_voice=args.include_voice)
@@ -1947,6 +2705,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = window_control(args.action, args.target)
     elif args.cmd == "contacts":
         res = search_phone_contacts(args.query, limit=args.limit)
+    elif args.cmd == "bookmark":
+        if args.bm_cmd == "list":
+            bms = load_bookmarks()
+            res = {"ok": True, "count": len(bms), "bookmarks": bms}
+        elif args.bm_cmd == "add":
+            al_list = [a.strip() for a in str(args.aliases or "").split(",") if a.strip()]
+            saved = save_bookmark(
+                args.name,
+                args.url,
+                aliases=al_list,
+                browser=args.browser,
+                ego_space=args.ego_space,
+            )
+            res = {"ok": True, "bookmark": saved}
+        elif args.bm_cmd == "remove":
+            removed = remove_bookmark(args.name)
+            res = {"ok": removed, "removed": removed, "name": args.name}
+        else:
+            res = {"ok": False, "error": "Unknown bookmark action"}
     else:
         parser.print_help()
         return 0

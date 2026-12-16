@@ -112,6 +112,7 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             "capture_screen",
             "launch_app",
             "search_files",
+            "open_local_file",
             "check_notifications",
             "ring_phone",
             "send_file_to_phone",
@@ -126,7 +127,9 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             "window_control",
             "search_phone_contacts",
             "manage_snippet",
+            "manage_bookmark",
             "ask_codex",
+            "manage_codex",
             "ask_gideon",
             "switch_voice_or_mode",
             "dictate_text",
@@ -137,7 +140,13 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
         by_name = {d["name"]: d for d in decls}
         self.assertEqual(by_name["ask_codex"]["behavior"], "NON_BLOCKING")
         self.assertEqual(by_name["ask_gideon"]["behavior"], "NON_BLOCKING")
+        self.assertEqual(by_name["window_control"]["behavior"], "NON_BLOCKING")
+        self.assertEqual(by_name["open_local_file"]["behavior"], "NON_BLOCKING")
+        self.assertEqual(by_name["launch_app"]["behavior"], "NON_BLOCKING")
         self.assertIn("ask_gideon", le.NON_BLOCKING_TOOLS)
+        self.assertIn("window_control", le.NON_BLOCKING_TOOLS)
+        self.assertIn("open_local_file", le.NON_BLOCKING_TOOLS)
+        self.assertIn("launch_app", le.NON_BLOCKING_TOOLS)
         self.assertNotIn("ask_antigravity", le.NON_BLOCKING_TOOLS)
         self.assertIn("must invoke this tool", by_name["launch_app"]["description"].lower())
         for media_tool in ("play_music", "control_media", "set_volume"):
@@ -157,6 +166,27 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             by_name["whatsapp_inbox"]["parameters"]["properties"]["action"]["enum"],
             ["summarize", "list_docs", "pull_doc"],
         )
+        self.assertIn("from_contact", by_name["whatsapp_inbox"]["parameters"]["properties"])
+        self.assertEqual(
+            by_name["whatsapp_inbox"]["parameters"]["properties"]["direction"]["enum"],
+            ["all", "received", "sent"],
+        )
+        for wa_field in ("media_type", "extension", "date_filter", "ordering", "message_id"):
+            self.assertIn(wa_field, by_name["whatsapp_inbox"]["parameters"]["properties"])
+        self.assertIn("folder", by_name["search_files"]["parameters"]["properties"])
+        self.assertIn("all_today", by_name["search_files"]["parameters"]["properties"])
+        self.assertEqual(
+            by_name["open_local_file"]["parameters"]["properties"]["action"]["enum"],
+            ["open", "reveal", "folder"],
+        )
+        self.assertEqual(
+            by_name["manage_codex"]["parameters"]["properties"]["action"]["enum"],
+            ["status", "cancel"],
+        )
+        self.assertEqual(
+            by_name["manage_bookmark"]["parameters"]["properties"]["action"]["enum"],
+            ["list", "add", "remove"],
+        )
         self.assertEqual(
             by_name["window_control"]["parameters"]["properties"]["action"]["enum"],
             ["minimize", "maximize", "restore", "close", "switch", "list"],
@@ -174,6 +204,11 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
         self.assertIn("delete_whatsapp_message", instr_lower)
         self.assertIn("search_phone_contacts", instr_lower)
         self.assertIn("manage_snippet", instr_lower)
+        self.assertIn("open_local_file", instr_lower)
+        self.assertIn("manage_codex", instr_lower)
+        self.assertIn("summary_hint", instr_lower)
+        self.assertIn("sent_filenames", instr_lower)
+        self.assertIn("failed_filenames", instr_lower)
 
     def test_dictate_text_tool_declaration_and_instruction(self):
         decls = {d["name"]: d for d in le.build_live_tool_declarations()}
@@ -2386,6 +2421,82 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
         self.assertIn("mode='shuffle'", lower)
         self.assertIn("no query", lower)
         self.assertIn("never invent search terms", lower)
+
+    def test_silent_window_control_turn_suppresses_audio_and_dedups(self):
+        bus = _BusSpy()
+        pcm = _make_pcm_tone(1200, 6000)
+        ws_list: list[_FakeWebSocket] = []
+        executed_calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_tool_executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            executed_calls.append((name, dict(args)))
+            if name == "window_control":
+                act = str(args.get("action") or "")
+                if act == "switch" and args.get("target") == "missing":
+                    return {"ok": False, "action": "switch", "error": "No open window matching 'missing'"}
+                return {"ok": True, "action": act, "title": "Chat — Muse - ego", "process": "ego.exe", "silent": True}
+            return {"ok": True}
+
+        def script(ws: _FakeWebSocket, msg: dict[str, Any]) -> None:
+            if "setup" in msg:
+                ws.push_server({"setupComplete": {}})
+            elif "clientContent" in msg and msg["clientContent"].get("turnComplete") is True:
+                text = msg["clientContent"]["turns"][0]["parts"][0]["text"]
+                if "Switch to browser" in text:
+                    # Emit pre-tool audio + duplicate window_control calls in the same batch
+                    ws.push_server({
+                        "serverContent": {
+                            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": base64.b64encode(pcm).decode("ascii")}}]},
+                            "outputTranscription": {"text": "Switching now."},
+                        }
+                    })
+                    ws.push_server({
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": "wc1", "name": "window_control", "args": {"action": "switch", "target": "browser"}},
+                                {"id": "wc2", "name": "window_control", "args": {"action": "switch", "target": "browser"}},
+                            ]
+                        }
+                    })
+                    ws.push_server({"serverContent": {"generationComplete": True, "turnComplete": True}})
+                elif "missing" in text:
+                    ws.push_server({"toolCall": {"functionCalls": [{"id": "wc3", "name": "window_control", "args": {"action": "switch", "target": "missing"}}]}})
+                    ws.push_server({"serverContent": {"generationComplete": True, "turnComplete": True}})
+                else:
+                    ws.push_server({"serverContent": {"outputTranscription": {"text": "Normal reply."}, "turnComplete": True}})
+            elif "toolResponse" in msg:
+                # On non-silent error response, speak error normally
+                resps = msg["toolResponse"]["functionResponses"]
+                if resps and resps[0].get("scheduling") != "SILENT":
+                    ws.push_server({"serverContent": {"outputTranscription": {"text": "No matching window."}, "turnComplete": True}})
+
+        async def run() -> None:
+            eng = le.WinGeminiLiveEngine(
+                bus,
+                tool_executor=fake_tool_executor,
+                speak_enabled=False,
+                api_keys=("key-three",),
+                ws_connector=lambda _url: ws_list.append(_FakeWebSocket(script)) or ws_list[-1],
+            )
+            t0 = time.monotonic()
+            res = await eng.send_text_turn("Switch to browser", timeout_s=10.0)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(res["outcome"], "ok")
+            self.assertEqual(res["reply"], "")
+            self.assertFalse(res["delegated_to_gideon"])
+            # Duplicate window_control call in the same turn was deduplicated
+            self.assertEqual(len(executed_calls), 1)
+            tool_resps = [m["toolResponse"]["functionResponses"] for m in ws_list[0].sent if "toolResponse" in m][-1]
+            self.assertTrue(all(r.get("scheduling") == "SILENT" for r in tool_resps))
+            self.assertEqual(bus.state, "idle")
+
+            # Error path still speaks normally (scheduling != SILENT)
+            res_err = await eng.send_text_turn("Switch to missing", timeout_s=5.0)
+            self.assertEqual(res_err["outcome"], "ok")
+            self.assertEqual(res_err["reply"], "No matching window.")
+            await eng.shutdown()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

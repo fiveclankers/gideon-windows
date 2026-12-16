@@ -541,6 +541,8 @@ class HudSnapshot:
     heartbeat_seq: int = 0
     captured_samples: int = 0
     activity: Optional[HudActivity] = None
+    background_job_active: bool = False
+    elapsed_s: float = 0.0
 
     @classmethod
     def from_payload(cls, raw: dict[str, Any]) -> "HudSnapshot":
@@ -565,12 +567,18 @@ class HudSnapshot:
             samples = int(raw.get("captured_samples", 0))
         except (ValueError, TypeError):
             seq = samples = 0
+        try:
+            elapsed_s = max(0.0, float(raw.get("elapsed_s", 0.0) or 0.0))
+        except (ValueError, TypeError):
+            elapsed_s = 0.0
         return cls(
             recording_id=str(raw.get("recording_id") or ""),
             recording_active=bool(raw.get("recording_active")),
             heartbeat_seq=seq,
             captured_samples=samples,
             activity=activity,
+            background_job_active=bool(raw.get("background_job_active", False)),
+            elapsed_s=elapsed_s,
             state=state,
             detail=detail,
             transcript=transcript,
@@ -1469,7 +1477,12 @@ class HudStateController:
                     or (snap.ts > 0 and self._wall_clock() - snap.ts > 6))
         if self.stale_state_s is not None and snap.ts > 0.0:
             age = float(self._wall_clock()) - snap.ts
-            if age > self.stale_state_s:
+            effective_stale_s = (
+                max(float(self.stale_state_s), 300.0)
+                if snap.background_job_active
+                else float(self.stale_state_s)
+            )
+            if age > effective_stale_s:
                 return True
         if snap.state in ("listening", "transcribing"):
             max_listen_age = (
@@ -1507,7 +1520,16 @@ class HudStateController:
                 badge = "DICTATE"
             else:
                 badge = ""
-            return (resolved.primary_label, badge)
+            primary_lbl = resolved.primary_label
+            if (
+                snap.background_job_active
+                and snap.elapsed_s >= 1.0
+                and state == "thinking"
+                and primary_lbl
+                and (snap.activity.domain == "codex" or snap.engine == "codex")
+            ):
+                primary_lbl = f"{primary_lbl} · {int(snap.elapsed_s)}s"
+            return (primary_lbl, badge)
         dict_mode = _resolve_dictation_mode(state, snap.detail, snap.engine)
         if dict_mode:
             badge = secondary or "DICTATE"
@@ -1548,6 +1570,8 @@ class HudStateController:
                 primary = snap.detail
             else:
                 primary = "Thinking"
+            if snap.background_job_active and snap.elapsed_s >= 1.0 and snap.engine == "codex":
+                primary = f"{primary} · {int(snap.elapsed_s)}s"
             return (primary, secondary)
 
         if state == "speaking":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import tempfile
@@ -431,11 +432,21 @@ class TestIncomingDocsAndNotifications(unittest.TestCase):
             tmp_path = Path(tmp)
             nl_root = tmp_path / "Nectarlink"
             desk_dir = tmp_path / "Desktop"
+            unlinked_sess = tmp_path / "wa_session_unlinked"
             mirror_file = nl_root / device_name / Path(*wa_fallback.split("/")) / "invoice_oct.pdf"
             _write_nonempty(mirror_file, b"A" * 2048)
             opened_paths: list[str] = []
 
-            with patch("win_tools.nectarlink_do", side_effect=fake_nl):
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GIDEON_WA_SESSION_DIR": str(unlinked_sess),
+                        "GIDEON_WA_CACHE_PATH": str(tmp_path / "wa_cache.json"),
+                    },
+                ),
+                patch("win_tools.nectarlink_do", side_effect=fake_nl),
+            ):
                 listed = wa.list_incoming_whatsapp_docs(limit=10)
                 self.assertTrue(listed["ok"])
                 self.assertTrue(listed["untrusted_data"])
@@ -489,6 +500,21 @@ class TestIncomingDocsAndNotifications(unittest.TestCase):
                         ]
                     },
                 }
+            if action == "notifications.history":
+                return {
+                    "ok": True,
+                    "result": {
+                        "notifications": [
+                            {
+                                "app": "com.beeper.android",
+                                "app_name": "Beeper",
+                                "title": "Sinh",
+                                "body": "Check Beeper",
+                                "posted": 1797424201000,
+                            },
+                        ]
+                    },
+                }
             if action == "chat.threads":
                 return {
                     "ok": True,
@@ -505,6 +531,16 @@ class TestIncomingDocsAndNotifications(unittest.TestCase):
                                 "updated_ms": 1797424200000,
                             },
                             {
+                                "app_name": "Beeper",
+                                "id": "chat:com.beeper.android:work",
+                                "title": "Work",
+                                "last_sender": "Alex",
+                                "snippet": "",
+                                "unread": 1,
+                                "group": False,
+                                "updated_ms": 1797424190000,
+                            },
+                            {
                                 "app_name": "Google",
                                 "id": "chat:com.google.android.googlequicksearchbox:foo",
                                 "title": "Ignored",
@@ -515,21 +551,49 @@ class TestIncomingDocsAndNotifications(unittest.TestCase):
                         ]
                     },
                 }
+            if action == "chat.messages":
+                tid = (params or {}).get("thread")
+                if tid == "chat:com.beeper.android:work":
+                    return {
+                        "ok": True,
+                        "result": {
+                            "messages": [
+                                {"from": "Alex", "text": "Sent the deck", "time_ms": 1797424195000}
+                            ]
+                        },
+                    }
+                return {"ok": True, "result": {"messages": []}}
             raise AssertionError(f"Unexpected mutating or unknown action: {action}")
 
-        with patch("win_tools.nectarlink_do", side_effect=fake_nl):
-            summary = wa.summarize_whatsapp_notifications(limit=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GIDEON_WA_SESSION_DIR": str(tmp_path / "wa_unlinked"),
+                        "GIDEON_WA_CACHE_PATH": str(tmp_path / "wa_cache.json"),
+                    },
+                ),
+                patch("win_tools.nectarlink_do", side_effect=fake_nl),
+            ):
+                summary = wa.summarize_whatsapp_notifications(limit=10)
 
         self.assertTrue(summary["ok"])
         self.assertTrue(summary["untrusted_data"])
-        self.assertEqual(summary["notification_count"], 1)
-        self.assertEqual(summary["thread_count"], 1)
-        self.assertEqual(summary["unread_threads"], 1)
+        self.assertEqual(summary["notification_count"], 2)
+        self.assertEqual(summary["thread_count"], 2)
+        self.assertEqual(summary["unread_threads"], 2)
         self.assertEqual(summary["notifications"][0]["sender"], "Dad")
+        self.assertEqual(summary["notifications"][1]["app_name"], "Beeper")
         self.assertTrue(summary["notifications"][0]["untrusted_data"])
         self.assertEqual(summary["threads"][0]["title"], "Mom")
+        self.assertEqual(summary["threads"][1]["snippet"], "Sent the deck")
         self.assertTrue(summary["threads"][0]["untrusted_data"])
-        self.assertEqual(set(actions_seen), {"notifications.list", "devices.list", "chat.threads"})
+        self.assertEqual(
+            set(actions_seen),
+            {"notifications.list", "notifications.history", "devices.list", "chat.threads", "chat.messages"},
+        )
 
 
 class TestNodeCourierSubprocessSmoke(unittest.TestCase):
@@ -717,6 +781,724 @@ class TestNodeCourierSubprocessSmoke(unittest.TestCase):
             obj_del_grp = json.loads(res_del_grp.stdout.strip())
             self.assertFalse(obj_del_grp["ok"])
             self.assertEqual(obj_del_grp["status"], "invalid_recipient")
+
+            # 8. inbox --no-sync & pull-doc --dry-run against cached Baileys messages
+            cache_file = tmp_path / "whatsapp_cache.json"
+            cache_payload = {
+                "version": 1,
+                "updated_at": 1797426000,
+                "contacts": {"919990609333@s.whatsapp.net": "Dad"},
+                "messages": [
+                    {
+                        "id": "DOC_1",
+                        "remoteJid": "919990609333@s.whatsapp.net",
+                        "fromMe": False,
+                        "senderName": "Dad",
+                        "pushName": "Dad",
+                        "timestamp": 1797426005,
+                        "text": "Here is the tax return",
+                        "hasDocument": True,
+                        "mediaType": "document",
+                        "fileName": "tax_2025.pdf",
+                        "mimetype": "application/pdf",
+                        "fileLength": 4096,
+                        "rawMessage": {"key": {"id": "DOC_1", "remoteJid": "919990609333@s.whatsapp.net"}},
+                    },
+                    {
+                        "id": "DOC_2",
+                        "remoteJid": "919990609333@s.whatsapp.net",
+                        "fromMe": True,
+                        "senderName": "Me",
+                        "pushName": "",
+                        "timestamp": 1797426003,
+                        "text": "",
+                        "hasDocument": True,
+                        "mediaType": "document",
+                        "fileName": "sent_receipt.pdf",
+                        "mimetype": "application/pdf",
+                        "fileLength": 2048,
+                        "rawMessage": {"key": {"id": "DOC_2", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": True}},
+                    },
+                    {
+                        "id": "TXT_1",
+                        "remoteJid": "15550000000@s.whatsapp.net",
+                        "fromMe": False,
+                        "senderName": "Friend",
+                        "pushName": "Friend",
+                        "timestamp": 1797426004,
+                        "text": "Yo",
+                        "hasDocument": False,
+                        "mediaType": None,
+                        "fileName": None,
+                        "mimetype": None,
+                        "fileLength": 0,
+                        "rawMessage": None,
+                    },
+                ],
+            }
+            cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+
+            res_inbox = subprocess.run(
+                [
+                    node,
+                    str(script),
+                    "inbox",
+                    "--no-sync",
+                    "--from",
+                    "919990609333@s.whatsapp.net",
+                    "--docs-only",
+                    "--direction",
+                    "received",
+                    "--cache-path",
+                    str(cache_file),
+                    "--session-dir",
+                    str(session_unlinked),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+            self.assertEqual(res_inbox.returncode, 0, msg=res_inbox.stderr)
+            obj_inbox = json.loads(res_inbox.stdout.strip())
+            self.assertTrue(obj_inbox["ok"])
+            self.assertEqual(obj_inbox["count"], 1)
+            self.assertEqual(obj_inbox["messages"][0]["fileName"], "tax_2025.pdf")
+            self.assertEqual(obj_inbox["messages"][0]["direction"], "received")
+
+            res_pull_ambig = subprocess.run(
+                [
+                    node,
+                    str(script),
+                    "pull-doc",
+                    "--dry-run",
+                    "--from",
+                    "919990609333@s.whatsapp.net",
+                    "--cache-path",
+                    str(cache_file),
+                    "--session-dir",
+                    str(session_unlinked),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+            self.assertEqual(res_pull_ambig.returncode, 0, msg=res_pull_ambig.stderr)
+            obj_ambig = json.loads(res_pull_ambig.stdout.strip())
+            self.assertFalse(obj_ambig["ok"])
+            self.assertEqual(obj_ambig["status"], "ambiguous")
+            self.assertEqual(len(obj_ambig["candidates"]), 2)
+
+            res_pull_latest = subprocess.run(
+                [
+                    node,
+                    str(script),
+                    "pull-doc",
+                    "--dry-run",
+                    "--from",
+                    "919990609333@s.whatsapp.net",
+                    "--query",
+                    "latest",
+                    "--cache-path",
+                    str(cache_file),
+                    "--session-dir",
+                    str(session_unlinked),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+            self.assertEqual(res_pull_latest.returncode, 0, msg=res_pull_latest.stderr)
+            obj_latest = json.loads(res_pull_latest.stdout.strip())
+            self.assertTrue(obj_latest["ok"])
+            self.assertEqual(obj_latest["candidate"]["fileName"], "tax_2025.pdf")
+
+
+class TestBaileysPrimaryInboxAndPull(unittest.TestCase):
+    def test_baileys_primary_summarize_list_and_pull_doc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_dir = tmp_path / "wa_sess"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15551234567:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            contacts_path = tmp_path / "whatsapp_contacts.json"
+            wa.save_contact("Dad", "+919990609333", aliases=["father"], trusted=True, path=contacts_path)
+            desk_dir = tmp_path / "Desktop"
+            desk_dir.mkdir(parents=True, exist_ok=True)
+            pulled_file = _write_nonempty(desk_dir / "tax_2025.pdf", b"%PDF-1.4\ntax")
+
+            cmds_seen: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                cmds_seen.append(list(cmd))
+                subcmd = cmd[2]
+                if subcmd == "status":
+                    return 0, json.dumps({"ok": True, "linked": True, "me": "****4567"}), ""
+                if subcmd == "inbox":
+                    return 0, json.dumps({
+                        "ok": True,
+                        "status": "ok",
+                        "count": 1,
+                        "total_matched": 1,
+                        "messages": [
+                            {
+                                "id": "MSG_9",
+                                "remoteJid": "919990609333@s.whatsapp.net",
+                                "fromMe": False,
+                                "direction": "received",
+                                "senderName": "Dad",
+                                "timestamp": 1797426005,
+                                "text": "Here is the PDF",
+                                "hasDocument": True,
+                                "fileName": "tax_2025.pdf",
+                                "mimetype": "application/pdf",
+                                "fileLength": 4096,
+                            }
+                        ],
+                    }), ""
+                if subcmd == "pull-doc":
+                    if "--query" not in cmd:
+                        return 0, json.dumps({
+                            "ok": False,
+                            "status": "ambiguous",
+                            "count": 2,
+                            "candidates": [
+                                {"id": "D1", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False, "direction": "received", "senderName": "Dad", "timestamp": 1797426005, "fileName": "tax_2025.pdf", "fileLength": 4096},
+                                {"id": "D2", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": True, "direction": "sent", "senderName": "Me", "timestamp": 1797426001, "fileName": "receipt.pdf", "fileLength": 1024},
+                            ],
+                        }), ""
+                    return 0, json.dumps({
+                        "ok": True,
+                        "status": "pulled",
+                        "path": str(pulled_file),
+                        "filename": "tax_2025.pdf",
+                        "size_bytes": pulled_file.stat().st_size,
+                        "remoteJid": "919990609333@s.whatsapp.net",
+                        "fromMe": False,
+                        "direction": "received",
+                        "senderName": "Dad",
+                        "timestamp": 1797426005,
+                    }), ""
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_path,
+                cache_path=tmp_path / "wa_cache.json",
+                runner=fake_runner,
+            )
+
+            with (
+                patch.object(wa, "get_default_manager", return_value=mgr),
+                patch.object(wa.phone_pull_win, "_set_last_pulled_path") as m_last_pulled,
+            ):
+                summ = wa.summarize_whatsapp_notifications(limit=5, from_contact="Dad")
+                self.assertTrue(summ["ok"])
+                self.assertEqual(summ["source"], "whatsapp_courier")
+                self.assertTrue(summ["untrusted_data"])
+                self.assertEqual(summ["messages"][0]["sender"], "Dad")
+                self.assertTrue(any("--from" in c and "919990609333@s.whatsapp.net" in c for c in cmds_seen))
+
+                listed = wa.list_incoming_whatsapp_docs(limit=5, query="sent to father")
+                self.assertTrue(listed["ok"])
+                self.assertEqual(listed["source"], "whatsapp_courier")
+                self.assertEqual(listed["items"][0]["fileName"], "tax_2025.pdf")
+
+                # Context-only query "father" strips filler words -> returns ambiguous candidates instead of dead-end error
+                ambig = wa.pull_incoming_whatsapp_doc(query="father", desktop_dir=desk_dir)
+                self.assertFalse(ambig["ok"])
+                self.assertEqual(ambig["status"], "ambiguous")
+                self.assertEqual(len(ambig["candidates"]), 2)
+
+                # Explicit "latest" pulls directly & records last_pulled_path
+                pulled = wa.pull_incoming_whatsapp_doc(query="latest from father", desktop_dir=desk_dir)
+                self.assertTrue(pulled["ok"])
+                self.assertEqual(pulled["status"], "pulled")
+                self.assertEqual(pulled["filename"], "tax_2025.pdf")
+                m_last_pulled.assert_called_once_with(pulled_file)
+
+
+class TestWave1BHardening(unittest.TestCase):
+    def test_indian_91_domestic_phone_normalization(self) -> None:
+        # 10-digit Indian mobile numbers starting with 6-9 -> +91
+        for raw_num, exp_digits in (
+            ("9876543210", "919876543210"),
+            ("98765-43210", "919876543210"),
+            ("098765 43210", "919876543210"),
+            ("6123456789", "916123456789"),
+            ("7000111222", "917000111222"),
+            ("8899776655", "918899776655"),
+            ("0091 98765 43210", "919876543210"),
+            ("+91 98765 43210", "919876543210"),
+        ):
+            phone, jid = wa.normalize_phone_to_jid(raw_num)
+            self.assertEqual(phone, f"+{exp_digits}", msg=f"failed for {raw_num!r}")
+            self.assertEqual(jid, f"{exp_digits}@s.whatsapp.net", msg=f"failed jid for {raw_num!r}")
+
+        # Explicit foreign country codes & non-Indian numbers preserved cleanly
+        for raw_num, exp_digits in (
+            ("+1 (555) 234-5678", "15552345678"),
+            ("+44 7911 123456", "447911123456"),
+            ("00447911123456", "447911123456"),
+            ("5552345678", "5552345678"),
+        ):
+            phone, jid = wa.normalize_phone_to_jid(raw_num)
+            self.assertEqual(phone, f"+{exp_digits}", msg=f"failed foreign for {raw_num!r}")
+            self.assertEqual(jid, f"{exp_digits}@s.whatsapp.net")
+
+    def test_direction_inference_and_structured_ist_constraints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            contacts_file = Path(tmp) / "whatsapp_contacts.json"
+            wa.save_contact("Dad", "9990609333", aliases=["father", "papa"], trusted=True, path=contacts_file)
+            wa.save_contact("Mom", "9811122233", aliases=["mother"], trusted=True, path=contacts_file)
+
+            # 2026-12-16 00:15 IST (= 2026-12-15 18:45 UTC): tests Asia/Kolkata calendar boundary!
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            now_ist = datetime(2026, 12, 16, 0, 15, 0, tzinfo=ist_tz)
+
+            c_recv = wa.parse_wa_query_constraints(
+                "the latest PDF Dad sent me yesterday",
+                now_dt=now_ist,
+                contacts_path=contacts_file,
+            )
+            self.assertEqual(c_recv["peer"], "Dad")
+            self.assertEqual(c_recv["direction"], "received")
+            self.assertEqual(c_recv["media_type"], "document")
+            self.assertEqual(c_recv["extension"], "pdf")
+            self.assertEqual(c_recv["date_filter"], "yesterday")
+            self.assertEqual(c_recv["ordering"], "newest")
+            self.assertTrue(c_recv["explicit_latest"])
+            self.assertEqual(c_recv["remaining_query"], "")
+            expected_yest_start = int(datetime(2026, 12, 15, 0, 0, 0, tzinfo=ist_tz).timestamp())
+            expected_yest_end = int(datetime(2026, 12, 15, 23, 59, 59, tzinfo=ist_tz).timestamp())
+            self.assertEqual(c_recv["after_ts"], expected_yest_start)
+            self.assertEqual(c_recv["before_ts"], expected_yest_end)
+
+            c_recv2 = wa.parse_wa_query_constraints(
+                "The PDF Dad sent me",
+                now_dt=now_ist,
+                contacts_path=contacts_file,
+            )
+            self.assertEqual(c_recv2["direction"], "received")
+            self.assertEqual(c_recv2["extension"], "pdf")
+
+            c_sent = wa.parse_wa_query_constraints(
+                "the one I sent Dad the other day",
+                now_dt=now_ist,
+                contacts_path=contacts_file,
+            )
+            self.assertEqual(c_sent["peer"], "Dad")
+            self.assertEqual(c_sent["direction"], "sent")
+            self.assertEqual(c_sent["date_filter"], "recent")
+            self.assertEqual(c_sent["remaining_query"], "")
+
+            c_today = wa.parse_wa_query_constraints(
+                "the oldest xlsx from Mom today",
+                now_dt=now_ist,
+                contacts_path=contacts_file,
+            )
+            self.assertEqual(c_today["peer"], "Mom")
+            self.assertEqual(c_today["direction"], "received")
+            self.assertEqual(c_today["extension"], "xlsx")
+            self.assertEqual(c_today["media_type"], "document")
+            self.assertEqual(c_today["date_filter"], "today")
+            self.assertEqual(c_today["ordering"], "oldest")
+            expected_today_start = int(datetime(2026, 12, 16, 0, 0, 0, tzinfo=ist_tz).timestamp())
+            expected_today_end = int(datetime(2026, 12, 16, 23, 59, 59, tzinfo=ist_tz).timestamp())
+            self.assertEqual(c_today["after_ts"], expected_today_start)
+            self.assertEqual(c_today["before_ts"], expected_today_end)
+
+            c_img = wa.parse_wa_query_constraints(
+                "pull the picture Dad sent me",
+                now_dt=now_ist,
+                contacts_path=contacts_file,
+            )
+            self.assertEqual(c_img["peer"], "Dad")
+            self.assertEqual(c_img["direction"], "received")
+            self.assertEqual(c_img["media_type"], "image")
+
+    def test_ordinal_duplicate_filename_pull_by_exact_message_id_and_image_pull(self) -> None:
+        wa.phone_pull_win.reset_state()
+        wa.reset_wa_state()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_dir = tmp_path / "wa_sess"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15551234567:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            contacts_path = tmp_path / "whatsapp_contacts.json"
+            wa.save_contact("Dad", "9990609333", aliases=["father"], trusted=True, path=contacts_path)
+            desk_dir = tmp_path / "Desktop"
+            desk_dir.mkdir(parents=True, exist_ok=True)
+            pulled_q2 = _write_nonempty(desk_dir / "Quotation (1).pdf", b"%PDF-1.4\nq2\n")
+            pulled_img = _write_nonempty(desk_dir / "wa_photo_20261216_120000.jpg", b"\xff\xd8\xff\xe0img")
+
+            pull_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                subcmd = cmd[2]
+                if subcmd == "status":
+                    return 0, json.dumps({"ok": True, "linked": True, "me": "****4567"}), ""
+                if subcmd == "pull-doc":
+                    pull_cmds.append(list(cmd))
+                    if "--message-id" in cmd:
+                        mid = cmd[cmd.index("--message-id") + 1]
+                        self.assertEqual(mid, "Q2_ID")
+                        return 0, json.dumps({
+                            "ok": True,
+                            "status": "pulled",
+                            "path": str(pulled_q2),
+                            "filename": pulled_q2.name,
+                            "size_bytes": pulled_q2.stat().st_size,
+                            "message_id": mid,
+                            "remoteJid": "919990609333@s.whatsapp.net",
+                            "fromMe": False,
+                            "direction": "received",
+                            "senderName": "Dad",
+                            "timestamp": 1797426002,
+                        }), ""
+                    if "--media-type" in cmd and cmd[cmd.index("--media-type") + 1] == "image":
+                        return 0, json.dumps({
+                            "ok": True,
+                            "status": "pulled",
+                            "path": str(pulled_img),
+                            "filename": pulled_img.name,
+                            "size_bytes": pulled_img.stat().st_size,
+                            "mediaType": "image",
+                            "mimetype": "image/jpeg",
+                            "message_id": "IMG_1",
+                            "remoteJid": "919990609333@s.whatsapp.net",
+                            "fromMe": False,
+                            "direction": "received",
+                            "senderName": "Dad",
+                            "timestamp": 1797426010,
+                        }), ""
+                    return 0, json.dumps({
+                        "ok": False,
+                        "status": "ambiguous",
+                        "count": 3,
+                        "candidates": [
+                            {"id": "Q1_ID", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False, "direction": "received", "senderName": "Dad", "timestamp": 1797426003, "fileName": "Quotation.pdf", "fileLength": 1000, "hasDocument": True, "mediaType": "document"},
+                            {"id": "Q2_ID", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False, "direction": "received", "senderName": "Dad", "timestamp": 1797426002, "fileName": "Quotation.pdf", "fileLength": 2000, "hasDocument": True, "mediaType": "document"},
+                            {"id": "Q3_ID", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False, "direction": "received", "senderName": "Dad", "timestamp": 1797426001, "fileName": "Quotation.pdf", "fileLength": 3000, "hasDocument": True, "mediaType": "document"},
+                        ],
+                    }), ""
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_path,
+                cache_path=tmp_path / "wa_cache.json",
+                runner=fake_runner,
+            )
+
+            with patch.object(wa, "get_default_manager", return_value=mgr):
+                ambig = wa.pull_incoming_whatsapp_doc(query="Quotation.pdf from Dad", desktop_dir=desk_dir)
+                self.assertEqual(ambig["status"], "ambiguous")
+                self.assertEqual(len(ambig["candidates"]), 3)
+                self.assertIn("--direction", pull_cmds[-1])
+                self.assertEqual(pull_cmds[-1][pull_cmds[-1].index("--direction") + 1], "received")
+
+                # Even if another phone listing happens in between, WA result set stays isolated
+                wa.phone_pull_win._set_last_listed(
+                    [{"index": 1, "raw_name": "unrelated_phone_note.txt", "source": "phone"}],
+                    {"kind": "files"},
+                )
+                second = wa.pull_incoming_whatsapp_doc(query="pull the second one", desktop_dir=desk_dir)
+                self.assertTrue(second["ok"])
+                self.assertEqual(second["message_id"], "Q2_ID")
+                self.assertIn("--message-id", pull_cmds[-1])
+                self.assertEqual(pull_cmds[-1][pull_cmds[-1].index("--message-id") + 1], "Q2_ID")
+                self.assertNotIn("--query", pull_cmds[-1])
+
+                # Normal WhatsApp photo pull
+                pic = wa.pull_incoming_whatsapp_doc(query="pull the picture Dad sent me", desktop_dir=desk_dir)
+                self.assertTrue(pic["ok"])
+                self.assertEqual(pic["message_id"], "IMG_1")
+                self.assertEqual(pic["mediaType"], "image")
+                self.assertIn("--media-type", pull_cmds[-1])
+                self.assertEqual(pull_cmds[-1][pull_cmds[-1].index("--media-type") + 1], "image")
+
+    def test_partial_batch_ack_idempotency_fingerprint_and_chat_scoped_unsend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_dir = tmp_path / "wa_sess"
+            contacts_file = tmp_path / "whatsapp_contacts.json"
+            recent_file = tmp_path / "whatsapp_recent_sent.json"
+            dl_dir = tmp_path / "Downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            wa.save_contact("Dad", "9990609333", trusted=True, path=contacts_file)
+            wa.save_contact("Mom", "9811122233", trusted=True, path=contacts_file)
+            wa.save_contact("Uncle", "+15557778888", trusted=False, path=contacts_file)
+
+            f1 = _write_nonempty(dl_dir / "quote.pdf", b"%PDF-1.4\n1\n")
+            f2 = _write_nonempty(dl_dir / "material.pdf", b"%PDF-1.4\n2\n")
+            f3 = _write_nonempty(dl_dir / "diagram.png", b"\x89PNG\r\n\x1a\n3")
+            f_tamper = _write_nonempty(dl_dir / "contract.pdf", b"%PDF-1.4\noriginal\n")
+
+            send_calls: list[list[str]] = []
+            delete_calls: list[list[str]] = []
+            fail_third_batch = True
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                subcmd = cmd[2]
+                if subcmd == "status":
+                    return 0, json.dumps({"ok": True, "linked": True, "me": "****0001"}), ""
+                if subcmd == "send":
+                    send_calls.append(list(cmd))
+                    file_args = [cmd[i + 1] for i, t in enumerate(cmd) if t == "--file"]
+                    if fail_third_batch and len(file_args) == 3:
+                        return 1, json.dumps({
+                            "ok": False,
+                            "status": "partial",
+                            "count": 2,
+                            "total_requested": 3,
+                            "message_id": "MSG_B1",
+                            "message_ids": ["MSG_B1", "MSG_B2"],
+                            "sent": [
+                                {"file": file_args[0], "filename": Path(file_args[0]).name, "size_bytes": Path(file_args[0]).stat().st_size, "message_id": "MSG_B1"},
+                                {"file": file_args[1], "filename": Path(file_args[1]).name, "size_bytes": Path(file_args[1]).stat().st_size, "message_id": "MSG_B2"},
+                            ],
+                            "failed": [
+                                {"file": file_args[2], "filename": Path(file_args[2]).name, "size_bytes": Path(file_args[2]).stat().st_size, "error": "Socket closed"},
+                            ],
+                            "error": "diagram.png: Socket closed",
+                        }), ""
+                    return 0, json.dumps({
+                        "ok": True,
+                        "status": "sent",
+                        "count": len(file_args),
+                        "message_id": f"MSG_OK_{len(send_calls)}",
+                        "message_ids": [f"MSG_OK_{len(send_calls)}_{idx}" for idx in range(len(file_args))],
+                        "results": [
+                            {"file": fa, "filename": Path(fa).name, "size_bytes": Path(fa).stat().st_size, "message_id": f"MSG_OK_{len(send_calls)}_{idx}"}
+                            for idx, fa in enumerate(file_args)
+                        ],
+                    }), ""
+                if subcmd == "delete":
+                    delete_calls.append(list(cmd))
+                    id_args = [cmd[i + 1] for i, t in enumerate(cmd) if t == "--id"]
+                    return 0, json.dumps({"ok": True, "status": "deleted", "count": len(id_args), "message_ids": id_args}), ""
+                raise AssertionError(f"Unexpected cmd: {cmd}")
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_file,
+                recent_sent_path=recent_file,
+                idempotency_ttl_s=10.0,
+                runner=fake_runner,
+            )
+
+            # 1. Partial batch 2-of-3 ACK persistence
+            partial = mgr.send_documents("Dad", [str(f1), str(f2), str(f3)])
+            self.assertFalse(partial["ok"])
+            self.assertEqual(partial["status"], "partial")
+            self.assertEqual(partial["sent_filenames"], ["quote.pdf", "material.pdf"])
+            self.assertEqual(partial["failed_filenames"], ["diagram.png"])
+            recent = wa.load_recent_sent(recent_file)
+            self.assertEqual([r["message_id"] for r in recent], ["MSG_B1", "MSG_B2"])
+
+            # 2. Trusted-send 10s idempotency suppresses duplicate model calls
+            fail_third_batch = False
+            s1 = mgr.send_document("Dad", str(f1))
+            s2 = mgr.send_document("Dad", str(f1))
+            self.assertTrue(s1["ok"])
+            self.assertTrue(s2["ok"])
+            self.assertTrue(s2.get("duplicate_suppressed"))
+            # Only 2 send calls total (partial batch + s1); s2 was suppressed!
+            self.assertEqual(len(send_calls), 2)
+
+            # 3. Confirmation file fingerprinting rejects modified file on confirm_send
+            prep = mgr.prepare_send("Uncle", str(f_tamper))
+            self.assertTrue(prep["ok"])
+            f_tamper.write_bytes(b"%PDF-1.4\ntampered_content!\n")
+            tampered_confirm = mgr.confirm_send(prep["confirm_id"])
+            self.assertFalse(tampered_confirm["ok"])
+            self.assertEqual(tampered_confirm["status"], "file_modified")
+            self.assertEqual(len(send_calls), 2)
+
+            # Also verify mtime-only change with same byte length is rejected
+            f_same_len = _write_nonempty(dl_dir / "same_len.pdf", b"%PDF-1.4\nAAAA\n")
+            prep_mtime = mgr.prepare_send("Uncle", str(f_same_len))
+            self.assertTrue(prep_mtime["ok"])
+            stat_now = f_same_len.stat()
+            os.utime(f_same_len, ns=(stat_now.st_atime_ns, stat_now.st_mtime_ns + 5_000_000_000))
+            mtime_confirm = mgr.confirm_send(prep_mtime["confirm_id"])
+            self.assertFalse(mtime_confirm["ok"])
+            self.assertEqual(mtime_confirm["status"], "file_modified")
+
+            # 4. Cross-chat unsend ambiguity guard
+            sent_mom = mgr.send_document("Mom", str(f2))
+            self.assertTrue(sent_mom["ok"])
+            # Last 2 messages are now Mom (MSG_OK_3_0) and Dad (MSG_OK_2_0) -> cross-chat!
+            ambig_del = mgr.delete_message("", count=2)
+            self.assertFalse(ambig_del["ok"])
+            self.assertEqual(ambig_del["status"], "ambiguous")
+            self.assertEqual(len(ambig_del["candidates"]), 2)
+            self.assertEqual(len(delete_calls), 0)
+
+            # Same-chat count=2 when recipient_or_id="" succeeds (send another to Mom -> last 2 both Mom)
+            sent_mom2 = mgr.send_document("Mom", str(f3))
+            self.assertTrue(sent_mom2["ok"])
+            ok_del = mgr.delete_message("", count=2)
+            self.assertTrue(ok_del["ok"])
+            self.assertEqual(ok_del["status"], "deleted")
+            self.assertEqual(ok_del["count"], 2)
+            self.assertEqual(len(delete_calls), 1)
+
+    def test_node_courier_cold_cache_duplicate_filenames_images_and_group_isolation(self) -> None:
+        node = wa.find_node_executable()
+        assert node is not None
+        script = wa.DEFAULT_COURIER_SCRIPT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_unlinked = tmp_path / "sess_unlinked"
+            cold_cache = tmp_path / "cold_cache.json"
+
+            # 1. Cold-cache inbox --no-sync & pull-doc --message-id FAKE_ID --dry-run
+            res_cold_inbox = subprocess.run(
+                [node, str(script), "inbox", "--no-sync", "--cache-path", str(cold_cache), "--session-dir", str(sess_unlinked)],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_cold_inbox.returncode, 0, msg=res_cold_inbox.stderr)
+            obj_cold = json.loads(res_cold_inbox.stdout.strip())
+            self.assertTrue(obj_cold["ok"])
+            self.assertFalse(obj_cold["coverage"]["synced"])
+            self.assertEqual(obj_cold["coverage"]["total_cached"], 0)
+            self.assertFalse(obj_cold["coverage"]["coverage_complete"])
+            self.assertIn("cached locally yet", obj_cold["summary_hint"])
+
+            res_cold_pull = subprocess.run(
+                [
+                    node, str(script), "pull-doc", "--message-id", "FAKE_ID",
+                    "--to", "919990609333@s.whatsapp.net", "--dry-run",
+                    "--cache-path", str(cold_cache), "--session-dir", str(sess_unlinked),
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_cold_pull.returncode, 0, msg=res_cold_pull.stderr)
+            obj_cold_pull = json.loads(res_cold_pull.stdout.strip())
+            self.assertFalse(obj_cold_pull["ok"])
+            self.assertEqual(obj_cold_pull["status"], "not_found")
+            self.assertIn("coverage", obj_cold_pull)
+            self.assertIn("cached locally yet", obj_cold_pull["summary_hint"])
+
+            # 2. Populate cache with 3 duplicate Quotation.pdf, 1 captionless imageMessage, and 1 group msg from Dad
+            cache_file = tmp_path / "populated_cache.json"
+            cache_payload = {
+                "version": 1,
+                "updated_at": 1797426020,
+                "last_sync_ts": 1797426020,
+                "history_sync_received": True,
+                "contacts": {"919990609333@s.whatsapp.net": "Dad"},
+                "messages": [
+                    {
+                        "id": "Q1", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False,
+                        "isGroup": False, "chatType": "direct", "senderName": "Dad", "timestamp": 1797426015,
+                        "text": "", "hasDocument": True, "mediaType": "document", "fileName": "Quotation.pdf",
+                        "mimetype": "application/pdf", "fileLength": 1100,
+                        "rawMessage": {"key": {"id": "Q1", "remoteJid": "919990609333@s.whatsapp.net"}},
+                    },
+                    {
+                        "id": "Q2", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False,
+                        "isGroup": False, "chatType": "direct", "senderName": "Dad", "timestamp": 1797426012,
+                        "text": "", "hasDocument": True, "mediaType": "document", "fileName": "Quotation.pdf",
+                        "mimetype": "application/pdf", "fileLength": 2200,
+                        "rawMessage": {"key": {"id": "Q2", "remoteJid": "919990609333@s.whatsapp.net"}},
+                    },
+                    {
+                        "id": "Q3", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False,
+                        "isGroup": False, "chatType": "direct", "senderName": "Dad", "timestamp": 1797426009,
+                        "text": "", "hasDocument": True, "mediaType": "document", "fileName": "Quotation.pdf",
+                        "mimetype": "application/pdf", "fileLength": 3300,
+                        "rawMessage": {"key": {"id": "Q3", "remoteJid": "919990609333@s.whatsapp.net"}},
+                    },
+                    {
+                        "id": "IMG_DAD", "remoteJid": "919990609333@s.whatsapp.net", "fromMe": False,
+                        "isGroup": False, "chatType": "direct", "senderName": "Dad", "timestamp": 1797426018,
+                        "text": "", "hasDocument": False, "mediaType": "image",
+                        "fileName": "wa_photo_20261216_120018.jpg", "mimetype": "image/jpeg", "fileLength": 55000,
+                        "rawMessage": {"key": {"id": "IMG_DAD", "remoteJid": "919990609333@s.whatsapp.net"}},
+                    },
+                    {
+                        "id": "GRP_DOC", "remoteJid": "120363000000000000@g.us", "participant": "919990609333@s.whatsapp.net",
+                        "fromMe": False, "isGroup": True, "chatType": "group", "senderName": "Dad", "timestamp": 1797426019,
+                        "text": "Group file", "hasDocument": True, "mediaType": "document", "fileName": "group_notes.pdf",
+                        "mimetype": "application/pdf", "fileLength": 4400,
+                        "rawMessage": {"key": {"id": "GRP_DOC", "remoteJid": "120363000000000000@g.us", "participant": "919990609333@s.whatsapp.net"}},
+                    },
+                ],
+            }
+            cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+
+            # Filtering by Dad's 1:1 JID excludes @g.us group doc
+            res_direct = subprocess.run(
+                [
+                    node, str(script), "inbox", "--no-sync",
+                    "--from", "919990609333@s.whatsapp.net", "--docs-only",
+                    "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked),
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_direct.returncode, 0, msg=res_direct.stderr)
+            obj_direct = json.loads(res_direct.stdout.strip())
+            self.assertEqual([m["id"] for m in obj_direct["messages"]], ["Q1", "Q2", "Q3"])
+            self.assertTrue(obj_direct["coverage"]["history_received"])
+            self.assertEqual(obj_direct["coverage"]["total_cached"], 5)
+
+            # Group chat is cleanly reachable via --chat-scope group or group JID
+            res_group = subprocess.run(
+                [
+                    node, str(script), "inbox", "--no-sync",
+                    "--from", "919990609333@s.whatsapp.net", "--chat-scope", "group", "--docs-only",
+                    "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked),
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_group.returncode, 0, msg=res_group.stderr)
+            obj_group = json.loads(res_group.stdout.strip())
+            self.assertEqual([m["id"] for m in obj_group["messages"]], ["GRP_DOC"])
+            self.assertEqual(obj_group["messages"][0]["chatType"], "group")
+
+            # Exact --message-id Q2 pulls Q2 even among 3 identical Quotation.pdf files
+            res_q2 = subprocess.run(
+                [
+                    node, str(script), "pull-doc", "--dry-run", "--message-id", "Q2",
+                    "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked),
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_q2.returncode, 0, msg=res_q2.stderr)
+            obj_q2 = json.loads(res_q2.stdout.strip())
+            self.assertTrue(obj_q2["ok"])
+            self.assertEqual(obj_q2["candidate"]["id"], "Q2")
+            self.assertEqual(obj_q2["candidate"]["fileLength"], 2200)
+
+            # Normal WhatsApp image attachment pull via --media-type image
+            res_img = subprocess.run(
+                [
+                    node, str(script), "pull-doc", "--dry-run", "--from", "919990609333@s.whatsapp.net",
+                    "--media-type", "image", "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked),
+                ],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(res_img.returncode, 0, msg=res_img.stderr)
+            obj_img = json.loads(res_img.stdout.strip())
+            self.assertTrue(obj_img["ok"])
+            self.assertEqual(obj_img["candidate"]["id"], "IMG_DAD")
+            self.assertEqual(obj_img["candidate"]["mediaType"], "image")
+            self.assertEqual(obj_img["candidate"]["fileName"], "wa_photo_20261216_120018.jpg")
 
 
 if __name__ == "__main__":

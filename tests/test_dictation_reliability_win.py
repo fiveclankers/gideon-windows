@@ -749,7 +749,7 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
 
                 paste_mock = MagicMock(
                     side_effect=paste_side_effect
-                    or (lambda txt, trailing_space=True: {"ok": True, "action": "pasted", "chars": len(txt), "text": txt})
+                    or (lambda txt, trailing_space=True, **_kw: {"ok": True, "action": "pasted", "chars": len(txt), "text": txt})
                 )
 
                 async def _safe_driver():
@@ -877,7 +877,7 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
             self.assertEqual(daemon.bus.state, "idle")
             stop_file.write_text("stop", encoding="utf-8")
 
-        def _paste(txt, trailing_space=True):
+        def _paste(txt, trailing_space=True, **_kw):
             pasted_texts.append(txt)
             return {"ok": True, "action": "pasted", "chars": len(txt), "text": txt}
 
@@ -923,7 +923,7 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
                 await asyncio.sleep(0.15)
             stop_file.write_text("stop", encoding="utf-8")
 
-        def _paste(txt, trailing_space=True):
+        def _paste(txt, trailing_space=True, **_kw):
             pasted.append((txt, len(txt)))
             return {"ok": True, "action": "pasted", "chars": len(txt), "text": txt}
 
@@ -987,7 +987,7 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
 
         rc, _, _ = self._run_daemon_driver(
             _driver,
-            paste_side_effect=lambda txt, trailing_space=True: (pasted.append(txt) or {"ok": True}),
+            paste_side_effect=lambda txt, trailing_space=True, **_kw: (pasted.append(txt) or {"ok": True}),
         )
         self.assertEqual(rc, 0)
         self.assertEqual(pasted, [])

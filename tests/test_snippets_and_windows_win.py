@@ -103,18 +103,22 @@ class TestWindowControlWin32(unittest.TestCase):
 
             res_min = win_tools.window_control("minimize")
             self.assertTrue(res_min["ok"])
+            self.assertTrue(res_min["silent"])
             self.assertEqual(res_min["hwnd"], 101)
             u32.ShowWindow.assert_called_with(101, win_tools._SW_MINIMIZE)
 
             res_max = win_tools.window_control("maximize", target="EGO")
             self.assertTrue(res_max["ok"])
+            self.assertTrue(res_max["silent"])
             self.assertEqual(res_max["hwnd"], 102)
             u32.ShowWindow.assert_called_with(102, win_tools._SW_MAXIMIZE)
 
             res_rst = win_tools.window_control("restore", target="T3 Code")
             self.assertTrue(res_rst["ok"])
+            self.assertTrue(res_rst["silent"])
             self.assertEqual(res_rst["hwnd"], 103)
             u32.ShowWindow.assert_called_with(103, win_tools._SW_RESTORE)
+            self.assertNotIn("silent", listed)
 
     def test_switch_next_non_minimized_and_named_target_restores_iconic(self):
         windows = [
@@ -190,7 +194,133 @@ class TestWindowControlWin32(unittest.TestCase):
     def test_unknown_action_returns_error(self):
         res = win_tools.window_control("explode")
         self.assertFalse(res["ok"])
+        self.assertNotIn("silent", res)
         self.assertIn("Unknown window action", res["error"])
+
+    def test_browser_and_category_aliases_and_punctuation_matching(self):
+        windows = [
+            {"hwnd": 201, "title": "Google - Chrome", "process": "chrome.exe", "pid": 3001, "minimized": False},
+            {"hwnd": 202, "title": "Chat — Muse - ego", "process": "ego.exe", "pid": 3002, "minimized": False},
+            {"hwnd": 203, "title": "PowerShell", "process": "WindowsTerminal.exe", "pid": 3003, "minimized": False},
+            {"hwnd": 204, "title": "T3 Code (Nightly)", "process": "T3 Code (Nightly).exe", "pid": 3004, "minimized": False},
+            {"hwnd": 205, "title": "Untitled - Notepad", "process": "notepad.exe", "pid": 3005, "minimized": False},
+        ]
+        # "browser" / "web" prefers ego.exe over chrome.exe even when chrome.exe is earlier in Z-order
+        self.assertEqual(win_tools._match_window_target(windows, "browser")["hwnd"], 202)
+        self.assertEqual(win_tools._match_window_target(windows, "web browser")["hwnd"], 202)
+        self.assertEqual(win_tools._match_window_target(windows, "terminal")["hwnd"], 203)
+        self.assertEqual(win_tools._match_window_target(windows, "editor")["hwnd"], 204)
+        self.assertEqual(win_tools._match_window_target(windows, "notes")["hwnd"], 205)
+        # Punctuation / space / em-dash insensitive matching
+        self.assertEqual(win_tools._match_window_target(windows, "ChatMuse")["hwnd"], 202)
+        self.assertEqual(win_tools._match_window_target(windows, "Chat Muse")["hwnd"], 202)
+
+    def test_bookmarks_and_launch_app_window_focus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bm_path = Path(tmp) / "bookmarks.json"
+            with patch.dict(os.environ, {"GIDEON_BOOKMARKS_PATH": str(bm_path)}):
+                saved = win_tools.save_bookmark(
+                    "AF Enterprises Muse",
+                    "https://muse.ai",
+                    aliases=["af enterprises", "company muse"],
+                    ego_space="AF Enterprises",
+                )
+                self.assertEqual(saved["ego_space"], "AF Enterprises")
+                self.assertEqual(win_tools.resolve_bookmark("company muse")["url"], "https://muse.ai")
+
+                # 1. Generic non-space window query ("ChatMuse") focuses open ego.exe window silently;
+                #    strict ego_space bookmark ("AF Enterprises Muse") MUST NOT focus an unverified generic ego window!
+                ego_win = {"hwnd": 301, "title": "Chat — Muse - ego", "process": "ego.exe", "pid": 4001, "minimized": False}
+                u32, k32 = _make_fake_win32([ego_win], foreground_hwnd=999)
+                with (
+                    patch.object(win_tools, "_win32", return_value=(u32, k32)),
+                    patch.object(win_tools, "_is_window_cloaked", return_value=False),
+                    patch.object(win_tools, "_query_ego_spaces", return_value=[]),
+                    patch.object(win_tools, "_find_ego_exe", return_value=r"C:\ego\ego.exe"),
+                    patch.object(win_tools.subprocess, "Popen") as m_fallback_popen,
+                ):
+                    res_bm_fail = win_tools.launch_app("AF Enterprises Muse")
+                    self.assertFalse(res_bm_fail["ok"])
+                    self.assertEqual(res_bm_fail["action"], "ego_space_unavailable")
+                    self.assertEqual(res_bm_fail["ego_space"], "AF Enterprises")
+                    u32.SetForegroundWindow.assert_not_called()
+                    m_fallback_popen.assert_not_called()
+
+                    res_cm = win_tools.launch_app("ChatMuse")
+                    self.assertTrue(res_cm["ok"])
+                    self.assertEqual(res_cm["action"], "focused_open_window")
+                    self.assertTrue(res_cm["silent"])
+                    u32.SetForegroundWindow.assert_called_with(301)
+
+                # 2. If ego_space IS verified, open_bookmark opens in matched ego_space profile or verified TaskSpace
+                u32_empty, k32_empty = _make_fake_win32([], foreground_hwnd=0)
+                with (
+                    patch.object(win_tools, "_win32", return_value=(u32_empty, k32_empty)),
+                    patch.object(win_tools, "_query_ego_spaces", return_value=[{"id": 1, "profileId": "Profile 4", "profileName": "AF Enterprises", "ownership": "user"}]),
+                    patch.object(win_tools, "_find_ego_exe", return_value=r"C:\ego\ego.exe"),
+                    patch.object(win_tools.subprocess, "Popen") as m_popen,
+                ):
+                    res_open = win_tools.launch_app("AF Enterprises Muse")
+                    self.assertTrue(res_open["ok"])
+                    self.assertTrue(res_open["silent"])
+                    self.assertEqual(res_open["action"], "opened_ego_space")
+                    self.assertEqual(res_open["profile_id"], "Profile 4")
+                    m_popen.assert_called_once()
+                    self.assertIn("--profile-directory=Profile 4", m_popen.call_args[0][0])
+
+                # 3. TaskSpace path uses exact hostname check (not query-string substring) and verifies receipt
+                with (
+                    patch.object(win_tools, "_win32", return_value=(u32_empty, k32_empty)),
+                    patch.object(win_tools, "_query_ego_spaces", return_value=[{"id": 7, "name": "AF Enterprises", "ownership": "agent"}]),
+                    patch.object(win_tools, "_run_ego_browser_script", return_value=(True, '{"ok": true, "reused": true, "finalUrl": "https://muse.ai/app"}')) as m_ego_js,
+                ):
+                    res_ts = win_tools.launch_app("AF Enterprises Muse")
+                    self.assertTrue(res_ts["ok"])
+                    self.assertTrue(res_ts["silent"])
+                    self.assertEqual(res_ts["action"], "opened_ego_space")
+                    js_src = m_ego_js.call_args[0][0]
+                    self.assertIn("new URL(", js_src)
+                    self.assertNotIn(".includes(", js_src)
+
+                self.assertTrue(win_tools.remove_bookmark("AF Enterprises Muse"))
+                self.assertEqual(win_tools.load_bookmarks(), [])
+
+    def test_window_switch_verifies_foreground_and_paste_focus_protection(self):
+        windows = [
+            {"hwnd": 101, "title": "Muse", "process": "ego.exe", "pid": 2001, "minimized": False},
+            {"hwnd": 102, "title": "Explorer", "process": "explorer.exe", "pid": 2002, "minimized": False},
+        ]
+        u32, k32 = _make_fake_win32(windows, foreground_hwnd=101)
+        # Simulate SetForegroundWindow moving foreground to 102
+        u32.SetForegroundWindow.side_effect = lambda h: setattr(u32.GetForegroundWindow, "return_value", h) or 1
+        with (
+            patch.object(win_tools, "_win32", return_value=(u32, k32)),
+            patch.object(win_tools, "_is_window_cloaked", return_value=False),
+        ):
+            sw = win_tools.window_control("switch", target="Explorer")
+            self.assertTrue(sw["ok"])
+            self.assertTrue(sw["verified_foreground"])
+            self.assertEqual(sw["foreground_hwnd"], 102)
+
+            # Focus-protected paste_text: foreground is now 102, expected was 101 -> copies WITHOUT SendInput
+            with patch.object(win_tools, "copy_to_clipboard", return_value={"ok": True, "action": "copied", "chars": 5}) as m_clip:
+                res_focus_changed = win_tools.paste_text("hello", settle_s=0.0, expected_hwnd=101)
+            self.assertFalse(res_focus_changed["ok"])
+            self.assertTrue(res_focus_changed["copied"])
+            self.assertFalse(res_focus_changed["pasted"])
+            self.assertTrue(res_focus_changed["focus_changed"])
+            self.assertIn("copied to clipboard", res_focus_changed["error"].lower())
+            m_clip.assert_called_once_with("hello")
+            u32.SendInput.assert_not_called()
+
+            # When foreground matches expected_hwnd (102), SendInput proceeds normally
+            u32.GetAsyncKeyState.return_value = 0
+            u32.SendInput.return_value = 4
+            with patch.object(win_tools, "copy_to_clipboard", return_value={"ok": True, "action": "copied", "chars": 5}):
+                res_ok = win_tools.paste_text("hello", settle_s=0.0, expected_hwnd=102)
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["pasted"])
+            u32.SendInput.assert_called_once()
 
 
 class TestPhoneContactsAndNotificationFilter(unittest.TestCase):
@@ -425,13 +555,46 @@ class TestGideonWinWiringIntegration(unittest.TestCase):
             self.assertEqual(res["intent"], "window_control")
             m_wc.assert_called_once_with(exp_act, "")
 
-        # Warm Gideon fast-lane reflex path
-        with patch.object(win_tools, "window_control", return_value={"ok": True, "action": "restore", "title": "App"}) as m_wc:
+        # Warm Gideon fast-lane reflex path (must NOT speak on ok: True)
+        with patch.object(win_tools, "window_control", return_value={"ok": True, "action": "restore", "title": "App", "silent": True}) as m_wc:
             wres = asyncio.run(daemon.handle_warm_gideon_transcript("unmaximize"))
         self.assertEqual(wres["handled_by"], "warm_gideon_reflex")
         self.assertEqual(wres["intent"], "window_control")
         self.assertEqual(wres["action"], "restore")
+        self.assertEqual(wres["reply"], "")
         m_wc.assert_called_once_with("restore", "")
+        self.assertEqual(spoken, [])
+
+        # Per-turn execution ledger: same turn deduplicates identical switch, distinct turns both execute
+        with patch.object(win_tools, "window_control", return_value={"ok": True, "action": "switch", "title": "ego", "silent": True}) as m_sw:
+            tok1 = gideon_win._CURRENT_TURN_ID.set("turn-switch-1")
+            try:
+                s1 = asyncio.run(daemon._execute_live_tool("window_control", {"action": "switch", "target": ""}))
+                s2 = asyncio.run(daemon._execute_live_tool("window_control", {"action": "switch", "target": ""}))
+            finally:
+                gideon_win._CURRENT_TURN_ID.reset(tok1)
+            tok2 = gideon_win._CURRENT_TURN_ID.set("turn-switch-2")
+            try:
+                s3 = asyncio.run(daemon._execute_live_tool("window_control", {"action": "switch", "target": ""}))
+            finally:
+                gideon_win._CURRENT_TURN_ID.reset(tok2)
+        self.assertTrue(s1["ok"])
+        self.assertTrue(s2["ok"])
+        self.assertTrue(s2.get("deduplicated"))
+        self.assertTrue(s3["ok"])
+        self.assertFalse(s3.get("deduplicated"))
+        self.assertEqual(m_sw.call_count, 2)
+
+        # manage_bookmark dispatch
+        with tempfile.TemporaryDirectory() as tmp:
+            bm_path = Path(tmp) / "bookmarks.json"
+            with patch.dict(os.environ, {"GIDEON_BOOKMARKS_PATH": str(bm_path)}):
+                b_add = asyncio.run(daemon._execute_live_tool("manage_bookmark", {"action": "add", "name": "Muse", "url": "https://muse.ai", "ego_space": "AF Enterprises"}))
+                self.assertTrue(b_add["ok"])
+                b_list = asyncio.run(daemon._execute_live_tool("manage_bookmark", {"action": "list"}))
+                self.assertEqual(b_list["count"], 1)
+                b_rm = asyncio.run(daemon._execute_live_tool("manage_bookmark", {"action": "remove", "name": "Muse"}))
+                self.assertTrue(b_rm["ok"])
 
     def test_whatsapp_contacts_and_snippet_tool_dispatch(self) -> None:
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
@@ -536,7 +699,7 @@ class TestGideonWinWiringIntegration(unittest.TestCase):
             transcripts = iter(["insert my email", "what is my email address?"])
             pasted_calls: list[tuple[str, bool]] = []
 
-            def _fake_paste(txt, trailing_space=True):
+            def _fake_paste(txt, trailing_space=True, **_kw):
                 pasted_calls.append((txt, trailing_space))
                 return {"ok": True, "action": "pasted", "chars": len(txt)}
 

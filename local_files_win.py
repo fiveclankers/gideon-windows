@@ -1,0 +1,1886 @@
+#!/usr/bin/env python3
+"""Shared Windows local file discovery, working-memory context, and opener.
+
+Addresses Astra UX Audit H01, H07, H08:
+1. ``SessionObjectContext``: thread-safe shared working memory for the current
+   GIDEON session (``last_selected_file``, ``last_opened_file``,
+   ``last_sent_file``, ``last_pulled_file``, ``last_file_results``,
+   WhatsApp context, focused window, active Codex job) with strict
+   recency-based pronoun resolution (``"it"`` / ``"that"`` / ``"second one"``)
+   so a newly discovered local file always beats a stale pulled phone file.
+2. Multi-representation local file discovery (``find_local_files``,
+   ``list_recent_files``, ``resolve_local_file``):
+   - Win32 ``SHGetKnownFolderPath`` resolution (with ``Path.home()`` test-safe
+     fallback) for Downloads, Desktop, Documents, Pictures.
+   - Filters out partial downloads (``.crdownload``, ``.part``, ``.tmp``,
+     ``.partial``, ``~$``), 0-byte files, directories, and OneDrive/cloud
+     reparse placeholders.
+   - Computes Downloads arrival/recency timestamp via ``max(st_ctime, st_mtime)``
+     so files downloaded today with older preserved mtimes still rank new.
+   - Multi-representation matching (case-folded, punctuation-split, compact
+     alphanumeric, acronym/initial expansion, singular/plural, spoken
+     number/unit normalization, and phonetic/edit-distance similarity).
+   - Preserves explicit folder, file-type/extension, supplier/entity, and
+     calendar-date constraints during ranking.
+3. First-class file/folder opener (``open_local_file``): opens validated
+   documents/media via ``os.startfile``, reveals files via ``explorer.exe
+   /select,<path>``, opens known folders directly, and blocks executables/scripts.
+"""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Any, Optional
+import unicodedata
+
+import win_tools
+
+# ---------------------------------------------------------------------------
+# Constants & Extension Classification
+# ---------------------------------------------------------------------------
+
+PARTIAL_DOWNLOAD_SUFFIXES = frozenset(
+    {
+        ".tmp",
+        ".crdownload",
+        ".part",
+        ".partial",
+        ".download",
+        ".opdownload",
+        ".!ut",
+        ".bc!",
+    }
+)
+
+_IGNORED_FILENAMES = frozenset({"desktop.ini", "thumbs.db", ".ds_store"})
+
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+_MEDIA_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"})
+_VIDEO_EXTS = frozenset({".mp4", ".mkv", ".mov", ".webm", ".avi"})
+_ARCHIVE_EXTS = frozenset({".zip", ".7z", ".rar", ".tar", ".gz"})
+_AUDIO_EXTS = frozenset({".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus"})
+_WORD_EXTS = frozenset({".doc", ".docx", ".rtf", ".odt"})
+_SHEET_EXTS = frozenset({".xls", ".xlsx", ".csv", ".ods"})
+_SLIDE_EXTS = frozenset({".ppt", ".pptx", ".odp"})
+_DOC_EXTS = frozenset(
+    {".pdf", ".docx", ".doc", ".txt", ".md", ".xlsx", ".xls", ".pptx", ".ppt", ".csv", ".rtf"}
+)
+
+_BLOCKED_EXECUTABLE_EXTS = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".msi",
+        ".msp",
+        ".msix",
+        ".scr",
+        ".com",
+        ".pif",
+        ".lnk",
+        ".hta",
+        ".reg",
+        ".cpl",
+        ".dll",
+        ".sys",
+    }
+)
+
+# Windows file attribute flags for cloud / OneDrive online-only placeholders
+_FILE_ATTRIBUTE_OFFLINE = 0x00001000
+_FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000
+_FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+_CLOUD_PLACEHOLDER_MASK = (
+    _FILE_ATTRIBUTE_OFFLINE | _FILE_ATTRIBUTE_RECALL_ON_OPEN | _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
+
+_KNOWN_FOLDER_GUIDS = {
+    "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "pictures": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+}
+
+_KNOWN_FOLDER_SUBDIRS = {
+    "downloads": "Downloads",
+    "desktop": "Desktop",
+    "documents": "Documents",
+    "pictures": "Pictures",
+}
+
+_FOLDER_ALIASES: dict[str, str] = {
+    "download": "downloads",
+    "downloads": "downloads",
+    "my downloads": "downloads",
+    "downloads folder": "downloads",
+    "dl": "downloads",
+    "desktop": "desktop",
+    "my desktop": "desktop",
+    "desktop folder": "desktop",
+    "document": "documents",
+    "documents": "documents",
+    "my documents": "documents",
+    "documents folder": "documents",
+    "docs": "documents",
+    "picture": "pictures",
+    "pictures": "pictures",
+    "my pictures": "pictures",
+    "pictures folder": "pictures",
+    "screenshot": "screenshots",
+    "screenshots": "screenshots",
+}
+
+_SPOKEN_NUMBERS: dict[str, str] = {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
+}
+
+_SPOKEN_UNITS: dict[str, str] = {
+    "inch": "in",
+    "inches": "in",
+    "millimeter": "mm",
+    "millimeters": "mm",
+    "millimetre": "mm",
+    "millimetres": "mm",
+    "centimeter": "cm",
+    "centimeters": "cm",
+    "centimetre": "cm",
+    "centimetres": "cm",
+    "meter": "m",
+    "meters": "m",
+    "metre": "m",
+    "metres": "m",
+    "foot": "ft",
+    "feet": "ft",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "gram": "g",
+    "grams": "g",
+    "liter": "l",
+    "liters": "l",
+    "litre": "l",
+    "litres": "l",
+}
+
+_STOP_WORDS = frozenset(
+    {
+        "the",
+        "my",
+        "a",
+        "an",
+        "this",
+        "that",
+        "find",
+        "search",
+        "locate",
+        "look",
+        "get",
+        "open",
+        "show",
+        "reveal",
+        "me",
+        "for",
+        "in",
+        "from",
+        "on",
+        "at",
+        "to",
+        "of",
+        "with",
+        "folder",
+        "directory",
+        "file",
+        "files",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "picture",
+        "pictures",
+        "photo",
+        "photos",
+        "image",
+        "images",
+        "pic",
+        "pics",
+        "video",
+        "videos",
+        "archive",
+        "download",
+        "downloads",
+        "downloaded",
+        "desktop",
+        "recent",
+        "recently",
+        "latest",
+        "newest",
+        "most",
+        "last",
+        "just",
+        "now",
+        "today",
+        "yesterday",
+        "everything",
+        "all",
+        "any",
+        "please",
+        "named",
+        "called",
+        "where",
+        "saved",
+        "stored",
+        "i",
+        "is",
+        "it",
+        "pdf",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "docx",
+        "xlsx",
+        "pptx",
+        "csv",
+        "txt",
+        "zip",
+        "mp3",
+        "mp4",
+        "apk",
+        "older",
+        "earlier",
+        "previous",
+        "what",
+        "where",
+        "which",
+        "who",
+        "did",
+        "do",
+        "does",
+        "have",
+        "has",
+        "had",
+        "are",
+        "was",
+        "were",
+        "there",
+        "here",
+        "any",
+        "some",
+    }
+)
+
+_SOFT_DOC_NOUNS = frozenset(
+    {
+        "quotation",
+        "quotations",
+        "quote",
+        "quotes",
+        "invoice",
+        "invoices",
+        "bill",
+        "bills",
+        "receipt",
+        "receipts",
+        "estimate",
+        "estimates",
+        "proforma",
+    }
+)
+
+_ORDINAL_MAP: dict[str, int] = {
+    "first": 0,
+    "1st": 0,
+    "one": 0,
+    "second": 1,
+    "2nd": 1,
+    "two": 1,
+    "third": 2,
+    "3rd": 2,
+    "three": 2,
+    "fourth": 3,
+    "4th": 3,
+    "four": 3,
+    "fifth": 4,
+    "5th": 4,
+    "five": 4,
+    "sixth": 5,
+    "6th": 5,
+    "seventh": 6,
+    "7th": 6,
+    "eighth": 7,
+    "8th": 7,
+    "ninth": 8,
+    "9th": 8,
+    "tenth": 9,
+    "10th": 9,
+}
+
+_PRONOUN_REF_RE = re.compile(
+    r"^(?:it|that|this|that\s+one|this\s+one|the\s+same|same\s+one|same\s+file|"
+    r"(?:the|that|this)\s+(?:file|document|doc|pdf|picture|photo|image|pic|screenshot|quotation|invoice|attachment|download))$",
+    re.IGNORECASE,
+)
+
+_ORDINAL_REF_RE = re.compile(
+    r"^(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last)"
+    r"(?:\s+(?:one|file|item|result|doc|document|pdf|picture|image|photo))?$",
+    re.IGNORECASE,
+)
+
+_PREVIOUS_REF_RE = re.compile(
+    r"^(?:the\s+)?(?:one\s+before\s+that|previous\s+(?:one|file|item|result)|before\s+that)$",
+    re.IGNORECASE,
+)
+
+_OLDER_MODIFIER_RE = re.compile(r"\b(?:older|earlier|previous)\b", re.IGNORECASE)
+_LATEST_MODIFIER_RE = re.compile(
+    r"\b(?:latest|last|newest|most\s+recent|recent|just\s+now|just\s+downloaded)\b",
+    re.IGNORECASE,
+)
+_ALL_TODAY_RE = re.compile(
+    r"\b(?:everything|all(?:\s+(?:the\s+)?(?:files|downloads|items))?)\b.*\btoday\b"
+    r"|\btoday'?s\s+(?:downloads|files|all)\b",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Path Validation
+# ---------------------------------------------------------------------------
+
+def _norm_path_key(path: Path | str) -> str:
+    try:
+        return os.path.normcase(str(Path(path).resolve(strict=False)))
+    except Exception:
+        return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _is_path_home_patched() -> bool:
+    env_home = os.environ.get("USERPROFILE", "").strip()
+    if not env_home:
+        return False
+    try:
+        return _norm_path_key(Path.home()) != _norm_path_key(Path(env_home))
+    except Exception:
+        return False
+
+
+def _sh_get_known_folder_path(guid_str: str) -> Optional[Path]:
+    """Query Win32 SHGetKnownFolderPath for a GUID string."""
+    if os.name != "nt":
+        return None
+    try:
+        import uuid
+
+        guid_bytes = uuid.UUID(guid_str).bytes_le
+        guid_buf = (ctypes.c_ubyte * 16).from_buffer_copy(guid_bytes)
+        p_path = ctypes.c_wchar_p()
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        hr = shell32.SHGetKnownFolderPath(ctypes.byref(guid_buf), 0, None, ctypes.byref(p_path))
+        try:
+            if hr == 0 and p_path.value:
+                return Path(p_path.value)
+        finally:
+            if p_path.value:
+                ole32.CoTaskMemFree(p_path)
+    except Exception:
+        return None
+    return None
+
+
+def get_known_folder(name: str) -> Path:
+    """Resolve a standard Windows folder using SHGetKnownFolderPath with fallback."""
+    key = str(name or "").strip().lower()
+    canonical = _FOLDER_ALIASES.get(key, key)
+    subdir = _KNOWN_FOLDER_SUBDIRS.get(canonical, "Downloads")
+    if not _is_path_home_patched() and canonical in _KNOWN_FOLDER_GUIDS:
+        resolved = _sh_get_known_folder_path(_KNOWN_FOLDER_GUIDS[canonical])
+        if resolved is not None and resolved.exists():
+            return resolved
+    return Path.home() / subdir
+
+
+def get_known_folders() -> dict[str, Path]:
+    """Return resolved Paths for Downloads, Desktop, Documents, and Pictures."""
+    return {k: get_known_folder(k) for k in ("downloads", "desktop", "documents", "pictures")}
+
+
+def resolve_known_folder(
+    name: str,
+    *,
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a user folder name or alias to an existing/known Path."""
+    cleaned = re.sub(r"^(?:my|the)\s+", "", str(name or "").strip().lower())
+    cleaned = re.sub(r"\s+folder$", "", cleaned).strip()
+    canonical = _FOLDER_ALIASES.get(cleaned)
+    if canonical is None:
+        return None
+    if canonical == "downloads":
+        return Path(downloads_dir) if downloads_dir is not None else get_known_folder("downloads")
+    if canonical == "desktop":
+        return Path(desktop_dir) if desktop_dir is not None else get_known_folder("desktop")
+    if canonical == "documents":
+        return Path(documents_dir) if documents_dir is not None else get_known_folder("documents")
+    if canonical == "pictures":
+        return Path(pictures_dir) if pictures_dir is not None else get_known_folder("pictures")
+    if canonical == "screenshots":
+        pic = Path(pictures_dir) if pictures_dir is not None else get_known_folder("pictures")
+        cand = pic / "Screenshots"
+        if cand.is_dir():
+            return cand
+        onedrive_shots = Path.home() / "OneDrive" / "Pictures" / "Screenshots"
+        if onedrive_shots.is_dir():
+            return onedrive_shots
+        return win_tools.CAPTURES_DIR
+    return None
+
+
+def _is_ignored_search_path(path: Path) -> bool:
+    parts_cf = [p.casefold() for p in path.parts]
+    if "nectarlink" in parts_cf or "transfer_staging" in parts_cf:
+        return True
+    noisy = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin"}
+    return any(p in noisy for p in parts_cf)
+
+
+def _is_cloud_placeholder(st: os.stat_result) -> bool:
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    return bool(attrs & _CLOUD_PLACEHOLDER_MASK)
+
+
+def validate_local_file(path: Path, *, check_readable: bool = False) -> tuple[bool, str]:
+    """Validate that *path* is an existing, non-empty, completed, hydrated local file."""
+    try:
+        if not path.exists():
+            return False, f"File does not exist: {path.name}"
+        if path.is_dir():
+            return False, f"'{path.name}' is a folder, not a file."
+        if not path.is_file():
+            return False, f"'{path.name}' is not a regular file."
+        name_cf = path.name.casefold()
+        if name_cf in _IGNORED_FILENAMES or path.name.startswith("~$"):
+            return False, f"'{path.name}' is a temporary/system file."
+        if path.suffix.lower() in PARTIAL_DOWNLOAD_SUFFIXES:
+            return False, f"'{path.name}' appears to be an incomplete download ({path.suffix})."
+        st = path.stat()
+        if _is_cloud_placeholder(st):
+            return False, f"'{path.name}' is an offline cloud placeholder and not downloaded locally."
+        if st.st_size <= 0:
+            return False, f"'{path.name}' is empty (0 bytes)."
+        if check_readable:
+            try:
+                with path.open("rb"):
+                    pass
+            except PermissionError as exc:
+                return False, f"'{path.name}' is currently locked by another program ({exc})."
+        return True, ""
+    except OSError as exc:
+        return False, f"Cannot access '{path.name}': {exc}"
+
+
+def _file_recency_ts(st: os.stat_result, *, in_downloads: bool) -> float:
+    mtime = float(st.st_mtime)
+    if in_downloads:
+        return max(float(st.st_ctime), mtime)
+    return mtime
+
+
+def _is_in_dir(path: Path, directory: Path) -> bool:
+    try:
+        return _norm_path_key(path.parent) == _norm_path_key(directory)
+    except Exception:
+        return False
+
+
+def _file_record_dict(path: Path, *, in_downloads: bool = False) -> dict[str, Any]:
+    st = path.stat()
+    mtime = float(st.st_mtime)
+    ctime = float(st.st_ctime)
+    recency = max(ctime, mtime) if in_downloads else mtime
+    return {
+        "path": str(path),
+        "filename": path.name,
+        "name": path.name,
+        "short_name": path.stem,
+        "ext": path.suffix.lower(),
+        "size_bytes": int(st.st_size),
+        "modified_ts": mtime,
+        "created_ts": ctime,
+        "recency_ts": recency,
+        "parent_name": path.parent.name,
+    }
+
+
+def _looks_like_explicit_path(raw: str) -> bool:
+    s = str(raw or "").strip().strip('"').strip("'")
+    if not s:
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", s):
+        return True
+    if s.startswith(("\\\\", "~/", "~\\")):
+        return True
+    return ("\\" in s or "/" in s) and not s.startswith(("http://", "https://"))
+
+
+# ---------------------------------------------------------------------------
+# SessionObjectContext (Shared Working Memory)
+# ---------------------------------------------------------------------------
+
+class SessionObjectContext:
+    """Thread-safe shared session working memory for files, WhatsApp, windows, and Codex."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._seq: int = 0
+        self.last_selected_file: Optional[dict[str, Any]] = None
+        self.last_opened_file: Optional[dict[str, Any]] = None
+        self.last_sent_file: Optional[dict[str, Any]] = None
+        self.last_pulled_file: Optional[dict[str, Any]] = None
+        self.last_file_results: list[dict[str, Any]] = []
+        self.last_file_results_meta: Optional[dict[str, Any]] = None
+        self.last_whatsapp_results: list[dict[str, Any]] = []
+        self.last_whatsapp_recipient: Optional[dict[str, Any]] = None
+        self.last_whatsapp_send_batch: Optional[dict[str, Any]] = None
+        self.last_focused_window: Optional[dict[str, Any]] = None
+        self.active_codex_job: Optional[dict[str, Any]] = None
+
+    def reset(self) -> None:
+        with self._lock:
+            self._seq = 0
+            self.last_selected_file = None
+            self.last_opened_file = None
+            self.last_sent_file = None
+            self.last_pulled_file = None
+            self.last_file_results = []
+            self.last_file_results_meta = None
+            self.last_whatsapp_results = []
+            self.last_whatsapp_recipient = None
+            self.last_whatsapp_send_batch = None
+            self.last_focused_window = None
+            self.active_codex_job = None
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _build_file_ref(
+        self,
+        path: Path | str,
+        *,
+        source: str,
+        ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        p = Path(path)
+        ok, _ = validate_local_file(p)
+        if not ok:
+            return None
+        resolved = p.resolve(strict=False)
+        st = resolved.stat()
+        now_ts = float(ts if ts is not None else time.time())
+        return {
+            "path": str(resolved),
+            "name": resolved.name,
+            "filename": resolved.name,
+            "source": str(source or "local"),
+            "ts": now_ts,
+            "seq": self._next_seq(),
+            "size": int(st.st_size),
+            "mtime": float(st.st_mtime),
+            "ctime": float(st.st_ctime),
+            "ext": resolved.suffix.lower(),
+        }
+
+    def record_selected_file(
+        self,
+        path: Path | str,
+        *,
+        source: str = "local_search",
+        ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            ref = self._build_file_ref(path, source=source, ts=ts)
+            if ref is not None:
+                self.last_selected_file = dict(ref)
+            return dict(ref) if ref is not None else None
+
+    def record_opened_file(
+        self,
+        path: Path | str,
+        *,
+        source: str = "open_local_file",
+        ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            ref = self._build_file_ref(path, source=source, ts=ts)
+            if ref is not None:
+                self.last_opened_file = dict(ref)
+                self.last_selected_file = dict(ref)
+            return dict(ref) if ref is not None else None
+
+    def record_sent_file(
+        self,
+        path: Path | str,
+        *,
+        source: str = "send",
+        ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            ref = self._build_file_ref(path, source=source, ts=ts)
+            if ref is not None:
+                self.last_sent_file = dict(ref)
+                self.last_selected_file = dict(ref)
+            return dict(ref) if ref is not None else None
+
+    def record_pulled_file(
+        self,
+        path: Path | str,
+        *,
+        source: str = "phone_pull",
+        ts: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            ref = self._build_file_ref(path, source=source, ts=ts)
+            if ref is not None:
+                self.last_pulled_file = dict(ref)
+                self.last_selected_file = dict(ref)
+            return dict(ref) if ref is not None else None
+
+    def record_file_results(
+        self,
+        paths: list[Path | str],
+        *,
+        source: str = "local_search",
+        query: str = "",
+        select_top: bool = False,
+        ts: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        now_ts = float(ts if ts is not None else time.time())
+        with self._lock:
+            refs: list[dict[str, Any]] = []
+            for p in paths:
+                ref = self._build_file_ref(p, source=source, ts=now_ts)
+                if ref is not None:
+                    refs.append(ref)
+            self.last_file_results = [dict(r) for r in refs]
+            self.last_file_results_meta = {
+                "source": source,
+                "query": query,
+                "ts": now_ts,
+                "seq": self._next_seq(),
+                "count": len(refs),
+            }
+            if refs and (select_top or len(refs) == 1):
+                self.last_selected_file = dict(refs[0])
+            return [dict(r) for r in refs]
+
+    def record_whatsapp_results(
+        self,
+        results: list[dict[str, Any]],
+        *,
+        recipient: Optional[dict[str, Any]] = None,
+    ) -> None:
+        with self._lock:
+            self.last_whatsapp_results = [dict(r) for r in results]
+            if recipient is not None:
+                self.last_whatsapp_recipient = dict(recipient)
+
+    def record_whatsapp_recipient(self, recipient: Optional[dict[str, Any]]) -> None:
+        with self._lock:
+            self.last_whatsapp_recipient = dict(recipient) if recipient is not None else None
+
+    def record_whatsapp_send_batch(self, batch: Optional[dict[str, Any]]) -> None:
+        with self._lock:
+            self.last_whatsapp_send_batch = dict(batch) if batch is not None else None
+
+    def record_focused_window(self, window_info: Optional[dict[str, Any]]) -> None:
+        with self._lock:
+            self.last_focused_window = dict(window_info) if window_info is not None else None
+
+    def set_active_codex_job(self, job: Optional[dict[str, Any]]) -> None:
+        with self._lock:
+            self.active_codex_job = dict(job) if job is not None else None
+
+    def _ordered_active_refs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            refs = [
+                r
+                for r in (
+                    self.last_selected_file,
+                    self.last_opened_file,
+                    self.last_sent_file,
+                    self.last_pulled_file,
+                )
+                if isinstance(r, dict) and r.get("path")
+            ]
+            refs.sort(key=lambda r: (float(r.get("ts") or 0.0), int(r.get("seq") or 0)), reverse=True)
+            return [dict(r) for r in refs]
+
+    def get_file_results(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.last_file_results]
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "last_selected_file": dict(self.last_selected_file) if self.last_selected_file else None,
+                "last_opened_file": dict(self.last_opened_file) if self.last_opened_file else None,
+                "last_sent_file": dict(self.last_sent_file) if self.last_sent_file else None,
+                "last_pulled_file": dict(self.last_pulled_file) if self.last_pulled_file else None,
+                "last_file_results": [dict(r) for r in self.last_file_results],
+                "last_whatsapp_results": [dict(r) for r in self.last_whatsapp_results],
+                "last_whatsapp_recipient": dict(self.last_whatsapp_recipient) if self.last_whatsapp_recipient else None,
+                "last_whatsapp_send_batch": dict(self.last_whatsapp_send_batch) if self.last_whatsapp_send_batch else None,
+                "last_focused_window": dict(self.last_focused_window) if self.last_focused_window else None,
+                "active_codex_job": dict(self.active_codex_job) if self.active_codex_job else None,
+            }
+
+
+SESSION_CONTEXT = SessionObjectContext()
+
+
+def get_session_context() -> SessionObjectContext:
+    return SESSION_CONTEXT
+
+
+def reset_session_context() -> None:
+    SESSION_CONTEXT.reset()
+
+
+def _revalidate_ref(ref: dict[str, Any]) -> dict[str, Any]:
+    raw_path = str(ref.get("path") or "")
+    p = Path(raw_path)
+    ok, err = validate_local_file(p)
+    if not ok:
+        return {
+            "ok": False,
+            "status": "missing_reference",
+            "path": raw_path,
+            "filename": p.name or str(ref.get("name") or ""),
+            "error": err or f"Referenced file '{p.name}' is no longer available.",
+        }
+    st = p.stat()
+    cur_mtime = float(st.st_mtime)
+    cur_size = int(st.st_size)
+    orig_mtime = float(ref.get("mtime") or cur_mtime)
+    orig_size = int(ref.get("size") or cur_size)
+    modified = (abs(cur_mtime - orig_mtime) > 1e-3) or (cur_size != orig_size)
+    return {
+        "ok": True,
+        "status": "resolved",
+        "path": str(p),
+        "filename": p.name,
+        "name": p.name,
+        "short_name": p.stem,
+        "ext": p.suffix.lower(),
+        "size_bytes": cur_size,
+        "modified_ts": cur_mtime,
+        "created_ts": float(st.st_ctime),
+        "source": ref.get("source", "session_context"),
+        "revalidated": True,
+        "modified_since_selected": modified,
+    }
+
+
+def is_session_reference_query(query: str) -> bool:
+    q = " ".join(str(query or "").split()).strip()
+    if not q:
+        return True
+    return bool(_PRONOUN_REF_RE.match(q) or _ORDINAL_REF_RE.match(q) or _PREVIOUS_REF_RE.match(q))
+
+
+def resolve_file_reference(
+    query: str = "it",
+    *,
+    ctx: Optional[SessionObjectContext] = None,
+    allowed_exts: Optional[frozenset[str]] = None,
+) -> dict[str, Any]:
+    """Resolve pronoun/ordinal references (``"it"``, ``"that"``, ``"second one"``) safely."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    q = " ".join(str(query or "").split()).strip()
+
+    # 1. Explicit ordinal against last_file_results ("the second one", "first", "last one")
+    ord_m = _ORDINAL_REF_RE.match(q)
+    if ord_m:
+        results = context.get_file_results()
+        if not results:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "I don't have a recent file list to pick from.",
+            }
+        token = ord_m.group(1).lower()
+        idx = -1 if token == "last" else _ORDINAL_MAP.get(token, -1)
+        if token != "last" and (idx < 0 or idx >= len(results)):
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": f"There are only {len(results)} files in the recent results.",
+            }
+        chosen = results[idx]
+        reval = _revalidate_ref(chosen)
+        if reval.get("ok"):
+            context.record_selected_file(reval["path"], source="ordinal_reference")
+            reval["resolution"] = "ordinal_reference"
+        return reval
+
+    # 2. "the one before that" / "previous one"
+    if _PREVIOUS_REF_RE.match(q):
+        results = context.get_file_results()
+        if len(results) < 2:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "There isn't an earlier file in the recent results.",
+            }
+        active_refs = context._ordered_active_refs()
+        cur_key = _norm_path_key(active_refs[0]["path"]) if active_refs else ""
+        target_ref = results[1]
+        for idx, item in enumerate(results):
+            if _norm_path_key(item["path"]) == cur_key and idx + 1 < len(results):
+                target_ref = results[idx + 1]
+                break
+        reval = _revalidate_ref(target_ref)
+        if reval.get("ok"):
+            context.record_selected_file(reval["path"], source="previous_reference")
+            reval["resolution"] = "previous_reference"
+        return reval
+
+    # 3. Pronoun ("it", "that", "this", "that pdf", "that picture")
+    if not q or _PRONOUN_REF_RE.match(q):
+        req_exts = allowed_exts if allowed_exts is not None else _extract_exts_from_text(q)
+        refs = context._ordered_active_refs()
+        if not refs:
+            results = context.get_file_results()
+            if results:
+                refs = [results[0]]
+        if not refs:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": "No recent file is selected in this session.",
+            }
+
+        # Check most recent ref first; only filter by explicit type hint when user named one (e.g. "that pdf")
+        chosen: Optional[dict[str, Any]] = None
+        if req_exts is None:
+            chosen = refs[0]
+        else:
+            for r in refs:
+                if Path(str(r["path"])).suffix.lower() in req_exts:
+                    chosen = r
+                    break
+            if chosen is None:
+                for r in context.get_file_results():
+                    if Path(str(r["path"])).suffix.lower() in req_exts:
+                        chosen = r
+                        break
+            if chosen is None:
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "error": f"No recent matching file found for '{q}'.",
+                }
+
+        reval = _revalidate_ref(chosen)
+        if reval.get("ok"):
+            reval["resolution"] = "session_reference"
+        return reval
+
+    return {
+        "ok": False,
+        "status": "not_a_reference",
+        "error": f"'{q}' is not a session file reference.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-Representation Normalization & Matching
+# ---------------------------------------------------------------------------
+
+def _fold_unicode(text: str) -> str:
+    raw = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in raw if not unicodedata.combining(ch)).casefold()
+
+
+def _singularize(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def _filename_phonetic_key(token: str) -> str:
+    t = _fold_unicode(token)
+    t = re.sub(r"[^a-z0-9]", "", t)
+    if not t:
+        return ""
+    t = t.replace("chh", "c").replace("ch", "c").replace("sh", "s").replace("zh", "z")
+    t = t.replace("ph", "f").replace("bh", "b").replace("dh", "d").replace("gh", "g")
+    t = t.replace("jh", "j").replace("kh", "k").replace("th", "t")
+    t = t.replace("x", "ks").replace("ck", "k").replace("qu", "k").replace("q", "k")
+    t = re.sub(r"c(?=[ei])", "s", t)
+    t = t.replace("c", "k").replace("w", "v")
+    t = re.sub(r"ai|ay", "e", t)
+    t = re.sub(r"ee|ii|iy", "i", t)
+    t = re.sub(r"oo|uu", "u", t)
+    t = t.replace("aa", "a")
+    t = re.sub(r"au|ou|ow", "o", t)
+    t = re.sub(r"([a-z])\1+", r"\1", t)
+    t = re.sub(r"(?<=[a-z])h$", "", t)
+    return t
+
+
+def _split_alnum_subtokens(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    for tok in tokens:
+        out.append(tok)
+        parts = re.findall(r"[a-z]+|[0-9]+", tok)
+        if len(parts) > 1:
+            out.extend(parts)
+    return out
+
+
+def _collapse_initials(tokens: list[str]) -> list[str]:
+    """Collapse adjacent single-letter tokens (e.g. ['a', 'f'] -> 'af', ['s','r','j'] -> 'srj')."""
+    merged: list[str] = []
+    buf: list[str] = []
+    for tok in tokens:
+        if len(tok) == 1 and tok.isalpha():
+            buf.append(tok)
+        else:
+            if len(buf) >= 2:
+                merged.append("".join(buf))
+            buf.clear()
+    if len(buf) >= 2:
+        merged.append("".join(buf))
+    return merged
+
+
+def _damerau_levenshtein_le1(a: str, b: str) -> bool:
+    """Fast check whether edit distance between *a* and *b* is <= 1."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        diffs = [i for i in range(la) if a[i] != b[i]]
+        if len(diffs) <= 1:
+            return True
+        if len(diffs) == 2:
+            i, j = diffs
+            return j == i + 1 and a[i] == b[j] and a[j] == b[i]
+        return False
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            j += 1
+        else:
+            return False
+    return True
+
+
+class _FileRepresentation:
+    __slots__ = (
+        "path",
+        "name_cf",
+        "stem_cf",
+        "ext",
+        "tokens",
+        "subtokens",
+        "stems",
+        "merged_initials",
+        "adjacent_pairs",
+        "compact",
+        "phonetic_tokens",
+    )
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.name_cf = _fold_unicode(path.name)
+        self.stem_cf = _fold_unicode(path.stem)
+        self.ext = path.suffix.lower()
+        base_tokens = [t for t in re.split(r"[^a-z0-9]+", self.stem_cf) if t]
+        self.tokens = base_tokens
+        self.subtokens = _split_alnum_subtokens(base_tokens)
+        self.stems = [_singularize(t) for t in self.subtokens]
+        self.merged_initials = _collapse_initials(base_tokens)
+        self.adjacent_pairs = [
+            base_tokens[i] + base_tokens[i + 1] for i in range(len(base_tokens) - 1)
+        ] + [
+            _singularize(base_tokens[i]) + _singularize(base_tokens[i + 1])
+            for i in range(len(base_tokens) - 1)
+        ]
+        self.compact = "".join(base_tokens)
+        self.phonetic_tokens = [_filename_phonetic_key(t) for t in self.subtokens if t]
+
+
+def _extract_exts_from_text(text: str) -> Optional[frozenset[str]]:
+    low = _fold_unicode(text)
+    if re.search(r"\bpdf\b", low) or low.endswith(".pdf"):
+        return frozenset({".pdf"})
+    if re.search(r"\bpng\b", low) or low.endswith(".png"):
+        return frozenset({".png"})
+    if re.search(r"\b(?:jpg|jpeg)\b", low) or low.endswith((".jpg", ".jpeg")):
+        return frozenset({".jpg", ".jpeg"})
+    if re.search(r"\b(?:image|images|photo|photos|picture|pictures|pic|pics|webp)\b", low):
+        return _MEDIA_IMAGE_EXTS
+    if re.search(r"\b(?:excel|xlsx?|spreadsheet|csv)\b", low):
+        return _SHEET_EXTS
+    if re.search(r"\b(?:word|docx)\b", low):
+        return _WORD_EXTS
+    if re.search(r"\b(?:ppt|pptx|powerpoint|presentation|slides?)\b", low):
+        return _SLIDE_EXTS
+    if re.search(r"\b(?:video|videos|mp4|mkv|mov|avi|webm)\b", low):
+        return _VIDEO_EXTS
+    if re.search(r"\b(?:zip|archive|rar|7z)\b", low):
+        return _ARCHIVE_EXTS
+    if re.search(r"\b(?:mp3|audio|flac|wav|song|recording)\b", low):
+        return _AUDIO_EXTS
+    if re.search(r"\b(?:document|documents|doc|docs)\b", low):
+        return _DOC_EXTS
+    return None
+
+
+def _extract_folder_from_text(text: str) -> Optional[str]:
+    low = _fold_unicode(text)
+    if re.search(
+        r"\b(?:in|from|on|inside)\s+(?:my\s+)?downloads?\b"
+        r"|\b(?:my\s+)?downloads\b"
+        r"|\bdownloads?\s+folder\b"
+        r"|\bdownloaded\b",
+        low,
+    ):
+        return "downloads"
+    if re.search(r"\b(?:in|from|on|inside)\s+(?:my\s+)?desktop\b|\b(?:my\s+)?desktop\b", low):
+        return "desktop"
+    if re.search(
+        r"\b(?:in|from|on|inside)\s+(?:my\s+)?documents?\b"
+        r"|\bmy\s+documents\b"
+        r"|\bdocuments?\s+folder\b",
+        low,
+    ):
+        return "documents"
+    if re.search(
+        r"\b(?:in|from|on|inside)\s+(?:my\s+)?pictures?\b"
+        r"|\bmy\s+pictures\b"
+        r"|\bpictures?\s+folder\b",
+        low,
+    ):
+        return "pictures"
+    return None
+
+
+def _extract_date_from_text(text: str) -> Optional[date]:
+    low = _fold_unicode(text)
+    today = datetime.now().date()
+    if re.search(r"\btoday'?s?\b", low):
+        return today
+    if re.search(r"\byesterday'?s?\b", low):
+        return today - timedelta(days=1)
+    return None
+
+
+def _parse_query_constraints(
+    query: str,
+    *,
+    folder: str = "",
+    allowed_exts: Optional[frozenset[str]] = None,
+    date_filter: Optional[date] = None,
+) -> dict[str, Any]:
+    raw = str(query or "").strip().strip('"').strip("'")
+    explicit_folder = resolve_known_folder(folder) if folder else None
+    folder_key = _FOLDER_ALIASES.get(folder.strip().lower(), folder.strip().lower()) if folder else ""
+    if not folder_key:
+        folder_key = _extract_folder_from_text(raw) or ""
+
+    exts = allowed_exts if allowed_exts is not None else _extract_exts_from_text(raw)
+    target_date = date_filter if date_filter is not None else _extract_date_from_text(raw)
+    wants_latest = bool(_LATEST_MODIFIER_RE.search(raw))
+    wants_older = bool(_OLDER_MODIFIER_RE.search(raw))
+    all_today = bool(_ALL_TODAY_RE.search(raw))
+
+    # Strip English contractions before splitting so "what's" -> "what" (stopword) instead of "what" + "s"
+    folded = _fold_unicode(raw)
+    folded = re.sub(r"['’](?:s|ve|re|ll|d|m|t)\b", "", folded)
+    raw_tokens = [t for t in re.split(r"[^a-z0-9]+", folded) if t]
+
+    # Normalize spoken numbers & units while building subject tokens
+    normalized_tokens: list[str] = []
+    for tok in raw_tokens:
+        if tok in _STOP_WORDS:
+            continue
+        mapped = _SPOKEN_NUMBERS.get(tok) or _SPOKEN_UNITS.get(tok) or tok
+        normalized_tokens.append(mapped)
+
+    # Collapse spaced single-letter acronyms (e.g. "S R J" -> "srj")
+    collapsed_tokens: list[str] = []
+    letter_run: list[str] = []
+    for tok in normalized_tokens:
+        if len(tok) == 1 and tok.isalpha():
+            letter_run.append(tok)
+        else:
+            if len(letter_run) >= 2:
+                collapsed_tokens.append("".join(letter_run))
+            elif len(letter_run) == 1:
+                collapsed_tokens.append(letter_run[0])
+            letter_run.clear()
+            collapsed_tokens.append(tok)
+    if len(letter_run) >= 2:
+        collapsed_tokens.append("".join(letter_run))
+    elif len(letter_run) == 1:
+        collapsed_tokens.append(letter_run[0])
+
+    # Split into distinctive core tokens and soft business-document nouns
+    non_soft = [t for t in collapsed_tokens if t not in _SOFT_DOC_NOUNS]
+    if non_soft:
+        core_tokens = non_soft
+        soft_tokens = [t for t in collapsed_tokens if t in _SOFT_DOC_NOUNS]
+    else:
+        core_tokens = collapsed_tokens
+        soft_tokens = []
+
+    return {
+        "raw": raw,
+        "folded": folded,
+        "folder": folder_key,
+        "explicit_folder": explicit_folder,
+        "allowed_exts": exts,
+        "date_filter": target_date,
+        "wants_latest": wants_latest,
+        "wants_older": wants_older,
+        "all_today": all_today,
+        "core_tokens": core_tokens,
+        "soft_tokens": soft_tokens,
+        "all_subject_tokens": collapsed_tokens,
+    }
+
+
+def _score_single_token(qt: str, cand: _FileRepresentation, *, total_core_tokens: int) -> float:
+    """Score one query token against a candidate file's multi-representations."""
+    qt_stem = _singularize(qt)
+    qt_phon = _filename_phonetic_key(qt)
+
+    if qt in cand.tokens or qt in cand.subtokens:
+        return 1.0
+    if qt_stem in cand.stems:
+        return 0.96
+    if qt in cand.merged_initials:
+        return 0.95
+    if qt in cand.adjacent_pairs or qt_stem in cand.adjacent_pairs:
+        return 0.94
+    if len(qt) >= 4 and (qt in cand.compact or qt_stem in cand.compact):
+        return 0.92
+
+    # Single-letter initial (e.g. "J Jagdamba" -> "Jay-Jagdamba")
+    if len(qt) == 1 and qt.isalpha():
+        if total_core_tokens >= 2 and any(t.startswith(qt) for t in cand.tokens):
+            return 0.82
+        return 0.0
+
+    # Token prefix or stem prefix (e.g. "fire" in "firebricks", "brick" in "firebricks")
+    for ct, ct_stem in zip(cand.subtokens, cand.stems):
+        if len(qt) >= 3 and (ct.startswith(qt) or ct_stem.startswith(qt_stem)):
+            return 0.85
+        if len(qt_stem) >= 4 and qt_stem in ct:
+            return 0.84
+
+    # Phonetic match (e.g. "jai" vs "jay")
+    if qt_phon and len(qt_phon) >= 2 and qt_phon in cand.phonetic_tokens:
+        return 0.88
+
+    # Modest spelling / edit distance
+    if len(qt) >= 4:
+        for ct in cand.subtokens:
+            if len(ct) >= 4 and (_damerau_levenshtein_le1(qt, ct) or SequenceMatcher(None, qt, ct).ratio() >= 0.82):
+                return 0.80
+
+    return 0.0
+
+
+def _score_candidate(cand: _FileRepresentation, parsed: dict[str, Any]) -> tuple[int, float]:
+    """Return ``(tier, score)`` for candidate; ``(0, 0.0)`` means rejected."""
+    core_tokens: list[str] = parsed["core_tokens"]
+    soft_tokens: list[str] = parsed["soft_tokens"]
+    raw_cf = parsed["folded"]
+
+    # Exact full filename or stem match
+    if raw_cf and cand.name_cf == raw_cf:
+        return 4, 100.0
+    if raw_cf and cand.stem_cf == raw_cf:
+        return 3, 95.0
+
+    # Recency-only query (no subject tokens, e.g. "latest pdf", "what's in my downloads")
+    if not core_tokens:
+        return 1, 50.0
+
+    # Adjacent merged core token check (e.g. "fire"+"brick" -> "firebrick" in "firebricks")
+    merged_pairs_hit: set[int] = set()
+    for i in range(len(core_tokens) - 1):
+        pair = core_tokens[i] + core_tokens[i + 1]
+        pair_stem = _singularize(core_tokens[i]) + _singularize(core_tokens[i + 1])
+        if len(pair) >= 5 and (pair in cand.compact or pair_stem in cand.compact):
+            merged_pairs_hit.add(i)
+            merged_pairs_hit.add(i + 1)
+
+    token_scores: list[float] = []
+    for idx, qt in enumerate(core_tokens):
+        sc = _score_single_token(qt, cand, total_core_tokens=len(core_tokens))
+        if sc < 0.75 and idx in merged_pairs_hit:
+            sc = 0.90
+        if sc < 0.75:
+            return 0, 0.0
+        token_scores.append(sc)
+
+    avg_core = sum(token_scores) / len(token_scores)
+    soft_bonus = 0.0
+    if soft_tokens:
+        soft_hits = sum(
+            1.0
+            for st in soft_tokens
+            if _score_single_token(st, cand, total_core_tokens=len(core_tokens) + len(soft_tokens)) >= 0.75
+        )
+        soft_bonus = 0.5 * (soft_hits / len(soft_tokens))
+
+    # Tier 2 if all core tokens matched cleanly at >= 0.90, else Tier 1
+    tier = 2 if min(token_scores) >= 0.90 else 1
+    return tier, avg_core * 10.0 + soft_bonus
+
+
+# ---------------------------------------------------------------------------
+# Discovery, Recency Listing, and Resolution
+# ---------------------------------------------------------------------------
+
+def _scan_directory(
+    directory: Path,
+    *,
+    in_downloads: bool = False,
+    allowed_exts: Optional[frozenset[str]] = None,
+    date_filter: Optional[date] = None,
+) -> list[dict[str, Any]]:
+    if not directory or not directory.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    p = Path(entry.path)
+                    if allowed_exts is not None and p.suffix.lower() not in allowed_exts:
+                        continue
+                    ok, _ = validate_local_file(p)
+                    if not ok:
+                        continue
+                    meta = _file_record_dict(p, in_downloads=in_downloads)
+                    if date_filter is not None:
+                        local_day = datetime.fromtimestamp(meta["recency_ts"]).date()
+                        if local_day != date_filter:
+                            continue
+                    out.append(meta)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    out.sort(key=lambda m: (m["recency_ts"], m["modified_ts"]), reverse=True)
+    return out
+
+
+def _default_scoped_dirs(
+    *,
+    folder: str = "",
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+    screenshot_dirs: Optional[list[Path]] = None,
+) -> tuple[list[tuple[Path, bool]], Optional[Path]]:
+    dl = Path(downloads_dir) if downloads_dir is not None else get_known_folder("downloads")
+    desk = Path(desktop_dir) if desktop_dir is not None else get_known_folder("desktop")
+    docs = Path(documents_dir) if documents_dir is not None else get_known_folder("documents")
+    pics = Path(pictures_dir) if pictures_dir is not None else get_known_folder("pictures")
+
+    if folder:
+        target = resolve_known_folder(
+            folder,
+            downloads_dir=dl,
+            desktop_dir=desk,
+            documents_dir=docs,
+            pictures_dir=pics,
+        )
+        if target is not None:
+            return [(target, _norm_path_key(target) == _norm_path_key(dl))], dl
+
+    dirs: list[tuple[Path, bool]] = [
+        (dl, True),
+        (desk, False),
+        (docs, False),
+    ]
+    if screenshot_dirs is not None:
+        for sd in screenshot_dirs:
+            dirs.append((Path(sd), False))
+    else:
+        dirs.append((pics / "Screenshots", False))
+        dirs.append((pics, False))
+        dirs.append((win_tools.CAPTURES_DIR, False))
+
+    deduped: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+    for d, is_dl in dirs:
+        k = _norm_path_key(d)
+        if k not in seen:
+            seen.add(k)
+            deduped.append((d, is_dl))
+    return deduped, dl
+
+
+def list_recent_files(
+    folder: str = "downloads",
+    *,
+    limit: int = 3,
+    all_today: bool = False,
+    query: str = "",
+    allowed_exts: Optional[frozenset[str]] = None,
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+    ctx: Optional[SessionObjectContext] = None,
+) -> dict[str, Any]:
+    """List recent completed files in a known folder (defaults to top 3 newest)."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    parsed = _parse_query_constraints(query, folder=folder, allowed_exts=allowed_exts)
+    effective_folder = parsed["folder"] or "downloads"
+    effective_all_today = bool(all_today or parsed["all_today"])
+    effective_date = datetime.now().date() if effective_all_today else parsed["date_filter"]
+    effective_exts = parsed["allowed_exts"]
+
+    dl = Path(downloads_dir) if downloads_dir is not None else get_known_folder("downloads")
+    target_dir = resolve_known_folder(
+        effective_folder,
+        downloads_dir=dl,
+        desktop_dir=desktop_dir,
+        documents_dir=documents_dir,
+        pictures_dir=pictures_dir,
+    )
+    if target_dir is None or not target_dir.is_dir():
+        return {
+            "ok": False,
+            "folder": effective_folder,
+            "error": f"Folder '{effective_folder}' was not found.",
+            "files": [],
+        }
+
+    is_dl = _norm_path_key(target_dir) == _norm_path_key(dl)
+    items = _scan_directory(
+        target_dir,
+        in_downloads=is_dl,
+        allowed_exts=effective_exts,
+        date_filter=effective_date,
+    )
+
+    total_matching = len(items)
+    if not effective_all_today:
+        cap = max(1, int(limit))
+        items = items[:cap]
+
+    context.record_file_results(
+        [Path(m["path"]) for m in items],
+        source=f"recent_{effective_folder}",
+        query=query or f"recent {effective_folder}",
+        select_top=(len(items) == 1),
+    )
+
+    names = [m["filename"] for m in items]
+    if not items:
+        summary = f"No matching files found in {effective_folder.title()}."
+    elif effective_all_today:
+        summary = f"Found {len(items)} files in {effective_folder.title()} from today."
+    else:
+        summary = f"Recent in {effective_folder.title()}: " + ", ".join(names) + "."
+
+    return {
+        "ok": True,
+        "folder": effective_folder,
+        "folder_path": str(target_dir),
+        "count": len(items),
+        "total_matching": total_matching,
+        "all_today": effective_all_today,
+        "files": items,
+        "spoken_summary": summary,
+    }
+
+
+def find_local_files(
+    query: str = "",
+    *,
+    folder: str = "",
+    limit: int = 5,
+    allowed_exts: Optional[frozenset[str]] = None,
+    date_filter: Optional[date] = None,
+    use_everything: bool = True,
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+    screenshot_dirs: Optional[list[Path]] = None,
+    ctx: Optional[SessionObjectContext] = None,
+) -> dict[str, Any]:
+    """Search local files across scoped folders + Everything with strict constraints."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    q_raw = str(query or "").strip().strip('"').strip("'")
+    if not q_raw and not folder:
+        return {"ok": False, "status": "invalid", "error": "Missing search query.", "results": []}
+
+    parsed = _parse_query_constraints(
+        q_raw,
+        folder=folder,
+        allowed_exts=allowed_exts,
+        date_filter=date_filter,
+    )
+
+    # Pure recency listing shortcut when no subject tokens exist and user asked for today/recent list
+    if not parsed["core_tokens"] and (parsed["all_today"] or not parsed["wants_latest"]):
+        recent = list_recent_files(
+            folder=parsed["folder"] or "downloads",
+            limit=limit,
+            all_today=parsed["all_today"],
+            query=q_raw,
+            allowed_exts=parsed["allowed_exts"],
+            downloads_dir=downloads_dir,
+            desktop_dir=desktop_dir,
+            documents_dir=documents_dir,
+            pictures_dir=pictures_dir,
+            ctx=context,
+        )
+        return {
+            **recent,
+            "status": "found" if recent.get("files") else "not_found",
+            "results": recent.get("files", []),
+        }
+
+    scoped_dirs, dl_dir = _default_scoped_dirs(
+        folder=parsed["folder"],
+        downloads_dir=downloads_dir,
+        desktop_dir=desktop_dir,
+        documents_dir=documents_dir,
+        pictures_dir=pictures_dir,
+        screenshot_dirs=screenshot_dirs,
+    )
+
+    candidates_meta: dict[str, dict[str, Any]] = {}
+    for d, is_dl in scoped_dirs:
+        for meta in _scan_directory(
+            d,
+            in_downloads=is_dl,
+            allowed_exts=parsed["allowed_exts"],
+            date_filter=parsed["date_filter"],
+        ):
+            k = _norm_path_key(meta["path"])
+            if k not in candidates_meta:
+                candidates_meta[k] = meta
+
+    # Everything IPC fallback for older/unscoped files when folder wasn't strictly scoped
+    # (or when scoped folder scan had no matches and folder wasn't explicitly constrained)
+    ev_error = ""
+    should_query_ev = use_everything and (not parsed["folder"])
+    if should_query_ev and parsed["core_tokens"]:
+        ev_queries = [" ".join(parsed["core_tokens"])]
+        if q_raw and q_raw != ev_queries[0]:
+            ev_queries.insert(0, q_raw)
+        for ev_q in ev_queries[:2]:
+            ev_res = win_tools.everything_search(ev_q, limit=max(15, int(limit) * 4), sort="date_modified_desc")
+            if not ev_res.get("ok"):
+                ev_error = str(ev_res.get("error") or "")
+                continue
+            for row in ev_res.get("results") or []:
+                raw_p = str(row.get("path") or "").strip()
+                if not raw_p:
+                    continue
+                p = Path(raw_p)
+                if _is_ignored_search_path(p):
+                    continue
+                if parsed["allowed_exts"] is not None and p.suffix.lower() not in parsed["allowed_exts"]:
+                    continue
+                ok, _ = validate_local_file(p)
+                if not ok:
+                    continue
+                in_dl = _is_in_dir(p, dl_dir)
+                meta = _file_record_dict(p, in_downloads=in_dl)
+                if parsed["date_filter"] is not None:
+                    if datetime.fromtimestamp(meta["recency_ts"]).date() != parsed["date_filter"]:
+                        continue
+                k = _norm_path_key(p)
+                if k not in candidates_meta:
+                    candidates_meta[k] = meta
+
+    scored: list[tuple[int, float, float, dict[str, Any]]] = []
+    for meta in candidates_meta.values():
+        rep = _FileRepresentation(Path(meta["path"]))
+        tier, match_score = _score_candidate(rep, parsed)
+        if tier <= 0:
+            continue
+        rec_ts = float(meta["recency_ts"])
+        if parsed["wants_older"]:
+            rec_sort = -rec_ts
+        else:
+            rec_sort = rec_ts
+        scored.append((tier, match_score, rec_sort, meta))
+
+    scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    cap = max(1, int(limit))
+    top_items = [row[3] for row in scored[:cap]]
+
+    if not top_items:
+        err = f"No matching local file found for '{q_raw}'."
+        if ev_error and not candidates_meta:
+            err = f"No matching local file found for '{q_raw}' ({ev_error})."
+        return {
+            "ok": False,
+            "status": "not_found",
+            "query": q_raw,
+            "count": 0,
+            "results": [],
+            "error": err,
+        }
+
+    context.record_file_results(
+        [Path(m["path"]) for m in top_items],
+        source="local_search",
+        query=q_raw,
+        select_top=True,
+    )
+
+    return {
+        "ok": True,
+        "status": "found",
+        "query": q_raw,
+        "count": len(top_items),
+        "total_matching": len(scored),
+        "results": top_items,
+        "best": top_items[0],
+        "spoken_summary": f"Found {top_items[0]['filename']}." if len(top_items) == 1 else f"Found {len(top_items)} matching files, newest is {top_items[0]['filename']}.",
+    }
+
+
+def resolve_local_file(
+    query: str = "",
+    *,
+    folder: str = "",
+    limit: int = 5,
+    allowed_exts: Optional[frozenset[str]] = None,
+    allow_ambiguous: bool = True,
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+    screenshot_dirs: Optional[list[Path]] = None,
+    ctx: Optional[SessionObjectContext] = None,
+) -> dict[str, Any]:
+    """Resolve a query, explicit path, or session reference to a single local file."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    q_raw = str(query or "").strip().strip('"').strip("'")
+
+    # 1. Session reference ("it", "that", "the second one", "the one before that")
+    if is_session_reference_query(q_raw):
+        ref_res = resolve_file_reference(q_raw or "it", ctx=context, allowed_exts=allowed_exts)
+        if ref_res.get("ok"):
+            return ref_res
+        if q_raw and _ORDINAL_REF_RE.match(q_raw) or _PREVIOUS_REF_RE.match(q_raw):
+            return ref_res
+        # If no session reference exists and query has a type constraint like "that pdf", fall through only if explicit
+        return ref_res
+
+    # 2. Explicit filesystem path
+    if _looks_like_explicit_path(q_raw):
+        explicit = Path(q_raw).expanduser()
+        if not explicit.exists():
+            return {"ok": False, "status": "not_found", "error": f"File not found at '{q_raw}'."}
+        ok, err = validate_local_file(explicit)
+        if not ok:
+            return {"ok": False, "status": "invalid", "error": err}
+        resolved = explicit.resolve(strict=False)
+        dl = Path(downloads_dir) if downloads_dir is not None else get_known_folder("downloads")
+        meta = _file_record_dict(resolved, in_downloads=_is_in_dir(resolved, dl))
+        context.record_selected_file(resolved, source="explicit_path")
+        return {
+            "ok": True,
+            "status": "resolved",
+            "resolution": "explicit_path",
+            **meta,
+        }
+
+    # 3. Scoped discovery + multi-representation ranking
+    parsed = _parse_query_constraints(q_raw, folder=folder, allowed_exts=allowed_exts)
+    search_res = find_local_files(
+        q_raw,
+        folder=folder,
+        limit=max(2, int(limit)),
+        allowed_exts=allowed_exts,
+        downloads_dir=downloads_dir,
+        desktop_dir=desktop_dir,
+        documents_dir=documents_dir,
+        pictures_dir=pictures_dir,
+        screenshot_dirs=screenshot_dirs,
+        ctx=context,
+    )
+    if not search_res.get("ok"):
+        return {
+            "ok": False,
+            "status": search_res.get("status", "not_found"),
+            "error": search_res.get("error") or f"No matching file found for '{q_raw}'.",
+        }
+
+    results = search_res.get("results") or []
+    if len(results) == 1:
+        best = results[0]
+        context.record_selected_file(best["path"], source="local_resolve")
+        return {
+            "ok": True,
+            "status": "resolved",
+            "resolution": "search_match",
+            **best,
+        }
+
+    # Multiple matches: check tier/score gap or explicit recency/older modifier
+    rep0 = _FileRepresentation(Path(results[0]["path"]))
+    rep1 = _FileRepresentation(Path(results[1]["path"]))
+    t0, s0 = _score_candidate(rep0, parsed)
+    t1, s1 = _score_candidate(rep1, parsed)
+
+    if (
+        not allow_ambiguous
+        or t0 > t1
+        or (s0 - s1) >= 1.0
+        or parsed["wants_latest"]
+        or parsed["wants_older"]
+        or not parsed["core_tokens"]
+    ):
+        best = results[0]
+        context.record_selected_file(best["path"], source="local_resolve")
+        return {
+            "ok": True,
+            "status": "resolved",
+            "resolution": "latest_download" if not parsed["core_tokens"] else "search_match",
+            **best,
+        }
+
+    # Genuine tie with no "latest" modifier -> ask user to disambiguate cleanly
+    cands = results[: max(2, min(5, int(limit)))]
+    return {
+        "ok": False,
+        "status": "ambiguous",
+        "error": f"Found {len(cands)} matching files for '{q_raw}'; please clarify which one you want.",
+        "candidates": cands,
+    }
+
+
+# ---------------------------------------------------------------------------
+# First-Class Local File & Folder Opener (H08)
+# ---------------------------------------------------------------------------
+
+def open_local_file(
+    query: str = "",
+    *,
+    action: str = "open",
+    folder: str = "",
+    downloads_dir: Optional[Path] = None,
+    desktop_dir: Optional[Path] = None,
+    documents_dir: Optional[Path] = None,
+    pictures_dir: Optional[Path] = None,
+    screenshot_dirs: Optional[list[Path]] = None,
+    ctx: Optional[SessionObjectContext] = None,
+) -> dict[str, Any]:
+    """Open a validated local document/media file, reveal it in Explorer, or open a known folder."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    act = str(action or "open").strip().lower()
+    if act in {"show", "show_in_folder", "locate", "explorer"}:
+        act = "reveal"
+    elif act in {"open_folder", "dir", "directory"}:
+        act = "folder"
+    elif act not in {"open", "reveal", "folder"}:
+        return {"ok": False, "action": act, "error": f"Unknown local file action: {action}"}
+
+    q_clean = str(query or "").strip().strip('"').strip("'")
+
+    # Auto-route known folder names when called with action="open" (e.g. "open Downloads")
+    if act == "open" and not folder and q_clean:
+        folder_hit = resolve_known_folder(
+            q_clean,
+            downloads_dir=downloads_dir,
+            desktop_dir=desktop_dir,
+            documents_dir=documents_dir,
+            pictures_dir=pictures_dir,
+        )
+        if folder_hit is not None:
+            act = "folder"
+            folder = q_clean
+
+    if act == "folder":
+        target_name = folder or q_clean or "downloads"
+        target_dir = resolve_known_folder(
+            target_name,
+            downloads_dir=downloads_dir,
+            desktop_dir=desktop_dir,
+            documents_dir=documents_dir,
+            pictures_dir=pictures_dir,
+        )
+        if target_dir is None:
+            return {"ok": False, "action": "open_folder", "error": f"Unknown folder '{target_name}'."}
+        if not target_dir.is_dir():
+            return {"ok": False, "action": "open_folder", "error": f"Folder does not exist: {target_dir}"}
+        try:
+            os.startfile(str(target_dir))
+        except Exception as exc:
+            return {"ok": False, "action": "open_folder", "error": f"Failed to open '{target_dir}': {exc}"}
+        return {
+            "ok": True,
+            "action": "open_folder",
+            "folder": target_name,
+            "path": str(target_dir),
+            "silent": True,
+        }
+
+    # Resolve target file for open / reveal
+    target_query = q_clean or "it"
+    resolved = resolve_local_file(
+        target_query,
+        folder=folder,
+        allow_ambiguous=True,
+        downloads_dir=downloads_dir,
+        desktop_dir=desktop_dir,
+        documents_dir=documents_dir,
+        pictures_dir=pictures_dir,
+        screenshot_dirs=screenshot_dirs,
+        ctx=context,
+    )
+    if not resolved.get("ok"):
+        return {
+            "ok": False,
+            "action": "reveal_file" if act == "reveal" else "open_file",
+            "status": resolved.get("status", "not_found"),
+            "error": resolved.get("error") or f"Could not find '{target_query}'.",
+            **({"candidates": resolved["candidates"]} if resolved.get("candidates") else {}),
+        }
+
+    target_path = Path(str(resolved["path"]))
+    ok, err = validate_local_file(target_path)
+    if not ok:
+        return {
+            "ok": False,
+            "action": "reveal_file" if act == "reveal" else "open_file",
+            "path": str(target_path),
+            "filename": target_path.name,
+            "error": err,
+        }
+
+    if act == "reveal":
+        try:
+            subprocess.Popen(["explorer.exe", f"/select,{target_path}"])
+        except Exception as exc:
+            return {"ok": False, "action": "reveal_file", "path": str(target_path), "error": str(exc)}
+        context.record_selected_file(target_path, source="reveal_file")
+        return {
+            "ok": True,
+            "action": "reveal_file",
+            "path": str(target_path),
+            "filename": target_path.name,
+            "silent": True,
+        }
+
+    # action == "open": strictly refuse executables, scripts, and shortcuts
+    if target_path.suffix.lower() in _BLOCKED_EXECUTABLE_EXTS:
+        return {
+            "ok": False,
+            "action": "open_file",
+            "blocked": True,
+            "path": str(target_path),
+            "filename": target_path.name,
+            "error": (
+                f"Refused to open executable or script '{target_path.name}' as a document; "
+                "use launch_app to run applications."
+            ),
+        }
+
+    try:
+        os.startfile(str(target_path))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "open_file",
+            "path": str(target_path),
+            "filename": target_path.name,
+            "error": f"Windows failed to open '{target_path.name}': {exc}",
+        }
+
+    context.record_opened_file(target_path, source="open_local_file")
+    return {
+        "ok": True,
+        "action": "open_file",
+        "path": str(target_path),
+        "filename": target_path.name,
+        "silent": True,
+    }

@@ -56,6 +56,11 @@ class TestFileResolution(unittest.TestCase):
             self.assertTrue(res_any["ok"])
             self.assertEqual(Path(res_any["path"]), newer_zip)
 
+            # kind="download" with a supplier/business query MUST NOT drop the query and pick newer_zip/good_pdf
+            res_srj = pt.resolve_file_for_phone("latest SRJ quotation", kind="download", downloads_dir=dl)
+            self.assertFalse(res_srj["ok"])
+            self.assertEqual(res_srj["status"], "not_found")
+
     def test_latest_screenshot_picks_newest_across_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

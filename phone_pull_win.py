@@ -32,6 +32,7 @@ import time
 from typing import Any, Callable, Optional
 import uuid
 
+import local_files_win
 import phone_transfer_win
 import win_tools
 
@@ -222,6 +223,19 @@ def reset_state() -> None:
         _LAST_LISTED_ITEMS.clear()
         _LAST_LIST_META.clear()
         _LAST_PULLED_PATH = None
+    try:
+        ctx = local_files_win.get_session_context()
+        with ctx._lock:
+            prev_pulled = ctx.last_pulled_file
+            ctx.last_pulled_file = None
+            if (
+                prev_pulled
+                and ctx.last_selected_file
+                and ctx.last_selected_file.get("path") == prev_pulled.get("path")
+            ):
+                ctx.last_selected_file = None
+    except Exception:
+        pass
 
 
 def get_last_listed_items() -> list[dict[str, Any]]:
@@ -233,7 +247,17 @@ def get_last_listed_items() -> list[dict[str, Any]]:
 def get_last_pulled_path() -> Optional[Path]:
     """Return the most recently pulled local file path, if still tracked."""
     with _STATE_LOCK:
-        return _LAST_PULLED_PATH
+        if _LAST_PULLED_PATH is not None:
+            return _LAST_PULLED_PATH
+    try:
+        ctx = local_files_win.get_session_context()
+        with ctx._lock:
+            lp = ctx.last_pulled_file
+        if isinstance(lp, dict) and lp.get("path"):
+            return Path(str(lp["path"]))
+    except Exception:
+        pass
+    return None
 
 
 def _set_last_listed(items: list[dict[str, Any]], meta: dict[str, Any]) -> None:
@@ -244,10 +268,26 @@ def _set_last_listed(items: list[dict[str, Any]], meta: dict[str, Any]) -> None:
         _LAST_LIST_META.update(meta)
 
 
-def _set_last_pulled_path(path: Optional[Path]) -> None:
+def _set_last_pulled_path(path: Optional[Path], *, source: str = "phone_pull") -> None:
     global _LAST_PULLED_PATH
     with _STATE_LOCK:
         _LAST_PULLED_PATH = path
+    try:
+        ctx = local_files_win.get_session_context()
+        if path is not None:
+            ctx.record_pulled_file(path, source=source)
+        else:
+            with ctx._lock:
+                prev_pulled = ctx.last_pulled_file
+                ctx.last_pulled_file = None
+                if (
+                    prev_pulled
+                    and ctx.last_selected_file
+                    and ctx.last_selected_file.get("path") == prev_pulled.get("path")
+                ):
+                    ctx.last_selected_file = None
+    except Exception:
+        pass
 
 
 def _sanitize_untrusted_label(text: Any, max_len: int = 160) -> str:
@@ -1099,6 +1139,7 @@ def pull_from_phone(
             try:
                 opener(str(final_path))
                 opened = True
+                local_files_win.get_session_context().record_opened_file(final_path, source="phone_pull_open")
             except Exception as exc:
                 open_error = str(exc)
 
@@ -1286,77 +1327,81 @@ def trash_local_file(
     """Safely move one local file to the Windows Recycle Bin (never permanent delete)."""
     q = str(query_or_path or "").strip().strip('"').strip("'")
     target: Optional[Path] = None
+    ctx = local_files_win.get_session_context()
 
-    if not q or _PRONOUN_REF_RE.match(q) or q.lower() == "last":
-        last = get_last_pulled_path()
-        if last is None or not last.exists():
+    if (
+        not q
+        or _PRONOUN_REF_RE.match(q)
+        or q.lower() in {"last", "last pulled", "last pulled file"}
+        or local_files_win.is_session_reference_query(q)
+    ):
+        ref_query = "it" if q.lower() in {"", "last", "last pulled", "last pulled file"} else q
+        ref_res = local_files_win.resolve_file_reference(ref_query, ctx=ctx)
+        if ref_res.get("ok") and ref_res.get("path"):
+            target = Path(str(ref_res["path"]))
+        elif ref_res.get("status") == "missing_reference":
             return {
                 "ok": False,
                 "status": "not_found",
-                "error": "No recently pulled file found to move to the Recycle Bin.",
+                "error": str(ref_res.get("error") or "Referenced file is no longer available."),
             }
-        target = last
+        else:
+            last = get_last_pulled_path()
+            if last is None or not last.exists():
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "error": "No recently pulled or selected file found to move to the Recycle Bin.",
+                }
+            target = last
     elif _looks_like_explicit_path(q):
         target = Path(q).expanduser()
     else:
-        last = get_last_pulled_path()
-        if last is not None and last.exists() and _rank_name_match(last.name, q) >= 3:
-            target = last
+        desk = desktop_dir if desktop_dir is not None else local_files_win.get_known_folder("desktop")
+        dl = downloads_dir if downloads_dir is not None else local_files_win.get_known_folder("downloads")
+
+        # Prefer Desktop first (matching existing desktop-centric test & workflow behavior), then Downloads, then Everything
+        resolved = local_files_win.resolve_local_file(
+            q,
+            folder="desktop",
+            desktop_dir=desk,
+            downloads_dir=dl,
+            ctx=ctx,
+        )
+        if not resolved.get("ok") and resolved.get("status") != "ambiguous":
+            resolved = local_files_win.resolve_local_file(
+                q,
+                folder="downloads",
+                desktop_dir=desk,
+                downloads_dir=dl,
+                ctx=ctx,
+            )
+        if not resolved.get("ok") and resolved.get("status") != "ambiguous" and desktop_dir is None and downloads_dir is None:
+            resolved = local_files_win.resolve_local_file(
+                q,
+                desktop_dir=desk,
+                downloads_dir=dl,
+                ctx=ctx,
+            )
+
+        if resolved.get("ok") and resolved.get("path"):
+            target = Path(str(resolved["path"]))
+        elif resolved.get("status") == "ambiguous":
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "error": str(resolved.get("error") or f"Found multiple files matching '{q}'; please specify which one to bin."),
+                "candidates": resolved.get("candidates") or [],
+            }
         else:
-            desk = desktop_dir if desktop_dir is not None else Path.home() / "Desktop"
-            dl = downloads_dir if downloads_dir is not None else Path.home() / "Downloads"
-            candidates = _scan_local_files(desk, q)
-            if not candidates:
-                candidates.extend(_scan_local_files(dl, q))
-                candidates.extend(_scan_local_files(dl / "Nectarlink", q))
-
-            if not candidates:
-                ev = win_tools.everything_search(q, limit=12, sort="date_modified_desc")
-                if ev.get("ok"):
-                    for row in ev.get("results") or []:
-                        raw_p = str(row.get("path") or "").strip()
-                        if not raw_p:
-                            continue
-                        p = Path(raw_p)
-                        if p.is_dir() or not p.is_file():
-                            continue
-                        if _is_protected_system_path(p) is not None:
-                            continue
-                        candidates.append(p)
-
-            # Deduplicate preserving order
-            deduped: list[Path] = []
-            seen: set[str] = set()
-            for c in candidates:
-                k = _norm_path_key(c)
-                if k not in seen:
-                    seen.add(k)
-                    deduped.append(c)
-
-            if not deduped:
+            last = get_last_pulled_path()
+            if last is not None and last.exists() and _rank_name_match(last.name, q) >= 3:
+                target = last
+            else:
                 return {
                     "ok": False,
                     "status": "not_found",
                     "error": f"No local file matching '{q}' found to move to the Recycle Bin.",
-                }
-
-            scored: list[tuple[int, float, Path]] = []
-            for c in deduped:
-                try:
-                    mtime = float(c.stat().st_mtime)
-                except OSError:
-                    mtime = 0.0
-                scored.append((_rank_name_match(c.name, q), mtime, c))
-            scored.sort(key=lambda r: (r[0], r[1]), reverse=True)
-
-            if len(scored) == 1 or scored[0][0] > scored[1][0]:
-                target = scored[0][2]
-            else:
-                return {
-                    "ok": False,
-                    "status": "ambiguous",
-                    "error": f"Found {min(5, len(scored))} files matching '{q}'; please specify which one to bin.",
-                    "candidates": [{"filename": row[2].name, "path": str(row[2])} for row in scored[:5]],
                 }
 
     assert target is not None
@@ -1386,8 +1431,22 @@ def trash_local_file(
         return {"ok": False, "status": "failed", "filename": resolved.name, "path": str(resolved), "error": err}
 
     last = get_last_pulled_path()
-    if last is not None and _norm_path_key(last) == _norm_path_key(resolved):
+    resolved_key = _norm_path_key(resolved)
+    if last is not None and _norm_path_key(last) == resolved_key:
         _set_last_pulled_path(None)
+    try:
+        with ctx._lock:
+            for attr in ("last_selected_file", "last_opened_file", "last_sent_file", "last_pulled_file"):
+                ref = getattr(ctx, attr, None)
+                if isinstance(ref, dict) and ref.get("path") and _norm_path_key(str(ref["path"])) == resolved_key:
+                    setattr(ctx, attr, None)
+            if ctx.last_file_results:
+                ctx.last_file_results = [
+                    r for r in ctx.last_file_results
+                    if not (r.get("path") and _norm_path_key(str(r["path"])) == resolved_key)
+                ]
+    except Exception:
+        pass
 
     return {
         "ok": True,

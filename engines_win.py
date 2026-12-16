@@ -821,7 +821,29 @@ class WinCodexEngine:
         self._closed = False
         self._speak_turn = True
         self._speech_gen: Optional[int] = None
+        self._cancel_requested: bool = False
+        self._cancelled: bool = False
+        self._starting_turn: bool = False
+        self._interrupt_sent: bool = False
+        self._last_turn_cancelled: bool = False
+        self._last_turn_result: dict[str, Any] = {}
         self.last_used_ts = 0.0
+
+    @property
+    def last_turn_cancelled(self) -> bool:
+        return self._last_turn_cancelled
+
+    @property
+    def last_turn_result(self) -> dict[str, Any]:
+        return dict(self._last_turn_result)
+
+    @property
+    def is_turn_active(self) -> bool:
+        return bool(
+            self._starting_turn
+            or self._active_turn_id
+            or (self._turn_done_event is not None and not self._turn_done_event.is_set())
+        )
 
     @property
     def pid(self) -> Optional[int]:
@@ -885,6 +907,7 @@ class WinCodexEngine:
             logger.warning("Codex disconnected (code=%s): %s", rc, stderr_summary)
         self._thread_id = None
         self._active_turn_id = None
+        self._starting_turn = False
         if self._on_proc_change:
             try:
                 self._on_proc_change()
@@ -894,6 +917,8 @@ class WinCodexEngine:
             self._turn_done_event.set()
 
     def _speak_chunk(self, text: str, *, flush: bool = False) -> None:
+        if self._cancel_requested or self._cancelled:
+            return
         if not text and not flush:
             return
         self._sentence_buf += text
@@ -903,6 +928,23 @@ class WinCodexEngine:
             cleaned = clean_text_for_tts(sent)
             if cleaned and self._speak_turn:
                 _tts_queue_sentence(self.tts, cleaned, self._speech_gen)
+
+    async def _send_turn_interrupt(self, turn_id: str) -> bool:
+        if self._interrupt_sent or not turn_id:
+            return False
+        if not (self._transport and self._transport.is_alive and self._thread_id):
+            return False
+        self._interrupt_sent = True
+        try:
+            await self._transport.request(
+                "turn/interrupt",
+                {"threadId": self._thread_id, "turnId": turn_id},
+                timeout=2.0,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("[Codex] turn/interrupt failed for turn=%s: %s", turn_id, exc)
+            return False
 
     def _bus_set_thinking(
         self,
@@ -941,7 +983,12 @@ class WinCodexEngine:
             tid = ((params.get("turn") or {}).get("id"))
             if tid and not self._active_turn_id:
                 self._active_turn_id = str(tid)
+                self._starting_turn = False
+                if self._cancel_requested and not self._interrupt_sent:
+                    asyncio.create_task(self._send_turn_interrupt(self._active_turn_id))
         elif method == "item/started":
+            if self._cancel_requested or self._cancelled:
+                return
             item = params.get("item") or {}
             if item.get("type") == "agentMessage":
                 item_id = str(item.get("id") or "")
@@ -957,6 +1004,8 @@ class WinCodexEngine:
                     self._active_tool_label = tool_label
                     self._bus_set_thinking(detail=tool_label, activity=act.to_dict() if act else None)
         elif method == "item/agentMessage/delta":
+            if self._cancel_requested or self._cancelled:
+                return
             item_id = str(params.get("itemId") or "")
             if item_id and item_id in self._ignored_commentary_items:
                 return
@@ -968,6 +1017,8 @@ class WinCodexEngine:
                 self._bus_set_thinking(detail="", activity={})
             self._speak_chunk(delta)
         elif method == "item/completed":
+            if self._cancel_requested or self._cancelled:
+                return
             item = params.get("item") or {}
             if item.get("type") == "agentMessage":
                 item_id = str(item.get("id") or "")
@@ -987,9 +1038,15 @@ class WinCodexEngine:
             logger.warning("[Codex] Turn error notification: %s", self._turn_error)
         elif method == "turn/completed":
             turn = params.get("turn") or {}
-            if not self._turn_error:
+            turn_status = str(turn.get("status") or "").strip().lower()
+            if self._cancel_requested or self._cancelled or turn_status == "interrupted":
+                self._cancelled = True
+                self._last_turn_cancelled = True
+                self._reply = ""
+                self._sentence_buf = ""
+                self._last_turn_result = {"status": "cancelled", "cancelled": True, "reply": ""}
+            elif not self._turn_error:
                 turn_err = turn.get("error")
-                turn_status = str(turn.get("status") or "").strip().lower()
                 if turn_err:
                     msg = _extract_codex_error_message(turn_err)
                     self._turn_error = msg or "Codex turn failed."
@@ -997,7 +1054,9 @@ class WinCodexEngine:
                 elif turn_status == "failed":
                     self._turn_error = "Codex turn failed."
                     logger.warning("[Codex] turn/completed reported status=failed")
-            self._speak_chunk("", flush=True)
+            if not (self._cancel_requested or self._cancelled):
+                self._speak_chunk("", flush=True)
+            self._starting_turn = False
             self._active_turn_id = None
             if self._turn_done_event:
                 self._turn_done_event.set()
@@ -1013,92 +1072,162 @@ class WinCodexEngine:
     ) -> str:
         if not text.strip():
             return ""
-        self._speech_gen = _tts_current_gen(self.tts) if speak else None
-        if speak:
-            asyncio.create_task(self.tts.prewarm_ws())
-        if not self.is_running:
-            await self.start()
-        assert self._transport is not None and self._thread_id is not None
-
-        eff = (effort or "").strip().lower()
-        turn_effort = eff if eff in CODEX_EFFORT_LEVELS else self.effort
-
+        self._cancel_requested = False
+        self._cancelled = False
+        self._interrupt_sent = False
+        self._last_turn_cancelled = False
+        self._last_turn_result = {}
+        self._starting_turn = True
         self._sentence_buf = ""
         self._reply = ""
         self._turn_error = None
-        self._speak_turn = bool(speak)
-        self._item_has_delta.clear()
-        self._ignored_commentary_items.clear()
-        self._phase_by_item.clear()
-        self._active_tool_label = ""
         self._turn_done_event = asyncio.Event()
-        self.last_used_ts = time.monotonic()
-        self._bus_set_thinking()
 
-        input_items: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        for p in image_paths or ():
-            if p:
-                resolved = Path(p)
-                if resolved.is_file():
-                    input_items.append({"type": "localImage", "path": str(resolved.resolve())})
-
-        t_start = time.monotonic()
-        resp = await self._transport.request(
-            "turn/start",
-            {
-                "threadId": self._thread_id,
-                "input": input_items,
-                "effort": turn_effort,
-                "summary": "none",
-            },
-            timeout=30.0,
-        )
-        tid = ((resp or {}).get("turn") or {}).get("id")
-        if tid:
-            self._active_turn_id = str(tid)
         try:
-            await asyncio.wait_for(self._turn_done_event.wait(), timeout=timeout_s)
-        except TimeoutError:
-            await self.interrupt()
-            logger.warning("[Codex] turn timed out (model=%s effort=%s timeout=%.1fs)", self.model, turn_effort, timeout_s)
-            raise
-        self.last_used_ts = time.monotonic()
-        reply = self._reply.strip()
-        logger.info(
-            "[Codex] model=%s effort=%s elapsed=%.2fs chars=%d",
-            self.model,
-            turn_effort,
-            self.last_used_ts - t_start,
-            len(reply),
-        )
-        if self._turn_error and not reply:
-            is_quota = bool(_CODEX_QUOTA_RE.search(self._turn_error))
-            logger.warning(
-                "[Codex] Raising CodexTurnError (is_quota=%s, model=%s): %s",
-                is_quota,
-                self.model,
-                self._turn_error,
-            )
-            raise CodexTurnError(self._turn_error, is_quota=is_quota)
-        return reply
+            self._speech_gen = _tts_current_gen(self.tts) if speak else None
+            if speak:
+                asyncio.create_task(self.tts.prewarm_ws())
+            if not self.is_running:
+                await self.start()
+            if self._cancel_requested:
+                self._cancelled = True
+                self._last_turn_cancelled = True
+                self._reply = ""
+                self._sentence_buf = ""
+                self._last_turn_result = {"status": "cancelled", "cancelled": True, "reply": ""}
+                self._turn_done_event.set()
+                return ""
+            assert self._transport is not None and self._thread_id is not None
 
-    async def interrupt(self) -> None:
-        if self._transport and self._transport.is_alive and self._thread_id and self._active_turn_id:
+            eff = (effort or "").strip().lower()
+            turn_effort = eff if eff in CODEX_EFFORT_LEVELS else self.effort
+
+            self._speak_turn = bool(speak)
+            self._item_has_delta.clear()
+            self._ignored_commentary_items.clear()
+            self._phase_by_item.clear()
+            self._active_tool_label = ""
+            self.last_used_ts = time.monotonic()
+            self._bus_set_thinking()
+
+            input_items: list[dict[str, Any]] = [{"type": "text", "text": text}]
+            for p in image_paths or ():
+                if p:
+                    resolved = Path(p)
+                    if resolved.is_file():
+                        input_items.append({"type": "localImage", "path": str(resolved.resolve())})
+
+            t_start = time.monotonic()
+            resp = await self._transport.request(
+                "turn/start",
+                {
+                    "threadId": self._thread_id,
+                    "input": input_items,
+                    "effort": turn_effort,
+                    "summary": "none",
+                },
+                timeout=30.0,
+            )
+            tid = ((resp or {}).get("turn") or {}).get("id")
+            if tid:
+                self._active_turn_id = str(tid)
+            self._starting_turn = False
+            if self._cancel_requested:
+                if self._active_turn_id and not self._interrupt_sent:
+                    await self._send_turn_interrupt(self._active_turn_id)
+                self._cancelled = True
+                self._last_turn_cancelled = True
+                self._reply = ""
+                self._sentence_buf = ""
+                self._last_turn_result = {
+                    "status": "cancelled",
+                    "cancelled": True,
+                    "turn_id": self._active_turn_id,
+                    "reply": "",
+                }
+                self._active_turn_id = None
+                self._turn_done_event.set()
+                return ""
             try:
-                await self._transport.request(
-                    "turn/interrupt",
-                    {"threadId": self._thread_id, "turnId": self._active_turn_id},
-                    timeout=2.0,
+                await asyncio.wait_for(self._turn_done_event.wait(), timeout=timeout_s)
+            except TimeoutError:
+                await self.interrupt()
+                logger.warning("[Codex] turn timed out (model=%s effort=%s timeout=%.1fs)", self.model, turn_effort, timeout_s)
+                raise
+            self.last_used_ts = time.monotonic()
+            if self._cancel_requested or self._cancelled:
+                self._last_turn_cancelled = True
+                self._reply = ""
+                self._sentence_buf = ""
+                self._last_turn_result = {
+                    "status": "cancelled",
+                    "cancelled": True,
+                    "turn_id": tid,
+                    "reply": "",
+                }
+                return ""
+            reply = self._reply.strip()
+            logger.info(
+                "[Codex] model=%s effort=%s elapsed=%.2fs chars=%d",
+                self.model,
+                turn_effort,
+                self.last_used_ts - t_start,
+                len(reply),
+            )
+            if self._turn_error and not reply:
+                is_quota = bool(_CODEX_QUOTA_RE.search(self._turn_error))
+                logger.warning(
+                    "[Codex] Raising CodexTurnError (is_quota=%s, model=%s): %s",
+                    is_quota,
+                    self.model,
+                    self._turn_error,
                 )
-            except Exception:
-                pass
-        if self._turn_done_event:
-            self._turn_done_event.set()
+                raise CodexTurnError(self._turn_error, is_quota=is_quota)
+            self._last_turn_result = {"status": "completed", "cancelled": False, "turn_id": tid, "reply": reply}
+            return reply
+        finally:
+            self._starting_turn = False
+
+    async def cancel_active_turn(self) -> dict[str, Any]:
+        if not self.is_turn_active:
+            return {"ok": True, "cancelled": False, "status": "idle", "turn_id": None}
+        self._cancel_requested = True
+        self._cancelled = True
+        self._last_turn_cancelled = True
+        self._reply = ""
+        self._sentence_buf = ""
+        tid = self._active_turn_id
+        if tid:
+            sent = await self._send_turn_interrupt(tid)
+            self._active_turn_id = None
+            self._starting_turn = False
+            if self._turn_done_event:
+                self._turn_done_event.set()
+            return {
+                "ok": True,
+                "cancelled": True,
+                "status": "cancelled",
+                "turn_id": tid,
+                "interrupt_sent": sent,
+            }
+        # Turn is still starting; _on_notification(turn/started) or turn/start response
+        # will immediately send turn/interrupt once _active_turn_id arrives.
+        return {
+            "ok": True,
+            "cancelled": True,
+            "status": "cancelling",
+            "turn_id": None,
+            "pending_interrupt": True,
+        }
+
+    async def interrupt(self) -> dict[str, Any]:
+        return await self.cancel_active_turn()
 
     async def shutdown(self) -> None:
         self._closed = True
         self._thread_id = None
         self._active_turn_id = None
+        self._starting_turn = False
         if self._turn_done_event:
             self._turn_done_event.set()
         if self._transport is not None:

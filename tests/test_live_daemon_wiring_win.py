@@ -212,8 +212,21 @@ class TestLiveToolExecutorAndAsyncRelay(unittest.TestCase):
             self.assertFalse(png_path.exists())
 
         # 3. search_files, check_notifications, ring_phone, set_volume, switch_voice_or_mode
-        with patch.object(win_tools, "everything_search", return_value={"ok": True, "count": 1, "results": [{"name": "a.txt"}]}):
-            sf = asyncio.run(daemon._execute_live_tool("search_files", {"query": "a.txt", "limit": 5}))
+        import local_files_win as _lf_mod
+        with tempfile.TemporaryDirectory() as tmp_sf:
+            tmp_home = Path(tmp_sf)
+            a_file = tmp_home / "unique_alpha_test.txt"
+            a_file.write_text("hello", encoding="utf-8")
+            with (
+                patch.object(Path, "home", return_value=tmp_home),
+                patch.object(_lf_mod, "get_known_folder", return_value=tmp_home),
+                patch.object(
+                    win_tools,
+                    "everything_search",
+                    return_value={"ok": True, "count": 1, "results": [{"name": "unique_alpha_test.txt", "path": str(a_file)}]},
+                ),
+            ):
+                sf = asyncio.run(daemon._execute_live_tool("search_files", {"query": "unique_alpha_test.txt", "limit": 5}))
         self.assertTrue(sf["ok"])
         self.assertEqual(sf["count"], 1)
 
@@ -1395,7 +1408,10 @@ class TestDictationClipboardAndChord(unittest.TestCase):
                     self.assertEqual(rc, 0)
                     daemon.tts.abort_active_speech.assert_called()
                     daemon.live.abort_audio_now.assert_called()
-                    m_paste.assert_called_once_with(expected_text, trailing_space=True)
+                    m_paste.assert_called_once()
+                    self.assertEqual(m_paste.call_args.args, (expected_text,))
+                    self.assertTrue(m_paste.call_args.kwargs.get("trailing_space"))
+                    self.assertIn("expected_hwnd", m_paste.call_args.kwargs)
                     daemon.live.begin_voice_turn.assert_not_awaited()
                     daemon.live.finish_voice_turn.assert_not_awaited()
                     daemon.codex.send_prompt.assert_not_awaited()
@@ -1589,7 +1605,10 @@ class TestDictationClipboardAndChord(unittest.TestCase):
                 idx_trans = observed_states.index(("transcribing", "Transcribing"))
                 after_trans = [st for (st, _d) in observed_states[idx_trans:]]
                 self.assertNotIn("listening", after_trans)
-                m_paste.assert_called_once_with("Clean dictation after ralt transition.", trailing_space=True)
+                m_paste.assert_called_once()
+                self.assertEqual(m_paste.call_args.args, ("Clean dictation after ralt transition.",))
+                self.assertTrue(m_paste.call_args.kwargs.get("trailing_space"))
+                self.assertIn("expected_hwnd", m_paste.call_args.kwargs)
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
 
@@ -1885,7 +1904,10 @@ class TestDictationClipboardAndChord(unittest.TestCase):
                 self.assertIn(("listening", "PTT (Locked)"), observed_details)
                 self.assertIn(("transcribing", "Transcribing (Locked)"), observed_details)
                 daemon.live.finish_voice_turn.assert_awaited_once()
-                m_paste.assert_called_once_with("Locked dictation worked.", trailing_space=True)
+                m_paste.assert_called_once()
+                self.assertEqual(m_paste.call_args.args, ("Locked dictation worked.",))
+                self.assertTrue(m_paste.call_args.kwargs.get("trailing_space"))
+                self.assertIn("expected_hwnd", m_paste.call_args.kwargs)
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
 

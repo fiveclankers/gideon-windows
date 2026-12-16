@@ -19,6 +19,7 @@ import asyncio
 import contextvars
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import logging
@@ -172,7 +173,14 @@ from hud_status_win import (  # noqa: E402
     activity_from_dict,
     should_preserve_recording_ownership,
 )
-from live_engine_win import LIVE_VOICES, LiveAudioPlayer, WinGeminiLiveEngine  # noqa: E402
+from live_engine_win import (  # noqa: E402
+    LIVE_VOICES,
+    LiveAudioPlayer,
+    TurnExecutionLedger,
+    WinGeminiLiveEngine,
+    normalize_side_effect_key,
+)
+import local_files_win  # noqa: E402
 import music_win  # noqa: E402
 import phone_pull_win  # noqa: E402
 import phone_transfer_win  # noqa: E402
@@ -385,6 +393,50 @@ def _read_pipe_line_overlapped(
     return b"".join(chunks)
 
 
+_CURRENT_TURN_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_CURRENT_TURN_ID", default=None
+)
+
+
+@dataclass
+class CodexJobState:
+    """Durable lifecycle state for a background Codex task."""
+
+    job_id: str
+    status: str = "queued"  # queued | starting | running | cancelling | cancelled | completed | failed
+    task_summary: str = ""
+    started_mono: float = 0.0
+    last_activity_mono: float = 0.0
+    current_label: str = "Asking Codex"
+    model: str = ""
+    turn_id: Optional[str] = None
+    cancel_requested: bool = False
+    sent_external_side_effect: bool = False
+    result_summary: str = ""
+    error: str = ""
+    bg_task: Optional[asyncio.Task[Any]] = None
+
+    def is_active(self) -> bool:
+        return self.status in {"queued", "starting", "running", "cancelling"}
+
+    def to_dict(self, *, now_mono: Optional[float] = None) -> dict[str, Any]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        elapsed_s = max(0.0, now - self.started_mono) if self.started_mono > 0 else 0.0
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "task_summary": self.task_summary,
+            "started_mono": self.started_mono,
+            "last_activity_mono": self.last_activity_mono,
+            "elapsed_s": round(elapsed_s, 1),
+            "current_label": self.current_label,
+            "model": self.model,
+            "turn_id": self.turn_id,
+            "cancel_requested": self.cancel_requested,
+            "active": self.is_active(),
+        }
+
+
 class WinSignalBus:
     def __init__(self, *, broadcast: bool = True) -> None:
         self.recording = {}
@@ -395,6 +447,9 @@ class WinSignalBus:
         self.active_engine = ""
         self.active_model: str = ""
         self.activity: Optional[dict[str, Any]] = None
+        self.background_job: dict[str, Any] = {}
+        self.background_job_provider: Optional[Callable[[], Optional[dict[str, Any]]]] = None
+        self.codex_activity_observer: Optional[Callable[[str, Optional[dict[str, Any]]], None]] = None
         self.hot_mic_until = 0.0
         self.state_changed_cb: Optional[Any] = None
         self._broadcast = broadcast
@@ -421,7 +476,7 @@ class WinSignalBus:
 
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
-            return {
+            snap: dict[str, Any] = {
                 **self.recording,
                 "state": self.state,
                 "detail": self.detail,
@@ -434,6 +489,12 @@ class WinSignalBus:
                 "ts": round(time.time(), 3),
                 "pid": os.getpid(),
             }
+            if self.background_job:
+                snap["background_job_active"] = bool(self.background_job.get("background_job_active"))
+                snap["elapsed_s"] = float(self.background_job.get("elapsed_s") or 0.0)
+                if self.background_job.get("job_id"):
+                    snap["job_id"] = str(self.background_job["job_id"])
+            return snap
 
     def _emit_broadcast(self) -> None:
         snap = self.snapshot()
@@ -607,7 +668,27 @@ class WinSignalBus:
         model: Optional[str] = None,
         heartbeat: Optional[dict] = None,
         activity: Optional[dict[str, Any]] = None,
+        background_job: Optional[dict[str, Any]] = None,
     ) -> None:
+        if engine == "codex" and state == "thinking" and self.codex_activity_observer is not None:
+            try:
+                self.codex_activity_observer(detail, activity)
+            except Exception:
+                pass
+        bg_restore: Optional[dict[str, Any]] = None
+        if state == "idle" and self.background_job_provider is not None:
+            try:
+                bg_restore = self.background_job_provider()
+            except Exception:
+                bg_restore = None
+        elif state == "thinking" and engine == "codex" and background_job is None and self.background_job_provider is not None:
+            try:
+                bg_info = self.background_job_provider()
+                if isinstance(bg_info, dict) and isinstance(bg_info.get("background_job"), dict):
+                    background_job = dict(bg_info["background_job"])
+            except Exception:
+                pass
+
         with self._state_lock:
             incoming_rec_active = bool((heartbeat or {}).get("recording_active"))
             incoming_rec_id = str((heartbeat or {}).get("recording_id") or "")
@@ -622,6 +703,26 @@ class WinSignalBus:
                 incoming_activity=incoming_act,
             ):
                 return
+            # Background Codex activity updates must NOT clobber an active foreground Jori/Dictation pill.
+            if (
+                engine == "codex"
+                and state == "thinking"
+                and self.state in {"listening", "transcribing", "speaking"}
+                and self.active_engine != "codex"
+            ):
+                return
+
+            if bg_restore is not None:
+                state = "thinking"
+                detail = str(bg_restore.get("detail") or "Asking Codex")
+                engine = "codex"
+                model = str(bg_restore.get("model") or "")
+                activity = dict(bg_restore["activity"]) if isinstance(bg_restore.get("activity"), dict) else None
+                background_job = dict(bg_restore.get("background_job") or {})
+                transcript = ""
+                reply = ""
+                heartbeat = {}
+
             if heartbeat is not None or state != "transcribing" or engine == "dictation":
                 self.recording = heartbeat or {}
             self.state = state
@@ -636,6 +737,10 @@ class WinSignalBus:
                 self.activity = dict(activity) if activity else None
             else:
                 self.activity = None
+            if background_job is not None:
+                self.background_job = dict(background_job)
+            elif state != "thinking" or (engine is not None and engine != "codex"):
+                self.background_job = {}
             if state == "idle" and self.hot_mic_until <= time.monotonic():
                 self.hot_mic_until = 0.0
             if transcript is not None:
@@ -919,9 +1024,10 @@ def resolve_input_device(preferred: Optional[str] = None) -> tuple[Optional[int]
 class DictationRecording:
     """Capture owns frames until release. Only the writer touches the open WAV."""
 
-    def __init__(self, epoch: int, rate: int, session=None, recording_id=None):
+    def __init__(self, epoch: int, rate: int, session=None, recording_id=None, expected_hwnd: int = 0):
         self.recording_id = recording_id or uuid.uuid4().hex
         self.epoch, self.rate, self.session = epoch, rate, session
+        self.expected_hwnd: int = int(expected_hwnd or 0)
         self.interims_closed = [False]
         self.frames: list[bytes] = []
         self.samples = self.overflows = self.seq = 0
@@ -2798,6 +2904,117 @@ def _format_window_control_reply(res: dict[str, Any]) -> str:
     return "Done."
 
 
+_OPEN_FOLDER_RE = re.compile(
+    r"^(?:open|show(?:\s+me)?)\s+(?:my\s+)?(?P<folder>downloads?|desktop|documents?|docs|pictures?|screenshots?)(?:\s+folder)?$",
+    re.IGNORECASE,
+)
+_OPEN_REVEAL_RE = re.compile(
+    r"^(?:open\s+where\s+(?:it|that|this)(?:'?s|\s+is)?\s+(?:saved|stored|located)|"
+    r"show\s+(?:me\s+)?where\s+(?:it|that|this)(?:'?s|\s+is)?(?:\s+(?:saved|stored|located))?|"
+    r"(?:reveal|locate|show)\s+(?:it|that|this)(?:\s+in\s+(?:explorer|folder))?|"
+    r"show\s+in\s+(?:explorer|folder))$",
+    re.IGNORECASE,
+)
+_OPEN_REF_RE = re.compile(
+    r"^(?:open|show(?:\s+me)?)\s+(?P<ref>(?:it|that|this|that\s+one|this\s+one|the\s+same|"
+    r"(?:the|that|this)\s+(?:file|document|doc|pdf|picture|photo|image|pic|screenshot|quotation|invoice|download)|"
+    r"(?:the\s+)?(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last)(?:\s+(?:one|file|item|doc|document|pdf|picture|image|photo))?|"
+    r"(?:the\s+)?(?:one\s+before\s+that|previous\s+(?:one|file|item))))$",
+    re.IGNORECASE,
+)
+_OPEN_EXPLICIT_DOC_RE = re.compile(
+    r"^(?:open|show(?:\s+me)?)\s+(?:the\s+|my\s+)?(?P<target>.+\.(?:pdf|png|jpe?g|webp|docx?|xlsx?|pptx?|csv|txt|zip))$",
+    re.IGNORECASE,
+)
+
+
+def _parse_fast_open_local_file(raw: str) -> Optional[dict[str, Any]]:
+    """Deterministically parse crisp open-folder / reveal / open-it / open-doc commands."""
+    norm = re.sub(r"^(?:hey\s+)?(?:gideon|jarvis)[\s,:]+", "", (raw or "").strip(), flags=re.IGNORECASE)
+    norm = re.sub(r"[?!.,;]+$", "", norm).strip()
+    norm = _WIN_POLITE_LEAD_RE.sub("", norm).strip()
+    norm = _WIN_POLITE_TRAIL_RE.sub("", norm).strip()
+    norm = " ".join(norm.split())
+    if not norm:
+        return None
+    low = norm.lower()
+    if any(tok in low for tok in ("today", "recent", "everything", "what's", "what is", "list ", "whatsapp", "phone")):
+        return None
+
+    m_rev = _OPEN_REVEAL_RE.match(norm)
+    if m_rev:
+        return {"query": "it", "action": "reveal", "folder": ""}
+
+    m_fld = _OPEN_FOLDER_RE.match(norm)
+    if m_fld:
+        raw_fld = m_fld.group("folder").lower()
+        fld_map = {
+            "download": "downloads",
+            "downloads": "downloads",
+            "desktop": "desktop",
+            "document": "documents",
+            "documents": "documents",
+            "docs": "documents",
+            "picture": "pictures",
+            "pictures": "pictures",
+            "screenshot": "screenshots",
+            "screenshots": "screenshots",
+        }
+        canon = fld_map.get(raw_fld, raw_fld)
+        return {"query": "", "action": "folder", "folder": canon}
+
+    m_ref = _OPEN_REF_RE.match(norm)
+    if m_ref:
+        return {"query": m_ref.group("ref").strip(), "action": "open", "folder": ""}
+
+    m_doc = _OPEN_EXPLICIT_DOC_RE.match(norm)
+    if m_doc:
+        return {"query": m_doc.group("target").strip(), "action": "open", "folder": ""}
+
+    return None
+
+
+_CODEX_CANCEL_RE = re.compile(
+    r"^(?:"
+    r"(?:hold(?:\s+on)?|stop|cancel|abort|kill|halt|never\s*mind)\s+(?:the\s+)?codex(?:\s+(?:task|job|work))?|"
+    r"(?:stop|cancel|abort|kill|halt)\s+(?:that|the)\s+(?:codex\s+|background\s+)?(?:task|job)"
+    r")$",
+    re.IGNORECASE,
+)
+_CODEX_STATUS_EXPLICIT_RE = re.compile(
+    r"^(?:"
+    r"is\s+codex\s+(?:still\s+)?(?:working|running|busy|going|done|finished)|"
+    r"did\s+codex\s+finish|"
+    r"has\s+codex\s+finished|"
+    r"what(?:'s|\s+is)\s+codex\s+(?:doing|working\s+on|up\s+to)|"
+    r"(?:check\s+)?codex\s+status"
+    r")$",
+    re.IGNORECASE,
+)
+_CODEX_STATUS_PRONOUN_RE = re.compile(
+    r"^(?:is\s+it\s+(?:still\s+)?(?:working|running|done|finished)|did\s+it\s+finish|what(?:'s|\s+is)\s+it\s+doing)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_fast_codex_control(raw: str, *, has_codex_job: bool = False) -> Optional[dict[str, str]]:
+    """Deterministically parse Codex cancellation and status voice commands."""
+    norm = re.sub(r"^(?:hey\s+)?(?:gideon|jarvis)[\s,:]+", "", (raw or "").strip(), flags=re.IGNORECASE)
+    norm = re.sub(r"[?!.,;]+$", "", norm).strip()
+    norm = _WIN_POLITE_LEAD_RE.sub("", norm).strip()
+    norm = _WIN_POLITE_TRAIL_RE.sub("", norm).strip()
+    norm = " ".join(norm.split())
+    if not norm:
+        return None
+    if _CODEX_CANCEL_RE.match(norm):
+        return {"action": "cancel"}
+    if _CODEX_STATUS_EXPLICIT_RE.match(norm):
+        return {"action": "status"}
+    if has_codex_job and _CODEX_STATUS_PRONOUN_RE.match(norm):
+        return {"action": "status"}
+    return None
+
+
 def _format_audio_control_reply(action: str, res: dict[str, Any]) -> str:
     if not res.get("ok"):
         return _safe_spoken_error(res.get("error"), default="Couldn't adjust audio.")
@@ -3006,8 +3223,192 @@ class GideonWindows:
         self._barge_in_gen: int = 0
         self._codex_quota_until: float = 0.0
         self._ducker: Any = None
+        self._execution_ledger = TurnExecutionLedger()
+        self._turn_seq: int = 0
+        self._active_codex_job: Optional[CodexJobState] = None
+        self._last_codex_job: Optional[CodexJobState] = None
+        self._codex_job_lock: Optional[asyncio.Lock] = None
+        self._codex_heartbeat_interval_s: float = 2.0
+        self._current_turn_expected_hwnd: int = 0
+        self.bus.background_job_provider = self._get_active_codex_hud_payload
+        self.bus.codex_activity_observer = self._on_codex_bus_activity
         if self._track_pids:
             self._write_runtime_pid_file()
+
+    def _next_turn_id(self, prefix: str = "turn") -> str:
+        self._turn_seq += 1
+        return f"{prefix}:{self._turn_seq}"
+
+    def has_active_background_codex_job(self) -> bool:
+        job = self._active_codex_job
+        return bool(job is not None and job.is_active())
+
+    def _on_codex_bus_activity(self, detail: str, activity: Optional[dict[str, Any]]) -> None:
+        job = self._active_codex_job
+        if job is None or not job.is_active():
+            return
+        job.last_activity_mono = time.monotonic()
+        act_obj = activity_from_dict(activity)
+        if act_obj is not None and act_obj.domain == "codex":
+            try:
+                from hud_status_win import resolve_activity_status
+                resolved = resolve_activity_status(act_obj, state="thinking", detail=detail, engine="codex")
+                if resolved.primary_label:
+                    job.current_label = resolved.primary_label
+            except Exception:
+                pass
+        elif detail:
+            job.current_label = _truncate_text(detail, 80)
+        try:
+            local_files_win.get_session_context().set_active_codex_job(job.to_dict())
+        except Exception:
+            pass
+
+    def _get_active_codex_hud_payload(self) -> Optional[dict[str, Any]]:
+        job = self._active_codex_job
+        if job is None or not job.is_active():
+            return None
+        now = time.monotonic()
+        elapsed_s = round(max(0.0, now - job.started_mono), 1) if job.started_mono > 0 else 0.0
+        action_name = "cancelling" if job.status == "cancelling" else "handoff"
+        return {
+            "detail": job.current_label or "Asking Codex",
+            "model": job.model or str(getattr(self.codex, "model", "") or ""),
+            "activity": HudActivity(
+                operation_id=job.job_id,
+                mode="codex",
+                domain="codex",
+                action=action_name,
+                phase="running",
+            ).to_dict(),
+            "background_job": {
+                "background_job_active": True,
+                "elapsed_s": elapsed_s,
+                "job_id": job.job_id,
+            },
+        }
+
+    async def manage_codex_job(self, action: str = "status") -> dict[str, Any]:
+        """Query status of or cancel the active background Codex job."""
+        act = str(action or "status").strip().lower()
+        if act in {"cancel", "stop", "abort", "hold", "kill"}:
+            job = self._active_codex_job
+            engine_active = bool(
+                getattr(self.codex, "is_turn_active", False)
+                or getattr(self.codex, "_active_turn_id", None)
+                or self._live_codex_active_count > 0
+            )
+            if (job is None or not job.is_active()) and not engine_active:
+                last = self._last_codex_job
+                if last is not None and (time.monotonic() - last.last_activity_mono) < 120.0:
+                    return {
+                        "ok": True,
+                        "action": "cancel",
+                        "cancelled": False,
+                        "status": "already_finished",
+                        "job_status": last.status,
+                        "message": f"Codex already {last.status} that task before you asked to stop it.",
+                    }
+                return {
+                    "ok": True,
+                    "action": "cancel",
+                    "cancelled": False,
+                    "status": "idle",
+                    "message": "No Codex task is running right now.",
+                }
+
+            if job is not None:
+                job.cancel_requested = True
+                job.status = "cancelling"
+                job.current_label = "Cancelling Codex"
+                job.last_activity_mono = time.monotonic()
+                local_files_win.get_session_context().set_active_codex_job(job.to_dict())
+
+            cancel_fn = getattr(self.codex, "cancel_active_turn", None)
+            if callable(cancel_fn):
+                cancel_res = await cancel_fn()
+            else:
+                await self.codex.interrupt()
+                cancel_res = {"ok": True, "cancelled": True, "status": "cancelled"}
+
+            if job is not None:
+                # Re-check in case job finished just before cancel reached the engine
+                if job.status == "completed":
+                    return {
+                        "ok": True,
+                        "action": "cancel",
+                        "cancelled": False,
+                        "status": "already_finished",
+                        "job_status": "completed",
+                        "message": "Codex finished that task just before the cancellation took effect.",
+                    }
+                if isinstance(cancel_res, dict) and cancel_res.get("status") == "cancelled":
+                    job.status = "cancelled"
+                    job.last_activity_mono = time.monotonic()
+                    self._last_codex_job = job
+                    if self._active_codex_job is job:
+                        self._active_codex_job = None
+                    local_files_win.get_session_context().set_active_codex_job(None)
+
+            self.bus.set_state(
+                "thinking",
+                detail="Codex cancelled",
+                engine="codex",
+                model=str(getattr(self.codex, "model", "") or ""),
+                activity=HudActivity(
+                    operation_id=job.job_id if job else "codex-cancel",
+                    mode="codex",
+                    domain="codex",
+                    action="cancelled",
+                    phase="cancelled",
+                ).to_dict(),
+            )
+            return {
+                "ok": True,
+                "action": "cancel",
+                "cancelled": True,
+                "status": str((cancel_res or {}).get("status") or "cancelled"),
+                "job_id": job.job_id if job else None,
+                "message": "Cancelled the Codex task.",
+            }
+
+        if act == "status":
+            job = self._active_codex_job
+            if job is not None and job.is_active():
+                elapsed = round(max(0.0, time.monotonic() - job.started_mono), 1)
+                return {
+                    "ok": True,
+                    "action": "status",
+                    "active": True,
+                    "status": job.status,
+                    "job_id": job.job_id,
+                    "elapsed_s": elapsed,
+                    "current_label": job.current_label,
+                    "task_summary": job.task_summary,
+                    "message": f"Codex is {job.status} ({job.current_label}, {int(elapsed)} seconds in).",
+                }
+            last = self._last_codex_job
+            if last is not None:
+                detail_txt = last.result_summary or last.error or "done."
+                return {
+                    "ok": True,
+                    "action": "status",
+                    "active": False,
+                    "status": last.status,
+                    "job_id": last.job_id,
+                    "task_summary": last.task_summary,
+                    "result_summary": last.result_summary,
+                    "message": f"Codex {last.status}: {detail_txt}",
+                }
+            return {
+                "ok": True,
+                "action": "status",
+                "active": False,
+                "status": "idle",
+                "message": "Codex is idle with no active task.",
+            }
+
+        return {"ok": False, "error": f"Unknown manage_codex action: {action}"}
 
     def set_voice_mode(self, mode: str) -> str:
         norm = str(mode or "").strip().lower()
@@ -3379,6 +3780,23 @@ class GideonWindows:
         if not raw:
             return {"handled_by": "empty", "preserved_warm_window": True}
 
+        turn_token = _CURRENT_TURN_ID.set(self._next_turn_id("warm"))
+        try:
+            return await self._handle_warm_gideon_transcript_impl(
+                raw,
+                stt_duration_s=stt_duration_s,
+                stt_backend=stt_backend,
+            )
+        finally:
+            _CURRENT_TURN_ID.reset(turn_token)
+
+    async def _handle_warm_gideon_transcript_impl(
+        self,
+        raw: str,
+        *,
+        stt_duration_s: Optional[float] = None,
+        stt_backend: Optional[str] = None,
+    ) -> dict[str, Any]:
         reset_kind = _parse_reset_command(raw)
         if reset_kind is not None:
             res_reset = await self.handle_reset_command(reset_kind)
@@ -3389,6 +3807,23 @@ class GideonWindows:
         if is_dismissal(raw):
             self._gideon_warm_until = 0.0
             return await self.handle_dismiss(play_clip=self.speak_enabled)
+
+        codex_ctl = _parse_fast_codex_control(
+            raw,
+            has_codex_job=self.has_active_background_codex_job() or (self._last_codex_job is not None),
+        )
+        if codex_ctl is not None:
+            res_cx = await self._execute_live_tool("manage_codex", codex_ctl)
+            reply_msg = str(res_cx.get("message") or res_cx.get("error") or "Done.")
+            self._say(reply_msg)
+            self._finish_turn_bus(engine="reflex", reply=reply_msg)
+            return {
+                "handled_by": "warm_gideon_reflex",
+                "intent": f"codex_{codex_ctl['action']}",
+                "result": res_cx,
+                "reply": reply_msg,
+                "preserved_warm_window": True,
+            }
 
         media_match = parse_fast_media_control(raw)
         if media_match is not None:
@@ -3506,14 +3941,37 @@ class GideonWindows:
         win_match = _parse_fast_window_control(raw)
         if win_match is not None:
             res_w = await self._execute_live_tool("window_control", win_match)
-            reply_msg = _format_window_control_reply(res_w if isinstance(res_w, dict) else {})
-            self._say(reply_msg)
+            is_silent = bool(
+                isinstance(res_w, dict)
+                and res_w.get("ok")
+                and (res_w.get("silent") or win_match["action"] != "list")
+            )
+            reply_msg = "" if is_silent else _format_window_control_reply(res_w if isinstance(res_w, dict) else {})
+            if reply_msg:
+                self._say(reply_msg)
             self._finish_turn_bus(engine="reflex", reply=reply_msg)
             return {
                 "handled_by": "warm_gideon_reflex",
                 "intent": "window_control",
                 "action": win_match["action"],
                 "result": res_w,
+                "reply": reply_msg,
+                "preserved_warm_window": True,
+            }
+
+        open_match = _parse_fast_open_local_file(raw)
+        if open_match is not None:
+            res_o = await self._execute_live_tool("open_local_file", open_match)
+            is_silent = bool(isinstance(res_o, dict) and res_o.get("ok") and res_o.get("silent"))
+            reply_msg = "" if is_silent else _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
+            if reply_msg:
+                self._say(reply_msg)
+            self._finish_turn_bus(engine="reflex", reply=reply_msg)
+            return {
+                "handled_by": "warm_gideon_reflex",
+                "intent": "open_local_file",
+                "action": open_match["action"],
+                "result": res_o,
                 "reply": reply_msg,
                 "preserved_warm_window": True,
             }
@@ -3601,7 +4059,9 @@ class GideonWindows:
         active_tid = getattr(self.codex, "_active_turn_id", None)
         done_evt = getattr(self.codex, "_turn_done_event", None)
         turn_busy = (
-            (isinstance(active_tid, str) and bool(active_tid))
+            self.has_active_background_codex_job()
+            or bool(getattr(self.codex, "is_turn_active", False))
+            or (isinstance(active_tid, str) and bool(active_tid))
             or (isinstance(done_evt, asyncio.Event) and not done_evt.is_set())
             or self._live_codex_active_count > 0
         )
@@ -3723,8 +4183,17 @@ class GideonWindows:
                 activity=pre_act.to_dict(),
             )
         t0 = time.monotonic()
+        turn_id = _CURRENT_TURN_ID.get()
+        if turn_id is None:
+            live_epoch = getattr(self.live, "active_turn_epoch", None)
+            if isinstance(live_epoch, int) and not isinstance(live_epoch, bool):
+                turn_id = f"live:{live_epoch}"
+        dedup_key = normalize_side_effect_key(turn_id, tool_name, payload)
         try:
-            res = await self._execute_live_tool_impl(tool_name, payload)
+            res = await self._execution_ledger.execute_once(
+                dedup_key,
+                lambda: self._execute_live_tool_impl(tool_name, payload),
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3749,9 +4218,17 @@ class GideonWindows:
                 operation_id=op_id,
                 result=res,
             )
+            is_silent_desktop = bool(
+                res.get("ok") is True
+                and res.get("silent") is True
+                and post_act.domain in {"pc_files", "windows_apps"}
+            )
             if post_act.phase in {"confirm", "error", "cancelled"} or (
                 post_act.phase == "success"
-                and post_act.domain in {"whatsapp", "destructive", "phone_to_pc", "pc_to_phone"}
+                and (
+                    post_act.domain in {"whatsapp", "destructive", "phone_to_pc", "pc_to_phone"}
+                    or is_silent_desktop
+                )
             ):
                 cur_engine = str(getattr(self.bus, "active_engine", "") or "gemini_live")
                 cur_model = str(getattr(self.bus, "active_model", "") or getattr(self.live, "model", "") or "")
@@ -3984,14 +4461,59 @@ class GideonWindows:
 
         if tool_name == "search_files":
             query = str(payload.get("query") or "").strip()
-            if not query:
+            folder = str(payload.get("folder") or "").strip()
+            all_today = bool(payload.get("all_today", False))
+            raw_limit = payload.get("limit")
+            if not query and not folder:
                 return {"ok": False, "error": "Missing file search query"}
-            try:
-                limit = max(1, min(50, int(payload.get("limit") or 10)))
-            except (TypeError, ValueError):
-                limit = 10
-            search_fn = getattr(win_tools, "search_everything", None) or win_tools.everything_search
-            return await asyncio.to_thread(search_fn, query, limit=limit)
+            parsed_q = local_files_win._parse_query_constraints(query, folder=folder)
+            is_pure_recent = not parsed_q["core_tokens"]
+            if raw_limit is not None:
+                try:
+                    limit = max(1, min(50, int(raw_limit)))
+                except (TypeError, ValueError):
+                    limit = 3 if is_pure_recent else 5
+            else:
+                if is_pure_recent:
+                    wants_single = bool(
+                        re.search(r"\b(?:latest|newest|just\s+download(?:ed)?|just\s+now)\b", query, re.IGNORECASE)
+                        and not re.search(r"\brecent\b", query, re.IGNORECASE)
+                    )
+                    limit = 1 if wants_single else 3
+                else:
+                    limit = 5
+            if is_pure_recent:
+                res_recent = await asyncio.to_thread(
+                    local_files_win.list_recent_files,
+                    folder=parsed_q["folder"] or folder or "downloads",
+                    limit=limit,
+                    all_today=bool(all_today or parsed_q["all_today"]),
+                    query=query,
+                )
+                if isinstance(res_recent, dict) and "results" not in res_recent:
+                    res_recent = {
+                        **res_recent,
+                        "results": res_recent.get("files", []),
+                        "status": "found" if res_recent.get("files") else "not_found",
+                    }
+                return res_recent
+            return await asyncio.to_thread(
+                local_files_win.find_local_files,
+                query,
+                folder=folder,
+                limit=limit,
+            )
+
+        if tool_name == "open_local_file":
+            query = str(payload.get("query") or payload.get("path") or payload.get("file") or "").strip()
+            action = str(payload.get("action") or "open").strip().lower()
+            folder = str(payload.get("folder") or "").strip()
+            return await asyncio.to_thread(
+                local_files_win.open_local_file,
+                query=query,
+                action=action,
+                folder=folder,
+            )
 
         if tool_name == "check_notifications":
             query_raw = payload.get("query")
@@ -4029,9 +4551,62 @@ class GideonWindows:
             action = _normalize_window_action(str(payload.get("action") or ""))
             target = str(payload.get("target") or "").strip()
             res = await asyncio.to_thread(win_tools.window_control, action, target)
-            if isinstance(res, dict) and "reply" not in res:
-                res = {**res, "reply": _format_window_control_reply(res)}
+            if isinstance(res, dict):
+                if res.get("ok") and action in {"switch", "maximize", "restore"}:
+                    try:
+                        local_files_win.get_session_context().record_focused_window(
+                            {
+                                "action": action,
+                                "target": target,
+                                "title": res.get("title") or "",
+                                "process": res.get("process") or "",
+                                "hwnd": res.get("hwnd"),
+                            }
+                        )
+                    except Exception:
+                        pass
+                if res.get("ok") and (
+                    res.get("silent") or action in {"minimize", "maximize", "restore", "close", "switch"}
+                ):
+                    res = {**res, "silent": True}
+                elif "reply" not in res:
+                    res = {**res, "reply": _format_window_control_reply(res)}
             return res
+
+        if tool_name == "manage_bookmark":
+            action = str(payload.get("action") or "list").strip().lower()
+            name = str(payload.get("name") or "").strip()
+            url = str(payload.get("url") or "").strip()
+            ego_space = str(payload.get("ego_space") or "").strip()
+            browser = str(payload.get("browser") or "").strip()
+            raw_aliases = payload.get("aliases")
+            aliases = (
+                [str(a).strip() for a in raw_aliases if str(a).strip()]
+                if isinstance(raw_aliases, (list, tuple))
+                else None
+            )
+            if action == "list":
+                bms = await asyncio.to_thread(win_tools.load_bookmarks)
+                return {"ok": True, "action": "list", "count": len(bms), "bookmarks": bms}
+            if action == "add":
+                try:
+                    rec = await asyncio.to_thread(
+                        win_tools.save_bookmark,
+                        name,
+                        url,
+                        aliases=aliases,
+                        browser=browser,
+                        ego_space=ego_space,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "action": "add", "error": str(exc)}
+                return {"ok": True, "action": "add", "bookmark": rec}
+            if action == "remove":
+                removed = await asyncio.to_thread(win_tools.remove_bookmark, name)
+                if not removed:
+                    return {"ok": False, "action": "remove", "name": name, "error": f"No bookmark found for '{name}'."}
+                return {"ok": True, "action": "remove", "name": name, "removed": True}
+            return {"ok": False, "error": f"Unknown manage_bookmark action: {action}"}
 
         if tool_name == "manage_snippet":
             action = str(payload.get("action") or "list").strip().lower()
@@ -4239,6 +4814,13 @@ class GideonWindows:
         if tool_name == "whatsapp_inbox":
             action = str(payload.get("action") or "summarize").strip().lower()
             query = str(payload.get("query") or "").strip()
+            from_contact = str(payload.get("from_contact") or "").strip()
+            direction = str(payload.get("direction") or "").strip().lower()
+            media_type = str(payload.get("media_type") or "").strip().lower()
+            extension = str(payload.get("extension") or "").strip().lower()
+            date_filter = str(payload.get("date_filter") or "").strip().lower()
+            ordering = str(payload.get("ordering") or "").strip().lower()
+            message_id = str(payload.get("message_id") or "").strip()
             destination = str(payload.get("destination") or "desktop").strip().lower()
             open_after = bool(payload.get("open_after", False))
             try:
@@ -4246,22 +4828,56 @@ class GideonWindows:
             except (TypeError, ValueError):
                 limit = 10
             if action == "summarize":
-                return await asyncio.to_thread(whatsapp_win.summarize_whatsapp_notifications, limit=limit)
+                kw: dict[str, Any] = {"limit": limit}
+                if from_contact:
+                    kw["from_contact"] = from_contact
+                return await asyncio.to_thread(whatsapp_win.summarize_whatsapp_notifications, **kw)
             if action == "list_docs":
-                return await asyncio.to_thread(whatsapp_win.list_incoming_whatsapp_docs, limit=limit, query=query)
+                kw = {"limit": limit, "query": query}
+                if from_contact:
+                    kw["from_contact"] = from_contact
+                if direction in {"all", "received", "sent"}:
+                    kw["direction"] = direction
+                if media_type in {"any", "document", "image"}:
+                    kw["media_type"] = media_type
+                if extension:
+                    kw["extension"] = extension
+                if date_filter:
+                    kw["date_filter"] = date_filter
+                if ordering in {"newest", "oldest"}:
+                    kw["ordering"] = ordering
+                return await asyncio.to_thread(whatsapp_win.list_incoming_whatsapp_docs, **kw)
             if action == "pull_doc":
-                return await asyncio.to_thread(
-                    whatsapp_win.pull_incoming_whatsapp_doc,
-                    query=query,
-                    destination=destination,
-                    open_after=open_after,
-                )
+                kw = {"query": query, "destination": destination, "open_after": open_after}
+                if from_contact:
+                    kw["from_contact"] = from_contact
+                if direction in {"all", "received", "sent"}:
+                    kw["direction"] = direction
+                if media_type in {"any", "document", "image"}:
+                    kw["media_type"] = media_type
+                if extension:
+                    kw["extension"] = extension
+                if date_filter:
+                    kw["date_filter"] = date_filter
+                if ordering in {"newest", "oldest"}:
+                    kw["ordering"] = ordering
+                if message_id:
+                    kw["message_id"] = message_id
+                return await asyncio.to_thread(whatsapp_win.pull_incoming_whatsapp_doc, **kw)
             return {"ok": False, "error": f"Unknown whatsapp_inbox action: {action}"}
 
         if tool_name == "ask_gideon":
             question = str(payload.get("question") or payload.get("prompt") or "").strip()
             reason = str(payload.get("reason") or "").strip()
             return await self.run_gideon_handoff(question=question, reason=reason)
+
+        if tool_name in {"manage_codex", "cancel_codex", "codex_status"}:
+            act = (
+                "cancel"
+                if tool_name == "cancel_codex"
+                else ("status" if tool_name == "codex_status" else str(payload.get("action") or "status"))
+            )
+            return await self.manage_codex_job(action=act)
 
         if tool_name == "ask_codex":
             task = str(payload.get("prompt") or payload.get("task") or "").strip()
@@ -4274,43 +4890,139 @@ class GideonWindows:
                     "codex_state": "rate_limited",
                     "message": "Codex hit its usage limit and is on cooldown right now.",
                 }
+            if self._codex_job_lock is None:
+                self._codex_job_lock = asyncio.Lock()
+
             codex_state = "ready" if self.codex.is_running else "cold_starting"
+            now_mono = time.monotonic()
+            job = CodexJobState(
+                job_id=f"codex-{uuid.uuid4().hex[:8]}",
+                status="starting" if codex_state == "cold_starting" else "queued",
+                task_summary=_truncate_text(task, 120),
+                started_mono=now_mono,
+                last_activity_mono=now_mono,
+                current_label="Warming up Codex..." if codex_state == "cold_starting" else "Asking Codex",
+                model=str(getattr(self.codex, "model", "") or ""),
+            )
+            already_busy = self.has_active_background_codex_job()
+            if not already_busy:
+                self._active_codex_job = job
+                local_files_win.get_session_context().set_active_codex_job(job.to_dict())
+
             self.bus.set_state(
                 "thinking",
                 detail="Warming up Codex..." if codex_state == "cold_starting" else "Handing off to Codex...",
                 engine="gemini_live",
                 model=self.live.model,
                 activity=HudActivity(
-                    operation_id="ask_codex",
+                    operation_id=job.job_id,
                     mode="codex",
                     domain="codex",
                     action="handoff",
                     phase="running",
                 ).to_dict(),
+                background_job={
+                    "background_job_active": True,
+                    "elapsed_s": 0.0,
+                    "job_id": job.job_id,
+                },
             )
 
             async def _run_codex_bg() -> None:
-                self._live_codex_active_count += 1
+                assert self._codex_job_lock is not None
+                hb_task: Optional[asyncio.Task[Any]] = None
+
+                async def _codex_heartbeat() -> None:
+                    interval = max(0.05, float(self._codex_heartbeat_interval_s))
+                    while job.is_active():
+                        await asyncio.sleep(interval)
+                        if not job.is_active():
+                            break
+                        job.last_activity_mono = time.monotonic()
+                        local_files_win.get_session_context().set_active_codex_job(job.to_dict())
+                        if (
+                            self.bus.state == "idle"
+                            or (self.bus.state == "thinking" and self.bus.active_engine == "codex")
+                        ):
+                            bg_payload = self._get_active_codex_hud_payload()
+                            if bg_payload:
+                                self.bus.set_state(
+                                    "thinking",
+                                    detail=bg_payload["detail"],
+                                    engine="codex",
+                                    model=bg_payload["model"],
+                                    activity=bg_payload["activity"],
+                                    background_job=bg_payload["background_job"],
+                                )
+
                 codex_reply_snippet = ""
-                try:
-                    reply = await self.codex.send_prompt(task, speak=False)
-                    codex_reply_snippet = " ".join(str(reply or "").split())[:160]
-                    event_text = (
-                        f"[SYSTEM: Codex finished task '{task}'. Result: {reply} "
-                        "Relay the concrete technical details, mechanisms, numbers, and explanation "
-                        "above faithfully in clear spoken English without over-compressing or "
-                        "stripping out the substance.]"
-                    )
-                except CodexTurnError as exc:
-                    if exc.is_quota:
-                        self._codex_quota_until = time.monotonic() + 180.0
-                    event_text = f"[SYSTEM: Codex failed on task '{task}': {exc}]"
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    event_text = f"[SYSTEM: Codex failed on task '{task}': {type(exc).__name__}: {exc}]"
-                finally:
-                    self._live_codex_active_count = max(0, self._live_codex_active_count - 1)
+                event_text = ""
+                cancelled_cleanly = False
+                async with self._codex_job_lock:
+                    if job.cancel_requested:
+                        job.status = "cancelled"
+                        job.last_activity_mono = time.monotonic()
+                        self._last_codex_job = job
+                        if self._active_codex_job is job:
+                            self._active_codex_job = None
+                        local_files_win.get_session_context().set_active_codex_job(None)
+                        return
+
+                    self._active_codex_job = job
+                    job.status = "running"
+                    job.last_activity_mono = time.monotonic()
+                    local_files_win.get_session_context().set_active_codex_job(job.to_dict())
+                    self._live_codex_active_count += 1
+                    hb_task = asyncio.create_task(_codex_heartbeat(), name=f"codex_hb_{job.job_id}")
+                    try:
+                        reply = await self.codex.send_prompt(task, speak=False)
+                        if job.cancel_requested or bool(getattr(self.codex, "last_turn_cancelled", False)):
+                            cancelled_cleanly = True
+                            job.status = "cancelled"
+                            job.result_summary = "Cancelled."
+                        else:
+                            job.status = "completed"
+                            codex_reply_snippet = " ".join(str(reply or "").split())[:160]
+                            job.result_summary = codex_reply_snippet
+                            event_text = (
+                                f"[SYSTEM: Codex finished task '{task}'. Result: {reply} "
+                                "Relay the concrete technical details, mechanisms, numbers, and explanation "
+                                "above faithfully in clear spoken English without over-compressing or "
+                                "stripping out the substance.]"
+                            )
+                    except CodexTurnError as exc:
+                        job.status = "failed"
+                        job.error = str(exc)
+                        if exc.is_quota:
+                            self._codex_quota_until = time.monotonic() + 180.0
+                        event_text = f"[SYSTEM: Codex failed on task '{task}': {exc}]"
+                    except asyncio.CancelledError:
+                        job.status = "cancelled"
+                        cancelled_cleanly = True
+                        raise
+                    except Exception as exc:
+                        job.status = "failed"
+                        job.error = f"{type(exc).__name__}: {exc}"
+                        event_text = f"[SYSTEM: Codex failed on task '{task}': {type(exc).__name__}: {exc}]"
+                    finally:
+                        self._live_codex_active_count = max(0, self._live_codex_active_count - 1)
+                        job.last_activity_mono = time.monotonic()
+                        if hb_task is not None and not hb_task.done():
+                            hb_task.cancel()
+                            await asyncio.gather(hb_task, return_exceptions=True)
+                        self._last_codex_job = job
+                        if self._active_codex_job is job:
+                            self._active_codex_job = None
+                        local_files_win.get_session_context().set_active_codex_job(None)
+
+                if cancelled_cleanly:
+                    if self.bus.state == "thinking" and self.bus.active_engine == "codex":
+                        self.bus.set_state("idle")
+                    logger.info("[Live->Codex] Background job %s cancelled cleanly; skipping completion relay.", job.job_id)
+                    return
+
+                if self.bus.state == "thinking" and self.bus.active_engine == "codex":
+                    self.bus.set_state("idle")
 
                 if self.voice_mode == "live" and self.live.is_connected:
                     try:
@@ -4341,9 +5053,11 @@ class GideonWindows:
                     logger.info("[Live->Codex] Background task completed while not in active Live session: %s", event_text)
 
             bg_task = asyncio.create_task(_run_codex_bg(), name="live_ask_codex")
+            job.bg_task = bg_task
             self._track_live_bg_task(bg_task)
             return {
                 "status": "warming" if codex_state == "cold_starting" else "queued",
+                "job_id": job.job_id,
                 "codex_state": codex_state,
                 "message": (
                     "Codex is cold-starting right now; task queued in background."
@@ -4439,7 +5153,11 @@ class GideonWindows:
             else:
                 paste = bool(raw_paste)
             if paste:
-                res = await asyncio.to_thread(win_tools.paste_text, text)
+                exp_hwnd = self._current_turn_expected_hwnd or None
+                if exp_hwnd:
+                    res = await asyncio.to_thread(win_tools.paste_text, text, expected_hwnd=exp_hwnd)
+                else:
+                    res = await asyncio.to_thread(win_tools.paste_text, text)
             else:
                 res = await asyncio.to_thread(win_tools.copy_to_clipboard, text)
             if not isinstance(res, dict) or not res.get("ok"):
@@ -4453,6 +5171,8 @@ class GideonWindows:
                 }
                 if isinstance(res, dict) and "copied" in res:
                     out["copied"] = bool(res["copied"])
+                if isinstance(res, dict) and res.get("focus_changed"):
+                    out["focus_changed"] = True
                 return out
             return {
                 "ok": True,
@@ -4479,11 +5199,33 @@ class GideonWindows:
         if outcome == "ok" and not tool_calls and transcript.strip():
             reset_kind = _parse_reset_command(transcript)
             ask_gideon_q = None if reset_kind is not None else _parse_ask_gideon_trigger(transcript)
-            media_match = None if (reset_kind is not None or ask_gideon_q is not None) else parse_fast_media_control(transcript)
-            audio_match = None if (reset_kind is not None or ask_gideon_q is not None or media_match is not None) else parse_fast_audio_control(transcript)
+            codex_ctl = (
+                None
+                if (reset_kind is not None or ask_gideon_q is not None)
+                else _parse_fast_codex_control(
+                    transcript,
+                    has_codex_job=self.has_active_background_codex_job() or (self._last_codex_job is not None),
+                )
+            )
+            media_match = (
+                None
+                if (reset_kind is not None or ask_gideon_q is not None or codex_ctl is not None)
+                else parse_fast_media_control(transcript)
+            )
+            audio_match = (
+                None
+                if (reset_kind is not None or ask_gideon_q is not None or codex_ctl is not None or media_match is not None)
+                else parse_fast_audio_control(transcript)
+            )
             loop_match = (
                 None
-                if (reset_kind is not None or ask_gideon_q is not None or media_match is not None or audio_match is not None)
+                if (
+                    reset_kind is not None
+                    or ask_gideon_q is not None
+                    or codex_ctl is not None
+                    or media_match is not None
+                    or audio_match is not None
+                )
                 else parse_fast_loop_control(transcript)
             )
             win_match = (
@@ -4491,11 +5233,25 @@ class GideonWindows:
                 if (
                     reset_kind is not None
                     or ask_gideon_q is not None
+                    or codex_ctl is not None
                     or media_match is not None
                     or audio_match is not None
                     or loop_match is not None
                 )
                 else _parse_fast_window_control(transcript)
+            )
+            open_match = (
+                None
+                if (
+                    reset_kind is not None
+                    or ask_gideon_q is not None
+                    or codex_ctl is not None
+                    or media_match is not None
+                    or audio_match is not None
+                    or loop_match is not None
+                    or win_match is not None
+                )
+                else _parse_fast_open_local_file(transcript)
             )
 
             if reset_kind is not None:
@@ -4525,6 +5281,25 @@ class GideonWindows:
                 safety_net = {
                     "kind": "ask_gideon",
                     "action": "ask_gideon",
+                    "result": res,
+                    "ok": ok,
+                    "disarm_hot_mic": False,
+                    "refresh_mpv": False,
+                }
+            elif codex_ctl is not None:
+                res = await self._execute_live_tool("manage_codex", codex_ctl)
+                ok = bool(isinstance(res, dict) and res.get("ok"))
+                msg = str((res or {}).get("message") or (res or {}).get("error") or "").strip()
+                if msg and isinstance(res, dict) and "reply" not in res:
+                    res = {**res, "reply": msg}
+                logger.info(
+                    "[Live] Codex control safety-net executed %s after 0-tool Live turn (ok=%s)",
+                    codex_ctl["action"],
+                    ok,
+                )
+                safety_net = {
+                    "kind": "codex_control",
+                    "action": codex_ctl["action"],
                     "result": res,
                     "ok": ok,
                     "disarm_hot_mic": False,
@@ -4609,11 +5384,29 @@ class GideonWindows:
                     "disarm_hot_mic": False,
                     "refresh_mpv": False,
                 }
+            elif open_match is not None:
+                res = await self._execute_live_tool("open_local_file", open_match)
+                ok = bool(isinstance(res, dict) and res.get("ok"))
+                action_label = str(open_match["action"])
+                logger.info(
+                    "[Live] Reflex safety-net executed open_local_file(%s) after 0-tool Live turn (ok=%s)",
+                    action_label,
+                    ok,
+                )
+                safety_net = {
+                    "kind": "open_local_file",
+                    "action": action_label,
+                    "result": res,
+                    "ok": ok,
+                    "disarm_hot_mic": False,
+                    "refresh_mpv": False,
+                }
 
         live_replied = bool((summary.get("reply") or "").strip()) or summary.get("first_audio_s") is not None
-        if safety_net is not None and not live_replied and safety_net.get("kind") != "ask_gideon":
+        if safety_net is not None and (not live_replied or safety_net.get("kind") == "codex_control") and safety_net.get("kind") != "ask_gideon":
             res_dict = safety_net.get("result")
-            spoken = str(res_dict.get("reply") or "").strip() if isinstance(res_dict, dict) else ""
+            is_silent_safety = bool(isinstance(res_dict, dict) and res_dict.get("ok") and res_dict.get("silent"))
+            spoken = "" if is_silent_safety else (str(res_dict.get("reply") or "").strip() if isinstance(res_dict, dict) else "")
             if spoken:
                 self._say(spoken)
 
@@ -4943,12 +5736,18 @@ class GideonWindows:
             preview = _truncate_text(clean_text_for_hud(reply), 420) if reply else None
             self.bus.set_state("idle", reply=preview, engine=engine, model=resolved_model)
 
-    async def interrupt_active_turn(self) -> None:
-        """Best-effort barge-in cancel for active TTS and any in-flight engine turn."""
+    async def interrupt_active_turn(self, *, cancel_background_codex: bool = False) -> None:
+        """Best-effort barge-in cancel for active TTS and foreground engine turns.
+
+        Preserves active background ``ask_codex`` jobs unless *cancel_background_codex* is True.
+        """
         self._barge_in_gen += 1
         await self.tts.interrupt(stop_acks=False)
+        engines: list[Any] = [self.hydrogen, self.agy, self.live]
+        if cancel_background_codex or not self.has_active_background_codex_job():
+            engines.insert(0, self.codex)
         tasks = []
-        for eng in (self.codex, self.hydrogen, self.agy, self.live):
+        for eng in engines:
             fn = getattr(eng, "interrupt", None)
             if callable(fn):
                 tasks.append(fn())
@@ -4986,6 +5785,15 @@ class GideonWindows:
         await self.tts.interrupt()
         if play_clip and self.speak_enabled:
             self.tts.play_ack("bye_bye", async_play=True)
+        if self._active_codex_job is not None:
+            self._active_codex_job.cancel_requested = True
+            self._active_codex_job.status = "cancelled"
+            self._last_codex_job = self._active_codex_job
+            self._active_codex_job = None
+        try:
+            local_files_win.get_session_context().set_active_codex_job(None)
+        except Exception:
+            pass
         pending_bg = [t for t in self._live_bg_tasks if not t.done()]
         for t in pending_bg:
             t.cancel()
@@ -5067,7 +5875,7 @@ class GideonWindows:
             except (CodexTurnError, TimeoutError) as exc:
                 codex_err = exc
 
-        if turn_gen != self._barge_in_gen:
+        if turn_gen != self._barge_in_gen or bool(getattr(self.codex, "last_turn_cancelled", False)):
             return reply
 
         reply_clean = (reply or "").strip()
@@ -5384,6 +6192,7 @@ class GideonWindows:
             return {"handled_by": "empty"}
 
         speak_token = _TURN_SPEAK_OVERRIDE.set(speak)
+        turn_token = _CURRENT_TURN_ID.set(self._next_turn_id("utt"))
         effective_speak = self.speak_enabled if speak is None else bool(speak)
         turn_gen = self._barge_in_gen
         res: dict[str, Any] = {}
@@ -5609,6 +6418,24 @@ class GideonWindows:
                 }
                 return res
 
+            # 1b2. Classic-mode fast-lane Codex status & cancellation (<15ms, never spawns a 2nd Codex turn)
+            codex_ctl = _parse_fast_codex_control(
+                raw,
+                has_codex_job=self.has_active_background_codex_job() or (self._last_codex_job is not None),
+            )
+            if codex_ctl is not None:
+                ctx["handled_by"] = "reflex"
+                ctx["intent"] = f"codex_{codex_ctl['action']}"
+                ctx["requested_backend"] = "codex"
+                ctx["actual_backend"] = "reflex"
+                res_cx = await self._execute_live_tool("manage_codex", codex_ctl)
+                reply = str((res_cx or {}).get("message") or (res_cx or {}).get("error") or "Done.")
+                ctx["execution_status"] = _truncate_text(reply, 200)
+                self._say(reply)
+                self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
+                res = {"handled_by": "reflex", "intent": ctx["intent"], "result": res_cx, "reply": reply}
+                return res
+
             # 1c. Classic-mode fast-lane native Win32 window controls (<15ms, no Codex)
             win_match = _parse_fast_window_control(raw)
             if win_match is not None:
@@ -5625,16 +6452,46 @@ class GideonWindows:
                     activity=activity_for_live_tool("window_control", win_match, operation_id="reflex-window").to_dict(),
                 )
                 res_w = await self._execute_live_tool("window_control", win_match)
+                is_silent = bool(
+                    isinstance(res_w, dict)
+                    and res_w.get("ok")
+                    and (res_w.get("silent") or win_match["action"] != "list")
+                )
                 if not res_w.get("ok"):
                     ctx["outcome"] = "error"
-                reply = _format_window_control_reply(res_w if isinstance(res_w, dict) else {})
+                reply = "" if is_silent else _format_window_control_reply(res_w if isinstance(res_w, dict) else {})
                 ctx["execution_status"] = _truncate_text(
                     f"window_control({win_match['action']}): ok={bool(res_w.get('ok'))}", 200
                 )
-                self._say(reply)
+                if reply:
+                    self._say(reply)
                 self._disarm_hot_mic()
                 self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
                 res = {"handled_by": "reflex", "intent": "window_control", "result": res_w, "reply": reply}
+                return res
+
+            # 1d. Classic-mode fast-lane local file / folder open & reveal
+            open_match = _parse_fast_open_local_file(raw)
+            if open_match is not None:
+                ctx["handled_by"] = "reflex"
+                ctx["intent"] = "open_local_file"
+                ctx["requested_backend"] = "local_files"
+                ctx["actual_backend"] = "local_files"
+                self.bus.active_engine = "reflex"
+                res_o = await self._execute_live_tool("open_local_file", open_match)
+                is_silent = bool(isinstance(res_o, dict) and res_o.get("ok") and res_o.get("silent"))
+                if not (isinstance(res_o, dict) and res_o.get("ok")):
+                    ctx["outcome"] = "error"
+                reply = "" if is_silent else _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
+                ctx["execution_status"] = _truncate_text(
+                    f"open_local_file({open_match['action']}): ok={bool(isinstance(res_o, dict) and res_o.get('ok'))}",
+                    200,
+                )
+                if reply:
+                    self._say(reply)
+                self._disarm_hot_mic()
+                self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
+                res = {"handled_by": "reflex", "intent": "open_local_file", "result": res_o, "reply": reply}
                 return res
 
             # 2. If Antigravity is currently warm in hot-mic follow-up, stay on agy unless
@@ -6230,6 +7087,7 @@ class GideonWindows:
             res = {"handled_by": "error", "intent": ctx["intent"], "error": safe_msg, "reply": safe_msg}
             return res
         finally:
+            _CURRENT_TURN_ID.reset(turn_token)
             _TURN_SPEAK_OVERRIDE.reset(speak_token)
             if ctx.get("outcome") == "ok" and ctx.get("intent") != "dismiss":
                 self._last_turn_completed_ts = time.monotonic()
@@ -6325,6 +7183,15 @@ class GideonWindows:
 
     async def close(self) -> None:
         self.bus.stop_ui_pipe()
+        if self._active_codex_job is not None:
+            self._active_codex_job.cancel_requested = True
+            self._active_codex_job.status = "cancelled"
+            self._last_codex_job = self._active_codex_job
+            self._active_codex_job = None
+        try:
+            local_files_win.get_session_context().set_active_codex_job(None)
+        except Exception:
+            pass
         pending_bg = [t for t in self._live_bg_tasks if not t.done()]
         for t in pending_bg:
             t.cancel()
@@ -6684,6 +7551,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         logger.info("[MediaKey] %s -> mpv ok=%s", action, ok)
 
     def on_ptt_press():
+        try:
+            daemon._current_turn_expected_hwnd = int(win_tools.get_foreground_hwnd() or 0)
+        except Exception:
+            daemon._current_turn_expected_hwnd = 0
         was_speaking = daemon.tts._is_speaking or daemon.live.is_busy()
         cue_category = daemon.listen_cue_category(interrupting=was_speaking)
         daemon.bus.hot_mic_until = 0.0
@@ -7415,6 +8286,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 win_tools.paste_text,
                 text_to_paste,
                 trailing_space=trailing_space,
+                expected_hwnd=rec.expected_hwnd,
             )
         except Exception as exc:
             paste_res = {"ok": False, "error": str(exc)}
@@ -7428,8 +8300,11 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         elif isinstance(paste_res, dict) and paste_res.get("copied"):
             detail = "Copied"
             outcome = "partial"
-            err_part = paste_res.get("error", "")
-            exec_status = f"copied_only:{snippet_tag}:{err_part}" if snippet_tag else f"copied_only:{err_part}"
+            if paste_res.get("focus_changed"):
+                exec_status = f"copied_focus_changed:{snippet_tag}" if snippet_tag else "copied_focus_changed"
+            else:
+                err_part = paste_res.get("error", "")
+                exec_status = f"copied_only:{snippet_tag}:{err_part}" if snippet_tag else f"copied_only:{err_part}"
         else:
             detail = "Copy failed"
             outcome = "error"
@@ -7528,6 +8403,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
 
 
     def on_dictation_press(recording_id=None):
+        try:
+            expected_hwnd = int(win_tools.get_foreground_hwnd() or 0)
+        except Exception:
+            expected_hwnd = 0
         was_speaking = daemon.tts._is_speaking or daemon.live.is_busy()
         prev_bus_state = daemon.bus.state
         daemon.bus.hot_mic_until = 0.0
@@ -7628,7 +8507,13 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             )
             if live_stt is not None:
                 live_stt.start_preconnect()
-        rec = DictationRecording(dict_epoch, capture.sample_rate, live_stt, recording_id)
+        rec = DictationRecording(
+            dict_epoch,
+            capture.sample_rate,
+            live_stt,
+            recording_id,
+            expected_hwnd=expected_hwnd,
+        )
         rec.interims_closed = stt_closed_flag
         recording_ref[0] = capture.recording = rec
         capture.set_pcm_chunk_callback(rec.push_pcm)
@@ -8174,18 +9059,35 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                                         body = _strip_explicit_dictation_prefix(live_transcript)
                                     if body:
                                         if should_paste:
-                                            fb_res = await asyncio.to_thread(
-                                                win_tools.paste_text,
-                                                body,
-                                                trailing_space=True,
-                                            )
+                                            exp_hwnd = daemon._current_turn_expected_hwnd or None
+                                            if exp_hwnd:
+                                                fb_res = await asyncio.to_thread(
+                                                    win_tools.paste_text,
+                                                    body,
+                                                    trailing_space=True,
+                                                    expected_hwnd=exp_hwnd,
+                                                )
+                                            else:
+                                                fb_res = await asyncio.to_thread(
+                                                    win_tools.paste_text,
+                                                    body,
+                                                    trailing_space=True,
+                                                )
                                         else:
                                             fb_res = await asyncio.to_thread(win_tools.copy_to_clipboard, body)
                                         fb_ok = bool(isinstance(fb_res, dict) and fb_res.get("ok"))
+                                        fb_copied_focus = bool(
+                                            isinstance(fb_res, dict) and fb_res.get("copied") and fb_res.get("focus_changed")
+                                        )
                                         fb_err = (
                                             (fb_res.get("error") if isinstance(fb_res, dict) else "clipboard_error")
                                             if not fb_ok
                                             else None
+                                        )
+                                        fb_detail = (
+                                            "copied_focus_changed"
+                                            if fb_copied_focus
+                                            else ("pasted" if should_paste else "copied")
                                         )
                                         record_diagnostic_event(
                                             "tool:dictate_text_fallback",
@@ -8193,7 +9095,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                                             ok=fb_ok,
                                             elapsed_ms=(time.monotonic() - t_fb) * 1000.0,
                                             args={"prefix": prefix_kind, "paste": should_paste, "chars": len(body)},
-                                            detail="pasted" if should_paste else "copied",
+                                            detail=fb_detail,
                                             error=str(fb_err) if fb_err else None,
                                         )
                                         logger.info(

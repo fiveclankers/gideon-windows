@@ -207,7 +207,13 @@ def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedSt
     target = act.target
 
     if domain == "pc_files":
-        if target:
+        if action == "reveal":
+            label = f"Showing {target}" if target else "Showing in Explorer"
+        elif action == "open_folder":
+            label = f"Opening {target}" if target else "Opening folder"
+        elif action == "open_file":
+            label = f"Opening {target}" if target else "Opening file"
+        elif target:
             label = f"PC · {target}"
         elif action in {"results", "found"}:
             label = "PC results"
@@ -341,6 +347,8 @@ def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedSt
             label = "Closing window"
         elif action == "list":
             label = "Listing windows"
+        elif action == "bookmark":
+            label = f"Bookmark · {target}" if target else "Updating bookmarks"
         else:
             label = f"Opening {target}" if target else "Opening app"
         return HudResolvedStatus(label, DOMAIN_ACCENTS["windows_apps"], "window", "scan", 4)
@@ -374,8 +382,12 @@ def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedSt
         return HudResolvedStatus(label, DOMAIN_ACCENTS["system_audio"], "audio", "music", 4)
 
     if domain == "codex":
+        if action == "cancelled" or phase == "cancelled":
+            return HudResolvedStatus("Codex cancelled", DOMAIN_ACCENTS["codex"], "codex", "silence", 7)
         codex_labels = {
             "handoff": "Asking Codex",
+            "status": "Checking Codex",
+            "cancelling": "Cancelling Codex",
             "read_files": "Reading files",
             "update_files": "Updating files",
             "run_command": "Running command",
@@ -383,7 +395,7 @@ def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedSt
             "use_tool": f"Using {target}" if target else "Running tool",
         }
         label = codex_labels.get(action, detail or "Asking Codex")
-        motion = "scan" if action == "read_files" else "reasoning"
+        motion = "scan" if action in {"read_files", "status"} else "reasoning"
         return HudResolvedStatus(label, DOMAIN_ACCENTS["codex"], "codex", motion, 4)
 
     return HudResolvedStatus(detail or "Working", DOMAIN_ACCENTS["reasoning"], "plasma", "reasoning", 4)
@@ -476,6 +488,7 @@ def resolve_activity_status(
     if activity.domain in _TOOL_DOMAINS and (
         activity.phase not in {"success", "completed", "cancelled"}
         or activity.domain in {"destructive", "whatsapp"}
+        or (activity.domain == "codex" and activity.phase == "cancelled")
     ):
         return _resolve_tool_status(activity, detail=detail)
 
@@ -576,6 +589,31 @@ def activity_for_live_tool(
     if name == "search_files":
         target = _safe_target_name(payload.get("query"))
         return HudActivity(operation_id=op_id, mode="jori", domain="pc_files", action="search", phase=phase, target=target, source="pc")
+
+    if name == "open_local_file":
+        if res and res.get("ok") is False and res.get("blocked"):
+            return HudActivity(
+                operation_id=op_id,
+                mode="jori",
+                domain="error",
+                action="blocked",
+                phase="error",
+                target="Blocked executable",
+                health="error",
+            )
+        raw_act = str(payload.get("action") or "open").strip().lower()
+        res_act = str(res.get("action") or "").strip().lower()
+        if res_act == "reveal_file" or raw_act in {"reveal", "show", "show_in_folder", "locate", "explorer"}:
+            act = "reveal"
+            target = _safe_target_name(res.get("filename") or payload.get("query"))
+        elif res_act == "open_folder" or raw_act in {"folder", "open_folder", "dir", "directory"}:
+            act = "open_folder"
+            raw_folder = res.get("folder") or payload.get("folder") or payload.get("query") or "Downloads"
+            target = _safe_target_name(str(raw_folder).title())
+        else:
+            act = "open_file"
+            target = _safe_target_name(res.get("filename") or payload.get("query"))
+        return HudActivity(operation_id=op_id, mode="jori", domain="pc_files", action=act, phase=phase, target=target, source="pc")
 
     if name == "list_phone_files":
         folder = str(payload.get("folder") or "").strip().lower()
@@ -721,6 +759,10 @@ def activity_for_live_tool(
         app = _safe_app_name(payload.get("app") or payload.get("name") or payload.get("query"))
         return HudActivity(operation_id=op_id, mode="jori", domain="windows_apps", action="launch", phase=phase, target=app)
 
+    if name == "manage_bookmark":
+        bm_name = _safe_app_name(payload.get("name"))
+        return HudActivity(operation_id=op_id, mode="jori", domain="windows_apps", action="bookmark", phase=phase, target=bm_name)
+
     if name == "window_control":
         raw_act = str(payload.get("action") or "").strip().lower()
         compact_act = re.sub(r"[\s_-]+", "", raw_act)
@@ -777,6 +819,18 @@ def activity_for_live_tool(
 
     if name == "ask_codex":
         return HudActivity(operation_id=op_id, mode="codex", domain="codex", action="handoff", phase=phase)
+
+    if name in {"manage_codex", "cancel_codex", "codex_status"}:
+        raw_act = (
+            "cancel"
+            if name == "cancel_codex"
+            else ("status" if name == "codex_status" else str(payload.get("action") or "status").strip().lower())
+        )
+        if raw_act in {"cancel", "stop", "abort", "hold"}:
+            if phase == "success" or res.get("cancelled"):
+                return HudActivity(operation_id=op_id, mode="codex", domain="codex", action="cancelled", phase="cancelled")
+            return HudActivity(operation_id=op_id, mode="codex", domain="codex", action="cancelling", phase=phase)
+        return HudActivity(operation_id=op_id, mode="codex", domain="codex", action="status", phase=phase)
 
     if name == "ask_gideon":
         return HudActivity(operation_id=op_id, mode="warm_gideon", domain="warm_gideon", action="handoff", phase=phase)

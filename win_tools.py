@@ -27,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 BRAIN_DIR = Path(
     os.environ.get(
@@ -99,11 +99,51 @@ _VK_CONTROL = 0x11
 _VK_V = 0x56
 _RELEASE_MODIFIER_VKS = (0xA5, 0xA1, 0xA4, 0xA0, 0x5B, 0x5C)  # RMENU, RSHIFT, LMENU, LSHIFT, LWIN, RWIN
 _EXTENDED_VKS = frozenset({0xA5, 0xA3, 0x5B, 0x5C})
+_WM_CLOSE = 0x0010
 _WM_COPYDATA = 0x004A
+_SW_MAXIMIZE = 3
+_SW_MINIMIZE = 6
+_SW_RESTORE = 9
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_APPWINDOW = 0x00040000
+_GW_OWNER = 4
 _HWND_MESSAGE = wintypes.HWND(-3)
 _QS_ALLINPUT = 0x04FF
 _PM_REMOVE = 0x0001
 _SMTO_ABORTIFHUNG = 0x0002
+
+_PROTECTED_WINDOW_CLASSES = frozenset({
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "GideonHudWindow",
+    "Windhawk.DynamicIslandForWindows",
+})
+_PROTECTED_WINDOW_CLASSES_CF = frozenset(c.casefold() for c in _PROTECTED_WINDOW_CLASSES)
+
+_WINDOW_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
+    "vs code": ("visual studio code", "code.exe"),
+    "vscode": ("visual studio code", "code.exe"),
+    "visual studio code": ("visual studio code", "code.exe"),
+    "ego": ("ego", "ego.exe", "ego-browser.exe", "ego-lite"),
+    "ego browser": ("ego", "ego.exe", "ego-browser.exe", "ego-lite"),
+    "t3": ("t3 code", "t3 code (nightly).exe"),
+    "t3 code": ("t3 code", "t3 code (nightly).exe"),
+    "chrome": ("google chrome", "chrome.exe"),
+    "google chrome": ("google chrome", "chrome.exe"),
+    "edge": ("microsoft edge", "msedge.exe"),
+    "microsoft edge": ("microsoft edge", "msedge.exe"),
+    "terminal": ("windows terminal", "windowsterminal.exe"),
+    "windows terminal": ("windows terminal", "windowsterminal.exe"),
+    "explorer": ("file explorer", "explorer.exe"),
+    "file explorer": ("file explorer", "explorer.exe"),
+    "notepad": ("notepad", "notepad.exe"),
+    "discord": ("discord", "discord.exe"),
+    "spotify": ("spotify", "spotify.exe"),
+    "obsidian": ("obsidian", "obsidian.exe"),
+}
 
 _EV_COPYDATA_QUERYW = 2
 _EV_COPYDATA_QUERY2W = 18
@@ -144,6 +184,28 @@ DEFAULT_NECTARLINK_BIN = r"C:\Program Files\Nectarlink\nectarlink-agent.exe"
 DEFAULT_NECTARLINK_AGENT = "my-agent"
 _NECTARLINK_DENY_CODES = ("CONFIRM_DENIED", "SCOPE_DENIED", "READ_ONLY", "AGENT_ACCESS_OFF")
 
+_CAPTURE_PROTECT_LOCK = threading.Lock()
+_CAPTURE_PROTECT_CHECKERS: list[Callable[[Path], bool]] = []
+
+
+def register_capture_protect_checker(fn: Callable[[Path], bool]) -> None:
+    """Register a callback that returns True when a capture path must not be rotated out."""
+    with _CAPTURE_PROTECT_LOCK:
+        if fn not in _CAPTURE_PROTECT_CHECKERS:
+            _CAPTURE_PROTECT_CHECKERS.append(fn)
+
+
+def _is_capture_protected(path: Path) -> bool:
+    with _CAPTURE_PROTECT_LOCK:
+        checkers = list(_CAPTURE_PROTECT_CHECKERS)
+    for fn in checkers:
+        try:
+            if fn(path):
+                return True
+        except Exception:
+            continue
+    return False
+
 
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [
@@ -166,6 +228,9 @@ _LRESULT = ctypes.c_ssize_t
 _WPARAM = ctypes.c_size_t
 _LPARAM = ctypes.c_ssize_t
 _WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT, _WPARAM, _LPARAM)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, _LPARAM)
+_DWMAPI: Any = None
+_DWMAPI_LOADED = False
 
 
 class _WNDCLASSEXW(ctypes.Structure):
@@ -255,6 +320,24 @@ def _win32():
         u32.GetWindowTextW.restype = ctypes.c_int
         u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.BringWindowToTop.argtypes = [wintypes.HWND]
+        u32.BringWindowToTop.restype = wintypes.BOOL
+        u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, _WPARAM, _LPARAM]
+        u32.PostMessageW.restype = wintypes.BOOL
+        u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongW.restype = wintypes.LONG
+        u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetWindow.restype = wintypes.HWND
+        u32.EnumWindows.argtypes = [_WNDENUMPROC, _LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
 
         u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
         u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
@@ -362,6 +445,75 @@ def is_fullscreen_active() -> bool:
         return False
 
 
+def _is_window_cloaked(hwnd: int) -> bool:
+    global _DWMAPI, _DWMAPI_LOADED
+    if not _DWMAPI_LOADED:
+        _DWMAPI_LOADED = True
+        try:
+            dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+            dwm.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+            _DWMAPI = dwm
+        except Exception:
+            _DWMAPI = None
+    if _DWMAPI is None:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = _DWMAPI.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _get_window_class_name(user32: Any, hwnd: int) -> str:
+    cls_buf = ctypes.create_unicode_buffer(128)
+    try:
+        length = int(user32.GetClassNameW(hwnd, cls_buf, 128) or 0)
+    except Exception:
+        return ""
+    if length <= 0:
+        return str(cls_buf.value or "")
+    return str(cls_buf.value or "")
+
+
+def _is_protected_window_class(cls_name: str) -> bool:
+    return bool(cls_name) and cls_name.casefold() in _PROTECTED_WINDOW_CLASSES_CF
+
+
+def _read_window_identity(user32: Any, kernel32: Any, hwnd: int) -> tuple[str, str, int, str]:
+    length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+    title = ""
+    if length > 0:
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value
+
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    pid_val = int(pid.value)
+
+    proc_name = ""
+    if pid_val:
+        hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
+        if hproc:
+            try:
+                pbuf = ctypes.create_unicode_buffer(512)
+                psize = wintypes.DWORD(512)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psize)):
+                    proc_name = Path(pbuf.value).name
+            finally:
+                kernel32.CloseHandle(hproc)
+
+    cls_name = _get_window_class_name(user32, hwnd)
+    return title, proc_name, pid_val, cls_name
+
+
 def get_active_window_info() -> dict[str, Any]:
     """Return foreground window title, executable name, PID, and fullscreen flag."""
     try:
@@ -370,29 +522,7 @@ def get_active_window_info() -> dict[str, Any]:
         if not hwnd:
             return {"ok": True, "title": "", "process": "", "pid": 0, "fullscreen": False}
 
-        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
-        title = ""
-        if length > 0:
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
-
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        pid_val = int(pid.value)
-
-        proc_name = ""
-        if pid_val:
-            hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_val)
-            if hproc:
-                try:
-                    pbuf = ctypes.create_unicode_buffer(512)
-                    psize = wintypes.DWORD(512)
-                    if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psize)):
-                        proc_name = Path(pbuf.value).name
-                finally:
-                    kernel32.CloseHandle(hproc)
-
+        title, proc_name, pid_val, _cls_name = _read_window_identity(user32, kernel32, hwnd)
         fullscreen = bool(_is_hwnd_fullscreen(user32, hwnd))
         return {
             "ok": True,
@@ -410,6 +540,228 @@ def get_active_window_info() -> dict[str, Any]:
             "fullscreen": False,
             "error": str(exc),
         }
+
+
+def _enum_top_windows(
+    user32: Any,
+    kernel32: Any,
+    *,
+    include_protected: bool = False,
+) -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+
+    def _on_window(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not hwnd or not user32.IsWindowVisible(hwnd):
+                return True
+            cls_name = _get_window_class_name(user32, hwnd)
+            is_protected = _is_protected_window_class(cls_name)
+            if is_protected and not include_protected:
+                return True
+
+            if not is_protected:
+                exstyle = int(user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) or 0)
+                is_app_win = bool(exstyle & _WS_EX_APPWINDOW)
+                if (exstyle & _WS_EX_TOOLWINDOW) and not is_app_win:
+                    return True
+                owner = user32.GetWindow(hwnd, _GW_OWNER)
+                if owner and not is_app_win:
+                    return True
+
+            title, proc_name, pid_val, _ = _read_window_identity(user32, kernel32, hwnd)
+            if not title.strip() and not is_protected:
+                return True
+            if not is_protected and _is_window_cloaked(hwnd):
+                return True
+
+            windows.append(
+                {
+                    "hwnd": int(hwnd),
+                    "title": title,
+                    "process": proc_name,
+                    "pid": pid_val,
+                    "class": cls_name,
+                    "minimized": bool(user32.IsIconic(hwnd)),
+                    "protected": is_protected,
+                }
+            )
+        except Exception:
+            pass
+        return True
+
+    cb = _WNDENUMPROC(_on_window)
+    user32.EnumWindows(cb, 0)
+    return windows
+
+
+def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional[dict[str, Any]]:
+    cleaned = " ".join(str(target or "").split()).strip()
+    cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"\s+window$", "", cleaned, flags=re.I).strip()
+    if not cleaned:
+        return None
+
+    q = cleaned.casefold()
+    q_compact = q.replace(" ", "")
+    q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if tok]
+    aliases = _WINDOW_TARGET_ALIASES.get(q, ())
+
+    best_score = 0
+    best_win: Optional[dict[str, Any]] = None
+    for win in windows:
+        title_cf = str(win.get("title") or "").casefold()
+        proc_cf = str(win.get("process") or "").casefold()
+        proc_stem = Path(proc_cf).stem if proc_cf else ""
+        cls_cf = str(win.get("class") or "").casefold()
+
+        score = 0
+        if q in {title_cf, proc_cf, proc_stem, cls_cf}:
+            score = 500
+        elif aliases and any(
+            al == proc_cf or al == proc_stem or al in title_cf or al in proc_cf
+            for al in aliases
+        ):
+            score = 400
+        elif q in title_cf or q in proc_cf or q in cls_cf:
+            score = 300
+        elif q_tokens and all(tok in f"{title_cf} {proc_cf} {cls_cf}" for tok in q_tokens):
+            score = 200
+        elif len(q_compact) >= 4 and q_compact in title_cf.replace(" ", ""):
+            score = 100
+
+        if score > best_score:
+            best_score = score
+            best_win = win
+
+    return best_win
+
+
+def _focus_hwnd(user32: Any, hwnd: int) -> None:
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, _SW_RESTORE)
+    try:
+        user32.BringWindowToTop(hwnd)
+    except Exception:
+        pass
+    user32.SetForegroundWindow(hwnd)
+
+
+def window_control(action: str, target: str = "") -> dict[str, Any]:
+    """Execute instant native Win32 window controls (<15ms, no Codex)."""
+    act = (action or "").strip().lower()
+    if act == "focus":
+        act = "switch"
+    elif act == "min":
+        act = "minimize"
+    elif act == "max":
+        act = "maximize"
+
+    if act not in {"minimize", "maximize", "restore", "close", "switch", "list"}:
+        return {"ok": False, "error": f"Unknown window action: {action}"}
+
+    try:
+        user32, kernel32 = _win32()
+        clean_target = " ".join(str(target or "").split()).strip()
+
+        if act == "list":
+            windows = _enum_top_windows(user32, kernel32, include_protected=False)
+            cleaned_list = [
+                {
+                    "hwnd": w["hwnd"],
+                    "title": w["title"],
+                    "process": w["process"],
+                    "pid": w["pid"],
+                    "minimized": w["minimized"],
+                }
+                for w in windows
+            ]
+            return {
+                "ok": True,
+                "action": "list",
+                "count": len(cleaned_list),
+                "windows": cleaned_list,
+            }
+
+        if act == "switch":
+            windows = _enum_top_windows(user32, kernel32, include_protected=False)
+            if clean_target:
+                chosen = _match_window_target(windows, clean_target)
+                if not chosen:
+                    return {
+                        "ok": False,
+                        "action": "switch",
+                        "error": f"No open window matching '{clean_target}'",
+                    }
+            else:
+                fg_hwnd = int(user32.GetForegroundWindow() or 0)
+                candidates = [
+                    w for w in windows
+                    if not w["minimized"] and w["hwnd"] != fg_hwnd
+                ]
+                if not candidates:
+                    return {
+                        "ok": False,
+                        "action": "switch",
+                        "error": "No other non-minimized window to switch to",
+                    }
+                chosen = candidates[0]
+
+            _focus_hwnd(user32, int(chosen["hwnd"]))
+            return {
+                "ok": True,
+                "action": "switch",
+                "hwnd": int(chosen["hwnd"]),
+                "title": chosen["title"],
+                "process": chosen["process"],
+            }
+
+        # minimize / maximize / restore / close
+        if clean_target:
+            include_prot = act == "close"
+            windows = _enum_top_windows(user32, kernel32, include_protected=include_prot)
+            chosen = _match_window_target(windows, clean_target)
+            if not chosen:
+                return {
+                    "ok": False,
+                    "action": act,
+                    "error": f"No open window matching '{clean_target}'",
+                }
+            hwnd = int(chosen["hwnd"])
+            title = str(chosen["title"])
+            proc_name = str(chosen["process"])
+            cls_name = str(chosen["class"])
+        else:
+            hwnd = int(user32.GetForegroundWindow() or 0)
+            if not hwnd:
+                return {"ok": False, "action": act, "error": "No active foreground window"}
+            title, proc_name, _pid_val, cls_name = _read_window_identity(user32, kernel32, hwnd)
+
+        if act == "close":
+            if _is_protected_window_class(cls_name):
+                return {
+                    "ok": False,
+                    "action": "close",
+                    "protected": True,
+                    "class": cls_name,
+                    "error": f"Refused to close protected system/HUD window ({cls_name})",
+                }
+            user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+        elif act == "minimize":
+            user32.ShowWindow(hwnd, _SW_MINIMIZE)
+        elif act == "maximize":
+            user32.ShowWindow(hwnd, _SW_MAXIMIZE)
+        elif act == "restore":
+            user32.ShowWindow(hwnd, _SW_RESTORE)
+
+        return {
+            "ok": True,
+            "action": act,
+            "hwnd": hwnd,
+            "title": title,
+            "process": proc_name,
+        }
+    except Exception as exc:
+        return {"ok": False, "action": act, "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -857,13 +1209,219 @@ def get_recent_notifications(*, limit: int = 5, query: Optional[str] = None) -> 
                 or ql in str(it.get("app") or "").casefold()
             )
         ]
-        items = filtered or items
+        items = filtered
     items = items[: max(1, int(limit))]
     return {
         "ok": True,
         "untrusted_data": True,
         "count": len(items),
         "notifications": items,
+    }
+
+
+def _indian_phonetic_key(text: str) -> str:
+    """Normalize Indian/English contact names for spelling-tolerant STT matching."""
+    import unicodedata
+
+    raw = unicodedata.normalize("NFKD", str(text or ""))
+    stripped = "".join(ch for ch in raw if not unicodedata.combining(ch)).casefold()
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", stripped)
+    tokens = []
+    for tok in cleaned.split():
+        # Order matters: handle multi-char aspirated/transliterated groups before single letters
+        t = tok
+        t = t.replace("chh", "c").replace("ch", "c").replace("sh", "s").replace("zh", "z")
+        t = t.replace("ph", "f").replace("bh", "b").replace("dh", "d").replace("gh", "g")
+        t = t.replace("jh", "j").replace("kh", "k").replace("th", "t")
+        t = t.replace("x", "ks").replace("ck", "k").replace("qu", "k").replace("q", "k")
+        t = re.sub(r"c(?=[ei])", "s", t)
+        t = t.replace("c", "k")
+        t = t.replace("w", "v")
+        t = t.replace("aa", "a").replace("ee", "i").replace("ii", "i").replace("oo", "u").replace("uu", "u")
+        t = t.replace("ae", "e").replace("ai", "e").replace("au", "o").replace("ou", "o").replace("ow", "o")
+        t = t.replace("iy", "i").replace("ya", "ia")
+        t = re.sub(r"([a-z])\1+", r"\1", t)
+        t = re.sub(r"(?<=[a-z])h$", "", t)
+        tokens.append(t)
+    return " ".join(tok for tok in tokens if tok)
+
+
+def _score_contact_match(query: str, name: str) -> float:
+    """Return similarity score in [0.0, 1.0] using case-insensitive + Indian phonetic matching."""
+    from difflib import SequenceMatcher
+
+    q_norm = " ".join(re.sub(r"[^\w\s]", " ", (query or "").casefold()).split())
+    n_norm = " ".join(re.sub(r"[^\w\s]", " ", (name or "").casefold()).split())
+    if not q_norm or not n_norm:
+        return 0.0
+    if q_norm == n_norm:
+        return 1.0
+    if q_norm in n_norm:
+        return 0.96
+
+    q_phon = _indian_phonetic_key(q_norm)
+    n_phon = _indian_phonetic_key(n_norm)
+    if q_phon and n_phon:
+        if q_phon == n_phon:
+            return 0.95
+        if q_phon in n_phon:
+            return 0.91
+
+    scores = [
+        SequenceMatcher(None, q_norm, n_norm).ratio(),
+        SequenceMatcher(None, q_norm.replace(" ", ""), n_norm.replace(" ", "")).ratio(),
+    ]
+    if q_phon and n_phon:
+        scores.append(0.95 * SequenceMatcher(None, q_phon, n_phon).ratio())
+        scores.append(0.95 * SequenceMatcher(None, q_phon.replace(" ", ""), n_phon.replace(" ", "")).ratio())
+        q_toks = q_phon.split()
+        n_toks = n_phon.split()
+        if q_toks and n_toks:
+            tok_best = max(
+                SequenceMatcher(None, qt, nt).ratio()
+                for qt in q_toks
+                for nt in n_toks
+            )
+            scores.append(0.92 * tok_best)
+    return max(scores)
+
+
+def _phonetic_fallback_queries(clean_query: str) -> list[str]:
+    """Generate up to 2 safe >=3-char fallback queries when exact contacts.search misses."""
+    variants: list[str] = []
+    seen: set[str] = {clean_query.casefold()}
+
+    # Targeted common Indian transliteration flips
+    swaps = (
+        ("oo", "u"), ("u", "oo"),
+        ("ee", "i"), ("i", "ee"),
+        ("th", "t"), ("dh", "d"), ("bh", "b"), ("kh", "k"), ("sh", "s"),
+        ("ph", "f"), ("aa", "a"),
+    )
+    ql = clean_query.casefold()
+    for src, dst in swaps:
+        if src in ql:
+            cand = ql.replace(src, dst, 1).strip()
+            if len(cand) >= 3 and cand not in seen:
+                seen.add(cand)
+                variants.append(cand)
+                break
+
+    first_tok = clean_query.split()[0] if clean_query.split() else ""
+    if len(first_tok) >= 4:
+        stem = first_tok[:3]
+        if len(stem) >= 3 and stem.casefold() not in seen:
+            seen.add(stem.casefold())
+            variants.append(stem)
+
+    return variants[:2]
+
+
+def _normalize_nectar_contacts(res: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_result = res.get("result")
+    if isinstance(raw_result, dict):
+        raw_items = raw_result.get("contacts")
+    elif isinstance(raw_result, list):
+        raw_items = raw_result
+    else:
+        raw_items = res.get("contacts")
+    if not isinstance(raw_items, list):
+        return []
+
+    contacts: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        name = " ".join(str(item.get("name") or "").split()).strip()
+        raw_nums = item.get("numbers")
+        nums: list[str] = []
+        seen_nums: set[str] = set()
+        if isinstance(raw_nums, list):
+            for n in raw_nums:
+                s = str(n or "").strip()
+                if s and s not in seen_nums:
+                    seen_nums.add(s)
+                    nums.append(s)
+        else:
+            single = str(item.get("number") or item.get("phone") or "").strip()
+            if single:
+                nums.append(single)
+        if not name and not nums:
+            continue
+        contacts.append(
+            {
+                "id": str(item.get("id") or "").strip(),
+                "name": name,
+                "numbers": nums,
+                "starred": bool(item.get("starred", False)),
+            }
+        )
+    return contacts
+
+
+def search_phone_contacts(query: str, limit: int = 8) -> dict[str, Any]:
+    """Search Android phone contacts via NectarLink contacts.search (confirm: never, untrusted_data=True)."""
+    clean_query = " ".join(str(query or "").split()).strip()
+    if not clean_query:
+        return {
+            "ok": False,
+            "untrusted_data": True,
+            "error": "Contact search query cannot be empty",
+            "count": 0,
+            "contacts": [],
+        }
+
+    cap = max(1, int(limit))
+    res = nectarlink_do("contacts.search", {"query": clean_query})
+    if not res.get("ok"):
+        return {**res, "untrusted_data": True}
+
+    contacts = _normalize_nectar_contacts(res)
+    used_fallback = False
+
+    if not contacts and len(clean_query) >= 3:
+        for alt_q in _phonetic_fallback_queries(clean_query):
+            alt_res = nectarlink_do("contacts.search", {"query": alt_q})
+            if not alt_res.get("ok"):
+                if alt_res.get("error_code") in _NECTARLINK_DENY_CODES:
+                    return {**alt_res, "untrusted_data": True}
+                continue
+            alt_contacts = _normalize_nectar_contacts(alt_res)
+            filtered_alt = [
+                c for c in alt_contacts
+                if _score_contact_match(clean_query, c["name"]) >= 0.72
+            ]
+            if filtered_alt:
+                contacts = filtered_alt
+                used_fallback = True
+                break
+
+    # Deduplicate by (id or name) and rank via case-insensitive + Indian phonetic similarity
+    deduped: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for c in contacts:
+        key = c["id"] or c["name"].casefold()
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(c)
+
+    scored = sorted(
+        deduped,
+        key=lambda c: (
+            -_score_contact_match(clean_query, c["name"]),
+            not c["starred"],
+            c["name"].casefold(),
+        ),
+    )[:cap]
+
+    return {
+        "ok": True,
+        "untrusted_data": True,
+        "query": clean_query,
+        "phonetic_fallback": used_fallback,
+        "count": len(scored),
+        "contacts": scored,
     }
 
 
@@ -1058,9 +1616,16 @@ def get_agy_status(*, include_voice: bool = False) -> dict[str, Any]:
 
 def take_screenshot(*, keep_last: int = 5) -> dict[str, Any]:
     CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
-    # Rotate older screenshots
+    # Rotate older screenshots (skipping any capture currently pinned by an active transfer)
     existing = sorted(CAPTURES_DIR.glob("screen_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in existing[max(0, keep_last - 1) :]:
+    unprotected_seen = 0
+    keep_limit = max(0, keep_last - 1)
+    for old in existing:
+        if _is_capture_protected(old):
+            continue
+        unprotected_seen += 1
+        if unprotected_seen <= keep_limit:
+            continue
         try:
             old.unlink()
         except OSError:
@@ -1346,6 +1911,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     rp_p.add_argument("--stop", action="store_true")
     rp_p.add_argument("--json", action="store_true")
 
+    win_p = sub.add_parser("window")
+    win_p.add_argument("action")
+    win_p.add_argument("target", nargs="?", default="")
+    win_p.add_argument("--json", action="store_true")
+
+    ct_p = sub.add_parser("contacts")
+    ct_p.add_argument("query")
+    ct_p.add_argument("--limit", type=int, default=8)
+    ct_p.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "agy-status":
         res = get_agy_status(include_voice=args.include_voice)
@@ -1368,6 +1943,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = get_recent_notifications(limit=args.limit, query=args.query)
     elif args.cmd == "ring-phone":
         res = ring_phone(stop=args.stop)
+    elif args.cmd == "window":
+        res = window_control(args.action, args.target)
+    elif args.cmd == "contacts":
+        res = search_phone_contacts(args.query, limit=args.limit)
     else:
         parser.print_help()
         return 0

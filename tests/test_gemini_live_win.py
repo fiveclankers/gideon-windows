@@ -114,12 +114,25 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             "search_files",
             "check_notifications",
             "ring_phone",
+            "send_file_to_phone",
+            "list_phone_files",
+            "pull_from_phone",
+            "trash_local_file",
+            "send_whatsapp_document",
+            "confirm_whatsapp_send",
+            "cancel_whatsapp_send",
+            "delete_whatsapp_message",
+            "whatsapp_inbox",
+            "window_control",
+            "search_phone_contacts",
+            "manage_snippet",
             "ask_codex",
             "ask_gideon",
             "switch_voice_or_mode",
             "dictate_text",
         ]
         self.assertEqual(names, expected)
+        self.assertNotIn("prepare_whatsapp_send", names)
         self.assertNotIn("ask_antigravity", names)
         by_name = {d["name"]: d for d in decls}
         self.assertEqual(by_name["ask_codex"]["behavior"], "NON_BLOCKING")
@@ -133,6 +146,34 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             self.assertIn("does nothing", desc)
         for name in expected:
             self.assertIn(name, le.TOOL_STATUS_LABELS)
+
+        # Verify schemas for newly wired WhatsApp, Window, Contacts, and Snippet tools
+        wa_send = by_name["send_whatsapp_document"]["parameters"]
+        self.assertEqual(wa_send["required"], ["recipient"])
+        self.assertIn("file_query", wa_send["properties"])
+        self.assertEqual(wa_send["properties"]["file_queries"]["type"], "ARRAY")
+
+        self.assertEqual(
+            by_name["whatsapp_inbox"]["parameters"]["properties"]["action"]["enum"],
+            ["summarize", "list_docs", "pull_doc"],
+        )
+        self.assertEqual(
+            by_name["window_control"]["parameters"]["properties"]["action"]["enum"],
+            ["minimize", "maximize", "restore", "close", "switch", "list"],
+        )
+        self.assertIn("ask_codex", by_name["window_control"]["description"])
+        self.assertEqual(by_name["search_phone_contacts"]["parameters"]["required"], ["query"])
+        self.assertEqual(
+            by_name["manage_snippet"]["parameters"]["properties"]["action"]["enum"],
+            ["list", "add", "remove"],
+        )
+        instr_lower = le.build_live_system_instruction().lower()
+        self.assertIn("window_control", instr_lower)
+        self.assertIn("un-maximize", instr_lower)
+        self.assertIn("whatsapp_inbox", instr_lower)
+        self.assertIn("delete_whatsapp_message", instr_lower)
+        self.assertIn("search_phone_contacts", instr_lower)
+        self.assertIn("manage_snippet", instr_lower)
 
     def test_dictate_text_tool_declaration_and_instruction(self):
         decls = {d["name"]: d for d in le.build_live_tool_declarations()}

@@ -19,7 +19,7 @@ import argparse
 from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import math
@@ -31,6 +31,13 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Optional
+
+from hud_status_win import (
+    HudActivity,
+    HudResolvedStatus,
+    resolve_activity_status,
+    should_preserve_recording_ownership,
+)
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -307,12 +314,18 @@ def _normalize_hud_state(state_raw: str, detail: str = "") -> str:
     return s
 
 
+_DICTATION_WARNINGS = {"live stalled", "retrying", "local audio", "recovering", "mic stalled"}
+_DICTATION_RESULTS = {"audio saved", "copy failed", "audio failed"}
+
+
 def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> str:
     """Classify dictation HUD sub-mode (``held``, ``locked``, ``stopping``, ``pasted``, ``copied``)."""
     state_lc = str(state or "").strip().lower()
     detail_lc = str(detail or "").strip().lower()
     engine_lc = str(engine or "").strip().lower()
 
+    if state_lc == "transcribing" and detail_lc in _DICTATION_WARNINGS | _DICTATION_RESULTS:
+        return detail_lc
     if (engine_lc == "dictation" or state_lc == "transcribing") and detail_lc in {"pasted", "copied"}:
         return detail_lc
     if (state_lc == "transcribing" or engine_lc == "dictation") and detail_lc in {
@@ -329,7 +342,20 @@ def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> s
 
 
 def _resolve_accent_hex(snap: "HudSnapshot", effective_state: str, dictation_mode: str = "") -> str:
-    """Resolve pill accent hex, separating Jori (Cyan/Emerald), Gideon (Coral-Orange), and Dictation."""
+    """Resolve pill accent hex, preferring structured :class:`HudActivity` semantics when present."""
+    if snap.activity is not None:
+        return resolve_activity_status(
+            snap.activity,
+            state=effective_state,
+            detail=snap.detail,
+            transcript=snap.transcript,
+            reply=snap.reply,
+            engine=snap.engine,
+        ).accent_hex
+    if dictation_mode in {"mic stalled", "copy failed", "audio failed"}:
+        return "#FB7185"
+    if dictation_mode in _DICTATION_WARNINGS or dictation_mode == "audio saved":
+        return "#FBBF24"
     if dictation_mode or effective_state == "transcribing":
         return STATE_ACCENT_HEX["transcribing"]
     if effective_state in ("speaking", "listening"):
@@ -510,6 +536,11 @@ class HudSnapshot:
     hot_mic: bool = False
     ts: float = 0.0
     pid: int = 0
+    recording_id: str = ""
+    recording_active: bool = False
+    heartbeat_seq: int = 0
+    captured_samples: int = 0
+    activity: Optional[HudActivity] = None
 
     @classmethod
     def from_payload(cls, raw: dict[str, Any]) -> "HudSnapshot":
@@ -520,6 +551,7 @@ class HudSnapshot:
         engine = str(raw.get("engine", "") or "").strip().lower()
         model = str(raw.get("model", "") or "").strip().lower()
         hot_mic = bool(raw.get("hot_mic", False))
+        activity = HudActivity.from_dict(raw.get("activity"))
         try:
             ts = float(raw.get("ts", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -528,7 +560,17 @@ class HudSnapshot:
             pid = int(raw.get("pid", 0) or 0)
         except (TypeError, ValueError):
             pid = 0
+        try:
+            seq = int(raw.get("heartbeat_seq", 0))
+            samples = int(raw.get("captured_samples", 0))
+        except (ValueError, TypeError):
+            seq = samples = 0
         return cls(
+            recording_id=str(raw.get("recording_id") or ""),
+            recording_active=bool(raw.get("recording_active")),
+            heartbeat_seq=seq,
+            captured_samples=samples,
+            activity=activity,
             state=state,
             detail=detail,
             transcript=transcript,
@@ -564,6 +606,8 @@ class HudRenderModel:
     marquee_overflow_px: float = 0.0
     dictation_mode: str = ""
     listen_locked: bool = False
+    glyph_kind: str = ""
+    motion_kind: str = ""
 
 
 def _is_dictation_model(model: HudRenderModel) -> bool:
@@ -793,7 +837,7 @@ class HudSpringAnimator:
                     self.ignite_t = -1.0
 
             active_state = base.state
-            is_dict_silent = _effective_dictation_mode(base) in ("stopping", "pasted", "copied")
+            is_dict_silent = _effective_dictation_mode(base) in ("stopping", "pasted", "copied", "audio saved", "copy failed", "audio failed", "mic stalled", "recovering")
             if is_dict_silent:
                 target_level = 0.0
             elif active_state in ("listening", "transcribing", "speaking"):
@@ -944,6 +988,8 @@ class HudSpringAnimator:
             marquee_overflow_px=self.marquee_overflow_px,
             dictation_mode=base.dictation_mode,
             listen_locked=base.listen_locked,
+            glyph_kind=base.glyph_kind,
+            motion_kind=base.motion_kind,
         )
 
 
@@ -1075,6 +1121,17 @@ class _PillContentLayout:
     badge_pad_right: float
     badge_gap: float
     right_w: float
+    hot_chip_w: float = 0.0
+    hot_chip_gap: float = 0.0
+
+
+def _has_separate_hot_mic_chip(
+    hot_mic: bool,
+    secondary_text: str,
+    state: str,
+    is_dictation: bool,
+) -> bool:
+    return bool(hot_mic and not is_dictation and state == "listening" and secondary_text and secondary_text != "HOT MIC")
 
 
 def _pill_content_layout(
@@ -1086,6 +1143,7 @@ def _pill_content_layout(
     dictation_mode: str,
     scale: float,
     no_badge_pad: float = 17.0,
+    hot_mic_chip: bool = False,
 ) -> _PillContentLayout:
     """Compute unified horizontal layout metrics for both standard and dictation pills."""
     is_dict = state == "transcribing" or bool(dictation_mode)
@@ -1102,6 +1160,8 @@ def _pill_content_layout(
         left_w = (plasma_pad_left + plasma_w + plasma_gap) if has_plasma else 18.0 * scale
 
     secondary = secondary_text or ""
+    hot_chip_w = 0.0
+    hot_chip_gap = 0.0
     if secondary:
         badge_txt_w = _measure_text_width(secondary, "badge", BADGE_FONT_SIZE_PX * scale)
         if is_dict:
@@ -1112,7 +1172,11 @@ def _pill_content_layout(
             badge_w = max(46.0 * scale, badge_txt_w + 18.0 * scale)
             badge_gap = 10.0 * scale
             badge_pad_right = 11.0 * scale
-        right_w = badge_gap + badge_w + badge_pad_right
+        if hot_mic_chip and not is_dict:
+            hot_txt_w = _measure_text_width("HOT MIC", "badge", BADGE_FONT_SIZE_PX * scale)
+            hot_chip_w = max(44.0 * scale, hot_txt_w + 12.0 * scale)
+            hot_chip_gap = 5.0 * scale
+        right_w = badge_gap + hot_chip_w + hot_chip_gap + badge_w + badge_pad_right
     else:
         badge_w = 0.0
         badge_gap = 0.0
@@ -1129,6 +1193,8 @@ def _pill_content_layout(
         badge_pad_right=badge_pad_right,
         badge_gap=badge_gap,
         right_w=right_w,
+        hot_chip_w=hot_chip_w,
+        hot_chip_gap=hot_chip_gap,
     )
 
 
@@ -1139,6 +1205,7 @@ def compute_marquee_metrics(
 ) -> tuple[float, float, float]:
     """Return ``(text_px, viewport_px, overflow_px)`` for ``model.primary_text`` inside ``pill_w``."""
     scale = max(0.75, min(2.5, float(dpi_scale)))
+    is_dict = model.state == "transcribing" or bool(model.dictation_mode)
     layout = _pill_content_layout(
         state=model.state,
         secondary_text=model.secondary_text,
@@ -1146,6 +1213,7 @@ def compute_marquee_metrics(
         show_pulse_dot=model.show_pulse_dot,
         dictation_mode=model.dictation_mode,
         scale=scale,
+        hot_mic_chip=_has_separate_hot_mic_chip(model.hot_mic, model.secondary_text, model.state, is_dict),
     )
     if layout.is_dictation:
         return (0.0, max(24.0, float(pill_w) - layout.left_w - layout.right_w), 0.0)
@@ -1170,6 +1238,7 @@ def compute_target_pill_width(
     min_pill_w = int(round(136 * scale))
     max_pill_w = min(int(round(MAX_PILL_WIDTH_PX * scale)), max(min_pill_w, mon_w - int(round(48 * scale))))
 
+    is_dict = model.state == "transcribing" or bool(model.dictation_mode)
     layout = _pill_content_layout(
         state=model.state,
         secondary_text=model.secondary_text,
@@ -1178,10 +1247,14 @@ def compute_target_pill_width(
         dictation_mode=model.dictation_mode,
         scale=scale,
         no_badge_pad=18.0,
+        hot_mic_chip=_has_separate_hot_mic_chip(model.hot_mic, model.secondary_text, model.state, is_dict),
     )
     if layout.is_dictation:
         fixed_w = int(round(DICTATION_PILL_WIDTH_PX * scale))
-        min_center_w = 64.0 * scale
+        eff_dict_mode = _effective_dictation_mode(model)
+        primary_w = _measure_text_width(model.primary_text or "", "primary", DICTATION_TEXT_FONT_SIZE_PX * scale)
+        warn_glyph_w = (19.0 * scale) if eff_dict_mode in _DICTATION_WARNINGS else 0.0
+        min_center_w = max(64.0 * scale, primary_w + warn_glyph_w + (6.0 * scale if primary_w > 0 else 0.0))
         needed_w = int(math.ceil(layout.left_w + min_center_w + layout.right_w))
         return max(min_pill_w, min(max_pill_w, max(fixed_w, needed_w)))
 
@@ -1301,6 +1374,7 @@ class HudStateController:
         self._has_shown_active = False
         self._idle_since: Optional[float] = None
         self._anim_origin = self._clock()
+        self._last_recording_beat = self._anim_origin
         self._last_active_ingest_mono = self._anim_origin
         self._display_text_changed_mono = self._anim_origin
         self._last_display_primary = ""
@@ -1329,21 +1403,21 @@ class HudStateController:
     def ingest_snapshot(self, snap: HudSnapshot, now: Optional[float] = None) -> None:
         normalized_state = _normalize_hud_state(snap.state, snap.detail)
         if normalized_state != snap.state:
-            snap = HudSnapshot(
-                state=normalized_state,
-                detail=snap.detail,
-                transcript=snap.transcript,
-                reply=snap.reply,
-                engine=snap.engine,
-                model=snap.model,
-                hot_mic=snap.hot_mic,
-                ts=snap.ts,
-                pid=snap.pid,
-            )
+            snap = replace(snap, state=normalized_state)
         t = self._clock() if now is None else float(now)
         with self._lock:
             prev_snap = self._snapshot
             if snap.ts > 0.0 and prev_snap.ts > 0.0 and (snap.ts + 1e-6) < prev_snap.ts:
+                return
+            if should_preserve_recording_ownership(
+                current_recording_active=bool(prev_snap.recording_active),
+                current_recording_id=prev_snap.recording_id,
+                current_state=prev_snap.state,
+                incoming_recording_active=bool(snap.recording_active),
+                incoming_recording_id=snap.recording_id,
+                incoming_state=snap.state,
+                incoming_activity=snap.activity,
+            ):
                 return
             prev_state = prev_snap.state
             self._snapshot = snap
@@ -1369,9 +1443,13 @@ class HudStateController:
                     or prev_snap.transcript != snap.transcript
                     or prev_snap.reply != snap.reply
                     or prev_snap.model != snap.model
+                    or prev_snap.activity != snap.activity
                     or snap.ts <= 0.0
                 ):
                     self._last_active_ingest_mono = t
+                if (snap.recording_id != prev_snap.recording_id or snap.heartbeat_seq > prev_snap.heartbeat_seq
+                        or snap.captured_samples > prev_snap.captured_samples):
+                    self._last_recording_beat = t
                 if prev_state == "idle":
                     self._anim_origin = t
             else:
@@ -1385,6 +1463,10 @@ class HudStateController:
             return False
         if snap.pid > 0 and not bool(self._pid_alive_checker(snap.pid)):
             return True
+        if snap.state == "transcribing" and snap.recording_active and snap.recording_id and snap.heartbeat_seq:
+            now = self._clock() if now_mono is None else now_mono
+            return (now - getattr(self, "_last_recording_beat", 0) > 6
+                    or (snap.ts > 0 and self._wall_clock() - snap.ts > 6))
         if self.stale_state_s is not None and snap.ts > 0.0:
             age = float(self._wall_clock()) - snap.ts
             if age > self.stale_state_s:
@@ -1405,13 +1487,36 @@ class HudStateController:
     def _format_display_text(self, snap: HudSnapshot) -> tuple[str, str]:
         state = snap.state
         secondary = format_model_badge(snap.model, snap.engine)
+        if snap.activity is not None:
+            resolved = resolve_activity_status(
+                snap.activity,
+                state=state,
+                detail=snap.detail,
+                transcript=snap.transcript,
+                reply=snap.reply,
+                engine=snap.engine,
+            )
+            dict_mode = _resolve_dictation_mode(state, snap.detail, snap.engine)
+            if secondary:
+                badge = secondary
+            elif state == "listening" and snap.hot_mic:
+                badge = "HOT MIC"
+            elif state == "error" or resolved.precedence == 1:
+                badge = "ERR"
+            elif state == "transcribing" or dict_mode or snap.activity.domain == "dictation":
+                badge = "DICTATE"
+            else:
+                badge = ""
+            return (resolved.primary_label, badge)
         dict_mode = _resolve_dictation_mode(state, snap.detail, snap.engine)
         if dict_mode:
             badge = secondary or "DICTATE"
             if dict_mode in ("held", "locked"):
                 return ("", badge)
             if dict_mode == "stopping":
-                return ("Pasting...", badge)
+                return ("Finishing" if snap.detail.lower() == "finalizing" else "Pasting...", badge)
+            if dict_mode in _DICTATION_WARNINGS | _DICTATION_RESULTS:
+                return (dict_mode.capitalize(), badge)
             if dict_mode == "pasted":
                 return ("Pasted", badge)
             if dict_mode == "copied":
@@ -1492,7 +1597,16 @@ class HudStateController:
                         effective_fade_s = DICTATION_FADE_S
                 elif not self._explicit_idle_hold:
                     disp_primary, disp_secondary = self._format_display_text(display_snap)
-                    if display_snap.state in ("listening", "transcribing", "thinking") and display_dict_mode not in ("pasted", "copied"):
+                    has_semantic_hold = bool(
+                        display_snap.activity is not None
+                        and (
+                            display_snap.activity.phase in ("success", "cancelled", "error")
+                            or display_snap.activity.domain in ("confirmation", "destructive")
+                        )
+                    )
+                    if has_semantic_hold:
+                        effective_hold_s = min(self.idle_hold_s, 1.1)
+                    elif display_snap.state in ("listening", "transcribing", "thinking") and display_dict_mode not in ("pasted", "copied"):
                         # Dismiss immediately when user releases Alt without speaking or cancels a turn
                         effective_hold_s = 0.0
                         if not self._explicit_fade:
@@ -1560,13 +1674,48 @@ class HudStateController:
             else:
                 effective_state = snap.state
             effective_dict_mode = display_dict_mode if visible else ""
+            resolved_status: Optional[HudResolvedStatus] = None
+            if display_snap.activity is not None:
+                resolved_status = resolve_activity_status(
+                    display_snap.activity,
+                    state=effective_state,
+                    detail=display_snap.detail,
+                    transcript=display_snap.transcript,
+                    reply=display_snap.reply,
+                    engine=display_snap.engine,
+                )
             effective_listen_locked = bool(
-                visible and effective_state == "listening" and "locked" in display_snap.detail.lower()
+                visible
+                and (
+                    (display_snap.activity is not None and display_snap.activity.locked)
+                    or (effective_state == "listening" and "locked" in display_snap.detail.lower())
+                )
             )
-            accent_hex = _resolve_accent_hex(display_snap, effective_state, effective_dict_mode)
+            accent_hex = (
+                resolved_status.accent_hex
+                if resolved_status is not None
+                else _resolve_accent_hex(display_snap, effective_state, effective_dict_mode)
+            )
             primary_text, secondary_text = self._format_display_text(display_snap)
-            show_bars = (effective_state in ("listening", "transcribing", "speaking")) or bool(effective_dict_mode)
-            show_pulse_dot = (effective_state in ("thinking", "error")) and not effective_dict_mode
+            glyph_kind = resolved_status.glyph_kind if resolved_status is not None else ""
+            motion_kind = resolved_status.motion_kind if resolved_status is not None else ""
+            if resolved_status is not None:
+                show_bars = (
+                    (effective_state in ("listening", "transcribing", "speaking"))
+                    or bool(effective_dict_mode)
+                    or motion_kind in ("listening", "locked_listening", "dictation", "music", "transfer_in", "transfer_out")
+                )
+                show_pulse_dot = (
+                    (
+                        (effective_state in ("thinking", "error"))
+                        or motion_kind in ("reasoning", "scan", "approval", "retry", "error")
+                    )
+                    and not effective_dict_mode
+                    and not show_bars
+                )
+            else:
+                show_bars = (effective_state in ("listening", "transcribing", "speaking")) or bool(effective_dict_mode)
+                show_pulse_dot = (effective_state in ("thinking", "error")) and not effective_dict_mode
             phase = max(0.0, t - self._anim_origin)
             poll_interval = ACTIVE_POLL_INTERVAL_S if (visible or snap.state != "idle") else IDLE_POLL_INTERVAL_S
 
@@ -1585,6 +1734,8 @@ class HudStateController:
                 poll_interval_s=poll_interval,
                 dictation_mode=effective_dict_mode,
                 listen_locked=effective_listen_locked,
+                glyph_kind=glyph_kind if visible else "",
+                motion_kind=motion_kind if visible else "",
             )
 
 
@@ -1753,8 +1904,13 @@ def _compute_plasma_strands(
     only when live voice/TTS audio is active. Dictation mode keeps a low-amplitude gentle breath
     on speech and goes dead-flat immediately during stop/completion.
     """
+    motion = str(getattr(model, "motion_kind", "") or "").strip().lower()
     is_dictation = _is_dictation_model(model)
-    is_dict_flat = _effective_dictation_mode(model) in ("stopping", "pasted", "copied")
+    is_dict_flat = (
+        _effective_dictation_mode(model)
+        in ("stopping", "pasted", "copied", "audio saved", "copy failed", "audio failed", "mic stalled", "recovering")
+        or motion in ("silence", "error", "approval", "success")
+    )
     max_a = h * (0.13 if is_dictation else 0.46)
     t = -1.0 if is_dictation else float(model.ignite_t)
     phase = float(model.phase)
@@ -1767,6 +1923,10 @@ def _compute_plasma_strands(
     )
     level = raw_level if has_audio else 0.0
     kick = raw_kick if has_audio else 0.0
+    if motion == "music" and not has_audio and model.state == "thinking":
+        level = 0.14 + 0.06 * (0.5 + 0.5 * math.sin(phase * 2.2))
+    elif motion == "retry" and not has_audio:
+        level = 0.08 * (0.5 + 0.5 * math.sin(phase * 1.4))
 
     front = -0.4 if t < 0.15 else -0.4 + 1.9 * _ease_in_out_cubic((t - 0.15) / 0.78)
     strands: list[list[tuple[float, float]]] = [[], []]
@@ -1807,7 +1967,22 @@ def _compute_plasma_strands(
         spark_alpha = 1.0 - max(0.0, min(1.0, (t - 0.80) / 0.20))
         if spark_alpha > 0.01:
             spark = (left_x + xd * w, cy, spark_alpha)
-    elif model.state == "thinking" and not model.dictation_mode:
+    elif motion in ("transfer_out", "transfer_in") and not model.dictation_mode:
+        prog = ((phase * 0.42) % 1.25) - 0.12
+        xd = prog if motion == "transfer_out" else (1.0 - prog)
+        if 0.0 <= xd <= 1.0:
+            spark_alpha = 0.78 * math.sin(math.pi * xd)
+            if spark_alpha > 0.02:
+                spark = (left_x + xd * w, cy, spark_alpha)
+    elif motion == "scan" and not model.dictation_mode:
+        glint_xd = ((phase * 0.28) % 1.35) - 0.15
+        if 0.0 <= glint_xd <= 1.0:
+            glint_alpha = 0.68 * math.sin(math.pi * glint_xd)
+            if glint_alpha > 0.02:
+                spark = (left_x + glint_xd * w, cy, glint_alpha)
+    elif motion in ("approval", "error") and not model.dictation_mode:
+        spark = (left_x + w * 0.5, cy, 0.72)
+    elif (motion == "reasoning" or (model.state == "thinking" and motion not in ("silence", "success"))) and not model.dictation_mode:
         glint_xd = ((phase * 0.18) % 1.4) - 0.2
         if 0.0 <= glint_xd <= 1.0:
             glint_alpha = 0.58 * math.sin(math.pi * glint_xd)
@@ -2011,6 +2186,9 @@ def _render_static_shell_image(
     accent_hex: str,
     dpi_scale: Optional[float] = None,
     dictation_mode: str = "",
+    *,
+    hot_mic: bool = False,
+    listen_locked: bool = False,
 ) -> Any:
     """Render the static 2x supersampled pill shell (shadow + pill + glow + rim + text + badge)."""
     w = max(32, int(width))
@@ -2028,6 +2206,7 @@ def _render_static_shell_image(
 
     is_dictation = state == "transcribing" or bool(dictation_mode)
     eff_dict_mode = dictation_mode or ("held" if state == "transcribing" else "")
+    hot_mic_chip = _has_separate_hot_mic_chip(hot_mic, secondary_text, state, is_dictation)
     layout = _pill_content_layout(
         state=state,
         secondary_text=secondary_text,
@@ -2035,6 +2214,7 @@ def _render_static_shell_image(
         show_pulse_dot=False,
         dictation_mode=eff_dict_mode,
         scale=scale,
+        hot_mic_chip=hot_mic_chip,
     )
 
     ar, ag, ab = hex_to_rgb(accent_hex)
@@ -2126,7 +2306,27 @@ def _render_static_shell_image(
             fill=badge_fg,
             anchor="mm",
         )
-        text_right = bx0 - layout.badge_gap * ss
+        left_edge = bx0
+        if hot_mic_chip and layout.hot_chip_w > 0.0:
+            hx1 = bx0 - layout.hot_chip_gap * ss
+            hx0 = hx1 - layout.hot_chip_w * ss
+            hr, hg, hb = hex_to_rgb("#38BDF8")
+            fg_draw.rounded_rectangle(
+                (int(round(hx0)), int(round(by0)), int(round(hx1)), int(round(by1))),
+                radius=b_rad,
+                fill=(hr, hg, hb, 34),
+                outline=(hr, hg, hb, 108),
+                width=2,
+            )
+            fg_draw.text(
+                ((hx0 + hx1) * 0.5, cy),
+                "HOT MIC",
+                font=badge_font,
+                fill=(min(255, hr + 60), min(255, hg + 60), min(255, hb + 60), 255),
+                anchor="mm",
+            )
+            left_edge = hx0
+        text_right = left_edge - layout.badge_gap * ss
     else:
         text_right = float(px1) - layout.badge_pad_right * ss
 
@@ -2135,6 +2335,10 @@ def _render_static_shell_image(
         if eff_dict_mode in ("held", "locked"):
             _draw_dictation_glyph_pil(fg_draw, center_x, cy, scale * ss, eff_dict_mode)
         elif primary_text:
+            if eff_dict_mode in _DICTATION_WARNINGS:
+                _draw_dictation_glyph_pil(fg_draw, cursor_x + 8 * scale * ss, cy, scale * ss, "locked")
+                cursor_x += 19 * scale * ss
+                center_x = (cursor_x + text_right) * .5
             avail_w = max(24.0, text_right - cursor_x)
             fitted_text = _ellipsize_to_width(primary_text, primary_font, avail_w)
             if fitted_text:
@@ -2147,6 +2351,10 @@ def _render_static_shell_image(
                 )
     else:
         avail_w = max(24.0, text_right - cursor_x)
+        if listen_locked and avail_w >= 26.0 * scale * ss:
+            _draw_dictation_glyph_pil(fg_draw, cursor_x + 7.5 * scale * ss, cy, scale * ss, "locked")
+            cursor_x += 19.0 * scale * ss
+            avail_w = max(24.0, text_right - cursor_x)
         fitted_text = _ellipsize_to_width(primary_text or "", primary_font, avail_w)
         if fitted_text:
             fg_draw.text(
@@ -2250,14 +2458,21 @@ def _text_viewport_bounds(
     px, py, pw, ph, _ = _pill_box_for_canvas(width, height, dpi_scale=scale)
     py_int = int(round(py))
     ph_int = max(16, int(round(ph)))
-    has_plasma = model.state != "idle" or model.show_bars or model.show_pulse_dot
-    cursor_x = int(round(px + ((14.0 + PLASMA_WIDTH_PX + 10.0) * scale if has_plasma else 18.0 * scale)))
-    if model.secondary_text:
-        badge_txt_w = _measure_text_width(model.secondary_text, "badge", BADGE_FONT_SIZE_PX * scale)
-        badge_w = max(46.0 * scale, badge_txt_w + 18.0 * scale)
-        text_right = int(round(px + pw - (10.0 + 11.0) * scale - badge_w))
-    else:
-        text_right = int(round(px + pw - 17.0 * scale))
+    is_dict = model.state == "transcribing" or bool(model.dictation_mode)
+    hot_mic_chip = _has_separate_hot_mic_chip(model.hot_mic, model.secondary_text, model.state, is_dict)
+    layout = _pill_content_layout(
+        state=model.state,
+        secondary_text=model.secondary_text,
+        show_bars=model.show_bars,
+        show_pulse_dot=model.show_pulse_dot,
+        dictation_mode=model.dictation_mode,
+        scale=scale,
+        hot_mic_chip=hot_mic_chip,
+    )
+    cursor_x = int(round(px + layout.left_w))
+    if model.listen_locked and not is_dict:
+        cursor_x += int(round(19.0 * scale))
+    text_right = int(round(px + pw - layout.right_w))
     vp_w = max(0, text_right - cursor_x)
     return (cursor_x, py_int, vp_w, ph_int)
 
@@ -2336,6 +2551,8 @@ def render_rgba_image(
         model.accent_hex,
         dpi_scale=scale,
         dictation_mode=eff_dict_mode,
+        hot_mic=model.hot_mic,
+        listen_locked=model.listen_locked,
     )
 
     if use_marquee and model.primary_text:
@@ -2587,6 +2804,8 @@ class _PillowRenderer(_DibLayeredBase):
             primary_key,
             model.secondary_text,
             model.accent_hex,
+            bool(model.hot_mic),
+            bool(model.listen_locked),
             dpi_key,
         )
         cached = self._lru_get(self._shell_cache, key)
@@ -2601,6 +2820,8 @@ class _PillowRenderer(_DibLayeredBase):
             model.accent_hex,
             dpi_scale=scale,
             dictation_mode=eff_dict_mode,
+            hot_mic=model.hot_mic,
+            listen_locked=model.listen_locked,
         )
         self._lru_put(self._shell_cache, key, shell, self._MAX_SHELL_CACHE)
         return shell
@@ -2695,6 +2916,8 @@ class _PillowRenderer(_DibLayeredBase):
                 model.accent_hex,
                 dpi_scale=scale,
                 dictation_mode=eff_dict_mode,
+                hot_mic=model.hot_mic,
+                listen_locked=model.listen_locked,
             )
 
         frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -2718,7 +2941,15 @@ class _PillowRenderer(_DibLayeredBase):
             by = py_int + (ph_int - chip.height) // 2
             if bx > cursor_x + 8:
                 frame.alpha_composite(chip, dest=(bx, by))
-            text_right = bx - int(round(10.0 * scale))
+            left_edge = bx
+            if _has_separate_hot_mic_chip(model.hot_mic, model.secondary_text, model.state, False):
+                hot_chip = self._get_badge_chip("HOT MIC", "#38BDF8", dpi_key, scale)
+                hx = bx - int(round(5.0 * scale)) - hot_chip.width
+                hy = py_int + (ph_int - hot_chip.height) // 2
+                if hx > cursor_x + 8:
+                    frame.alpha_composite(hot_chip, dest=(hx, hy))
+                    left_edge = hx
+            text_right = left_edge - int(round(10.0 * scale))
         else:
             text_right = int(round(px + pw - 17.0 * scale))
 
@@ -3116,6 +3347,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
             ar, ag, ab = hex_to_rgb(model.accent_hex)
             is_dictation = _is_dictation_model(model)
             eff_dict_mode = _effective_dictation_mode(model)
+            hot_mic_chip = _has_separate_hot_mic_chip(model.hot_mic, model.secondary_text, model.state, is_dictation)
             layout = _pill_content_layout(
                 state=model.state,
                 secondary_text=model.secondary_text,
@@ -3123,6 +3355,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
                 show_pulse_dot=model.show_pulse_dot,
                 dictation_mode=eff_dict_mode,
                 scale=scale,
+                hot_mic_chip=hot_mic_chip,
             )
 
             # Soft multi-ring drop shadow
@@ -3220,8 +3453,30 @@ class _GdiPlusRenderer(_DibLayeredBase):
                     badge_txt_brush,
                 )
                 gp.GdipDeleteBrush(badge_txt_brush)
+                left_edge = badge_x
+                if hot_mic_chip and layout.hot_chip_w > 0.0:
+                    hr, hg, hb = hex_to_rgb("#38BDF8")
+                    hx = badge_x - layout.hot_chip_gap - layout.hot_chip_w
+                    hot_path = self._create_round_rect_path(hx, badge_y, layout.hot_chip_w, badge_h, badge_h * 0.5)
+                    try:
+                        hot_fill = ctypes.c_void_p(0)
+                        gp.GdipCreateSolidFill(_argb(34, hr, hg, hb), ctypes.byref(hot_fill))
+                        gp.GdipFillPath(graphics, hot_fill, hot_path)
+                        gp.GdipDeleteBrush(hot_fill)
+                        hot_pen = ctypes.c_void_p(0)
+                        gp.GdipCreatePen1(_argb(108, hr, hg, hb), 1.0, 2, ctypes.byref(hot_pen))
+                        gp.GdipDrawPath(graphics, hot_pen, hot_path)
+                        gp.GdipDeletePen(hot_pen)
+                    finally:
+                        gp.GdipDeletePath(hot_path)
+                    hot_brush = ctypes.c_void_p(0)
+                    gp.GdipCreateSolidFill(_argb(255, min(255, hr + 60), min(255, hg + 60), min(255, hb + 60)), ctypes.byref(hot_brush))
+                    h_rect = RectF(hx, badge_y - 0.5, layout.hot_chip_w, badge_h)
+                    gp.GdipDrawString(graphics, "HOT MIC", 7, badge_font, ctypes.byref(h_rect), self._str_fmt_center, hot_brush)
+                    gp.GdipDeleteBrush(hot_brush)
+                    left_edge = hx
                 gp.GdipDeleteFont(badge_font)
-                text_right = badge_x - layout.badge_gap
+                text_right = left_edge - layout.badge_gap
             else:
                 text_right = pill_x + pill_w - layout.badge_pad_right
 
@@ -3235,6 +3490,10 @@ class _GdiPlusRenderer(_DibLayeredBase):
                     eff_dict_mode,
                 )
             elif is_dictation:
+                if eff_dict_mode in _DICTATION_WARNINGS:
+                    self._draw_dictation_glyph_gdip(graphics, cursor_x + 8 * scale, center_y, scale, "locked")
+                    cursor_x += 19 * scale
+                    text_w = max(24.0, text_right - cursor_x)
                 if model.primary_text:
                     font = ctypes.c_void_p(0)
                     gp.GdipCreateFont(self._font_family, DICTATION_TEXT_FONT_SIZE_PX * scale, 1, 2, ctypes.byref(font))
@@ -3337,7 +3596,7 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
     alpha_byte = max(0, min(255, int(round(model.opacity * 255.0))))
     is_dictation = _is_dictation_model(model)
     eff_dict_mode = _effective_dictation_mode(model)
-    is_dict_flat = eff_dict_mode in ("stopping", "pasted", "copied")
+    is_dict_flat = eff_dict_mode in ("stopping", "pasted", "copied", "audio saved", "copy failed", "audio failed", "mic stalled", "recovering")
     has_plasma = is_dictation or model.state != "idle" or model.show_bars or model.show_pulse_dot
     has_audio = (
         not is_dict_flat
@@ -3345,8 +3604,10 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
         and float(model.audio_level) >= 0.005
     )
     igniting = 0.0 <= float(model.ignite_t) < 1.0
+    motion = str(getattr(model, "motion_kind", "") or "").strip().lower()
+    motion_animates = motion in ("reasoning", "scan", "transfer_in", "transfer_out", "retry", "music")
     plasma_animates = has_plasma and (
-        has_audio or igniting or (model.state == "thinking" and not is_dictation)
+        has_audio or igniting or motion_animates or (model.state == "thinking" and not is_dictation and motion not in ("silence", "error", "approval", "success"))
     )
     scroll_allowed = (model.state in ("listening", "speaking", "error")) and not is_dictation
     scroll_key = (
@@ -3362,7 +3623,10 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
         alpha_byte,
         model.state,
         eff_dict_mode,
+        model.hot_mic,
         model.listen_locked,
+        model.glyph_kind,
+        motion,
         model.accent_hex,
         model.primary_text,
         model.secondary_text,

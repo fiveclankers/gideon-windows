@@ -4,6 +4,13 @@ Items intentionally kept out of v1 to keep Windows Gideon ultra-lean, predictabl
 
 ---
 
+## 0. Top Priority Next Up: Voice/One-Click Phone File Transfer & Companion Visual Overlay
+- **Full Spec:** See [`docs/SPEC-visual-overlay-and-phone-transfer.md`](docs/SPEC-visual-overlay-and-phone-transfer.md).
+- **Priority #1 — Send Files to Phone (`send_file_to_phone`):** Ask Jori/Gideon to send any file (resolved via Everything IPC) straight to the phone via NectarLink, connected phone internal storage, or LocalSend fallback — plus a one-click `Send to Phone` button on Everything Search cards.
+- **Priority #2 — Companion Visual Overlay ("1 Spoken Sentence + Glanceable Card"):** Lightweight hidden WebView2/Tauri window below `hud_win.py` (jet-black `#000000` + SF Pro, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, local WebSocket to `gideon_win.py`; NOT Windhawk). Starts with fast deterministic JSON cards (`Everything Search`, `Phone Notifications + inline reply`, `Price/Spec/Vendor Compare`, `Pin-to-Screen`, `Music Queue`; `Codex Diff` low priority), with Thesys OpenUI (`@openuidev/react-lang`) optional in Phase 2.
+
+---
+
 ## 1. Visual Screen Annotation / Pointing Overlay (The "Circle & Arrow" Toy)
 - **Concept:** Ask *"where is X?"* or *"circle the button to click"*, take a screenshot, and draw a subtle glowing animated ring / arrow on screen pointing directly at the target UI element without stealing window focus.
 - **Implementation Notes:**

@@ -1665,7 +1665,7 @@ class TestHudStateController(unittest.TestCase):
             self.assertEqual(raw_locked.accent_hex, "#9B72CF")
             self.assertEqual(hud_win.compute_target_pill_width(raw_locked, screen), 212)
 
-            # 3. Immediate stop feedback: Finalizing / Stopping / Pasting... -> flat plasma + "Pasting..."
+            # 3. Immediate stop feedback: Finishing transcription precedes pasting
             for stop_detail in ("Finalizing", "Stopping", "Pasting..."):
                 ctrl.ingest_payload({
                     "state": "transcribing",
@@ -1677,7 +1677,7 @@ class TestHudStateController(unittest.TestCase):
                 })
                 raw_stop = ctrl.step()
                 self.assertEqual(raw_stop.dictation_mode, "stopping")
-                self.assertEqual(raw_stop.primary_text, "Pasting...")
+                self.assertEqual(raw_stop.primary_text, "Finishing" if stop_detail == "Finalizing" else "Pasting...")
                 self.assertEqual(raw_stop.secondary_text, "DICTATE")
                 self.assertEqual(raw_stop.accent_hex, "#9B72CF")
                 self.assertEqual(hud_win.compute_target_pill_width(raw_stop, screen), 212)

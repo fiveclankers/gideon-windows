@@ -55,4 +55,5 @@ signals/.voice_alert
 bin/
 sounds/acks/
 music_linux_ref.py
+wa_courier/node_modules/
 

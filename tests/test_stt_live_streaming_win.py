@@ -92,6 +92,11 @@ class FakeLiveWebSocket:
 
 class TestLiveVocabularyAndKeySelection(unittest.TestCase):
     def setUp(self) -> None:
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        env = patch.dict(os.environ, LOCALAPPDATA=root.name)
+        env.start()
+        self.addCleanup(env.stop)
         with stt_win._VOCAB_CACHE_LOCK:
             stt_win._VOCAB_CACHE.clear()
 

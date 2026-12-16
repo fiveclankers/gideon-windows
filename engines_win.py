@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from decision_router import gemini_api_keys, gemini_keys_file_path
+from hud_status_win import HudActivity, activity_for_codex_item
 from tts_win import clean_text_for_tts
 
 logger = logging.getLogger("gideon.win.engines")
@@ -903,15 +904,30 @@ class WinCodexEngine:
             if cleaned and self._speak_turn:
                 _tts_queue_sentence(self.tts, cleaned, self._speech_gen)
 
-    def _bus_set_thinking(self, *, detail: Optional[str] = None) -> None:
+    def _bus_set_thinking(
+        self,
+        *,
+        detail: Optional[str] = None,
+        activity: Optional[dict[str, Any]] = None,
+    ) -> None:
         if self.bus is None:
             return
         kwargs: dict[str, Any] = {"engine": "codex", "model": self.model}
         if detail is not None:
             kwargs["detail"] = detail
+        if activity is not None:
+            kwargs["activity"] = activity
         try:
             self.bus.set_state("thinking", **kwargs)
+            return
         except TypeError:
+            if "activity" in kwargs:
+                kwargs_no_act = {k: v for k, v in kwargs.items() if k != "activity"}
+                try:
+                    self.bus.set_state("thinking", **kwargs_no_act)
+                    return
+                except TypeError:
+                    pass
             try:
                 if detail is not None:
                     self.bus.set_state("thinking", detail)
@@ -936,9 +952,10 @@ class WinCodexEngine:
                         self._ignored_commentary_items.add(item_id)
             else:
                 tool_label = _describe_codex_tool_item(item)
+                act = activity_for_codex_item(item, operation_id=str(item.get("id") or self._active_turn_id or ""))
                 if tool_label:
                     self._active_tool_label = tool_label
-                    self._bus_set_thinking(detail=tool_label)
+                    self._bus_set_thinking(detail=tool_label, activity=act.to_dict() if act else None)
         elif method == "item/agentMessage/delta":
             item_id = str(params.get("itemId") or "")
             if item_id and item_id in self._ignored_commentary_items:
@@ -948,7 +965,7 @@ class WinCodexEngine:
             delta = str(params.get("delta") or "")
             if delta and self._active_tool_label:
                 self._active_tool_label = ""
-                self._bus_set_thinking(detail="")
+                self._bus_set_thinking(detail="", activity={})
             self._speak_chunk(delta)
         elif method == "item/completed":
             item = params.get("item") or {}
@@ -1749,6 +1766,18 @@ class WinGeminiAPIEngine:
     def _bus_set_thinking(self, *, model: str) -> None:
         if self.bus is None:
             return
+        act = HudActivity(
+            operation_id="hydrogen",
+            mode="warm_gideon",
+            domain="reasoning",
+            action="thinking",
+            phase="running",
+        ).to_dict()
+        try:
+            self.bus.set_state("thinking", engine="hydrogen", model=model, activity=act)
+            return
+        except TypeError:
+            pass
         try:
             self.bus.set_state("thinking", engine="hydrogen", model=model)
         except TypeError:

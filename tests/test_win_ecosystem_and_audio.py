@@ -596,6 +596,166 @@ class TestTTSAndDuckingEnhancements(unittest.TestCase):
             finally:
                 ducker.close()
 
+    def test_audio_ducker_isolates_access_denied_and_extracts_name_from_sid(self):
+        class _BadProcessSession:
+            ProcessId = 4444
+            InstanceIdentifier = r"{0.0.0.00000000}.{dev}|\Device\HarddiskVolume7\Windows\elevated.exe%b{0}|1%b4444"
+
+            @property
+            def Process(self):
+                raise PermissionError("AccessDenied")
+
+            SimpleAudioVolume = MagicMock()
+
+        class _ExitedPidSession:
+            ProcessId = 5555
+            Process = None
+            InstanceIdentifier = r"{0.0.0.00000000}.{dev}|\Device\HarddiskVolume7\Program Files\Citro Labs\ego lite\Application\ego.exe%b{0}|1%b5555"
+
+            def __init__(self):
+                self.vol_state = [0.05]
+                vol = MagicMock()
+                vol.GetMasterVolume.side_effect = lambda: self.vol_state[0]
+                vol.SetMasterVolume.side_effect = lambda v, _ctx: self.vol_state.__setitem__(0, float(v))
+                self.SimpleAudioVolume = vol
+
+        good_sess = _ExitedPidSession()
+        ducker = ducking_win.AudioDucker(
+            duck_level=0.05,
+            duck_steps=1,
+            duck_duration_s=0.0,
+            restore_steps=1,
+            restore_duration_s=0.0,
+        )
+        try:
+            with patch.object(ducker, "_raw_sessions", return_value=[_BadProcessSession(), good_sess]):
+                items = list(ducker._iter_sessions())
+                # First session still yields via SID fallback, and second session is NOT aborted by AccessDenied
+                names = [k[2] for k, _ in items]
+                self.assertIn("ego.exe", names)
+                self.assertIn("elevated.exe", names)
+        finally:
+            ducker.close()
+
+    def test_audio_ducker_deferred_restore_when_session_vanishes_during_long_turn(self):
+        def _make_vol(init_v: float):
+            m = MagicMock()
+            state = [init_v]
+            m.GetMasterVolume.side_effect = lambda: state[0]
+            m.SetMasterVolume.side_effect = lambda val, _ctx: state.__setitem__(0, float(val))
+            return m, state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "duck_state.json"
+            ego_vol, ego_state = _make_vol(0.9)
+            sessions_box: list[list] = [[(("sid-ego-1", 15620, "ego.exe", 0), ego_vol)]]
+
+            ducker = ducking_win.AudioDucker(
+                duck_level=0.05,
+                duck_steps=1,
+                duck_duration_s=0.0,
+                restore_steps=1,
+                restore_duration_s=0.0,
+                state_path=state_path,
+                pending_poll_s=0.05,
+                pending_ttl_s=60.0,
+            )
+            try:
+                with patch.object(ducker, "_iter_sessions", side_effect=lambda: list(sessions_box[0])):
+                    ducker.duck()
+                    deadline = time.monotonic() + 1.0
+                    while ego_state[0] > 0.1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertAlmostEqual(ego_state[0], 0.045, places=4)
+
+                    # Simulate ego.exe WASAPI session expiring during a 3-minute dictation
+                    sessions_box[0] = []
+                    ducker.restore()
+                    deadline = time.monotonic() + 1.0
+                    while ducker.is_ducked and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    # State file must stay persisted because ego.exe was NOT restored yet
+                    time.sleep(0.08)
+                    self.assertTrue(state_path.is_file())
+
+                    # User hits play again -> Windows spawns a new ego.exe session initialized at persisted 4.5%
+                    ego_vol_reborn, ego_reborn_state = _make_vol(0.045)
+                    sessions_box[0] = [(("sid-ego-2", 15620, "ego.exe", 0), ego_vol_reborn)]
+
+                    deadline = time.monotonic() + 1.5
+                    while ego_reborn_state[0] < 0.89 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertAlmostEqual(ego_reborn_state[0], 0.9, places=4)
+                    self.assertFalse(state_path.exists())
+            finally:
+                ducker.close()
+
+    def test_audio_ducker_next_duck_preserves_orig_from_pending_restore_and_retries_write(self):
+        ego_state = [0.85]
+        fail_first_restore = [True]
+        ego_vol = MagicMock()
+        ego_vol.GetMasterVolume.side_effect = lambda: ego_state[0]
+
+        def _set_vol(val, _ctx):
+            val_f = float(val)
+            if val_f > 0.5 and fail_first_restore[0]:
+                fail_first_restore[0] = False
+                raise OSError("transient COM write failure")
+            ego_state[0] = val_f
+
+        ego_vol.SetMasterVolume.side_effect = _set_vol
+
+        ducker = ducking_win.AudioDucker(
+            duck_level=0.05,
+            duck_steps=1,
+            duck_duration_s=0.0,
+            restore_steps=1,
+            restore_duration_s=0.0,
+            pending_poll_s=0.05,
+        )
+        try:
+            sessions_box: list[list] = [[(("sid-ego", 15620, "ego.exe", 0), ego_vol)]]
+            with patch.object(ducker, "_iter_sessions", side_effect=lambda: list(sessions_box[0])):
+                # 1. Duck 0.85 -> 0.0425, then restore with a transient write error -> immediate verify+retry recovers!
+                ducker.duck()
+                deadline = time.monotonic() + 1.0
+                while ego_state[0] > 0.1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(ego_state[0], 0.0425, places=4)
+
+                ducker.restore()
+                deadline = time.monotonic() + 1.0
+                while ego_state[0] < 0.84 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(ego_state[0], 0.85, places=4)
+
+                # 2. If session vanishes on restore and user ducks again right as it reappears at 0.0425,
+                #    next duck must NOT lock in 0.0425 as orig — it must restore back to 0.85!
+                ducker.duck()
+                deadline = time.monotonic() + 1.0
+                while ego_state[0] > 0.1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                sessions_box[0] = []
+                ducker.restore()
+                deadline = time.monotonic() + 1.0
+                while ducker.is_ducked and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.08)
+
+                # Reappear at stale 0.0425 right as user ducks again
+                sessions_box[0] = [(("sid-ego-new", 15620, "ego.exe", 0), ego_vol)]
+                ducker.duck()
+                deadline = time.monotonic() + 1.0
+                while not ducker.is_ducked and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                ducker.restore()
+                deadline = time.monotonic() + 1.0
+                while ego_state[0] < 0.84 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertAlmostEqual(ego_state[0], 0.85, places=4)
+        finally:
+            ducker.close()
+
 
 class TestMusicClassificationAndNormalizer(unittest.TestCase):
     def test_is_catalog_miss_error_strict_reason_check(self):

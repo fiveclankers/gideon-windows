@@ -1,0 +1,13 @@
+{
+  "name": "gideon-wa-courier",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "One-shot 0 MB RAM at rest WhatsApp Multi-Device document courier for GIDEON Windows",
+  "main": "wa_send.mjs",
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.2.3",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

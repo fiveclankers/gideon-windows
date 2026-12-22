@@ -547,21 +547,24 @@ class TestTTSAndDuckingEnhancements(unittest.TestCase):
                 json.dumps({"duck_level": 0.05, "procs": {"t3 code (nightly).exe": 0.85}}),
                 encoding="utf-8",
             )
-            ducker = ducking_win.AudioDucker(
-                duck_level=0.05,
-                duck_steps=1,
-                duck_duration_s=0.0,
-                restore_steps=1,
-                restore_duration_s=0.0,
-                state_path=state_path,
-            )
+            ducker = None
             try:
                 with patch.object(
-                    ducker,
+                    ducking_win.AudioDucker,
                     "_iter_sessions",
                     return_value=[(("sid-t3", 5984, "T3 Code (Nightly).exe", 0), t3_vol)],
                 ):
-                    ducker._recover_stale_state_on_startup()
+                    ducker = ducking_win.AudioDucker(
+                        duck_level=0.05,
+                        duck_steps=1,
+                        duck_duration_s=0.0,
+                        restore_steps=1,
+                        restore_duration_s=0.0,
+                        state_path=state_path,
+                    )
+                    deadline = time.monotonic() + 1.0
+                    while (t3_state[0] < 0.84 or state_path.exists()) and time.monotonic() < deadline:
+                        time.sleep(0.01)
                     self.assertAlmostEqual(t3_state[0], 0.85, places=4)
                     self.assertFalse(state_path.exists())
 
@@ -594,7 +597,8 @@ class TestTTSAndDuckingEnhancements(unittest.TestCase):
                     self.assertAlmostEqual(mpv_state[0], 1.0, places=4)
                     self.assertFalse(state_path.exists())
             finally:
-                ducker.close()
+                if ducker is not None:
+                    ducker.close()
 
     def test_audio_ducker_isolates_access_denied_and_extracts_name_from_sid(self):
         class _BadProcessSession:

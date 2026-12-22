@@ -19,7 +19,10 @@ if str(ROOT) not in sys.path:
 # Isolate gideon_win LOG_DIR to a temp directory before first import if not already imported
 _TEST_LOG_DIR = tempfile.TemporaryDirectory()
 os.environ.setdefault("GIDEON_LOG_DIR", _TEST_LOG_DIR.name)
+os.environ.setdefault("GIDEON_NO_ENV_FILE", "1")
+os.environ.setdefault("GIDEON_ANSWER_VIEW_PATH", str(Path(_TEST_LOG_DIR.name) / "answer_view.json"))
 
+import answer_view_win
 import decision_win
 import engines_win
 import gideon_win
@@ -363,6 +366,9 @@ class TestWave2EchoShieldFastLanesAndPreferences(unittest.TestCase):
         self.assertLess(sent.lower().index("music_win.py find"), sent.lower().index("web search"))
 
     def test_context_injection_barge_in_and_agy_completion_watcher(self):
+        import local_files_win
+
+        local_files_win.reset_session_context()
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
         daemon.codex.send_prompt = AsyncMock(return_value="Summary.")
         daemon.decision.classify = MagicMock(return_value=("conversation", 0.99, {}))
@@ -526,10 +532,10 @@ class TestLiveLogBugFixes(unittest.TestCase):
         self.assertEqual(snap["detail"], "")
         self.assertFalse(snap["hot_mic"])
 
-        # Valid >=250ms clip returns True
+        # Valid >=250ms speech-level clip returns True
         cap.begin_ptt()
         with cap._ptt_lock:
-            cap._ptt_frames.append(b"\x01\x00" * int(cap.sample_rate * 0.3))
+            cap._ptt_frames.append(b"\x00\x20" * int(cap.sample_rate * 0.3))
         with patch.object(gideon_win.time, "sleep", return_value=None):
             self.assertTrue(cap.end_ptt())
         self.assertIsNotNone(cap.get_utterance(timeout_s=0.0))
@@ -757,7 +763,7 @@ class TestHydrogenFallbackCodexCooldownAndAudioLevel(unittest.TestCase):
         self.assertEqual([c["model"] for c in calls], ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"])
         self.assertNotIn("generationConfig", calls[2]["json"])
 
-        # 4. 429 still rotates keys on primary model and raises HydrogenUnavailableError without model fallback
+        # 4. 429 rotates keys across each model in the fallback chain before raising HydrogenUnavailableError
         calls.clear()
         eng_429 = engines_win.WinGeminiAPIEngine(
             _Bus(),
@@ -769,8 +775,18 @@ class TestHydrogenFallbackCodexCooldownAndAudioLevel(unittest.TestCase):
         )
         with self.assertRaises(engines_win.HydrogenUnavailableError):
             asyncio.run(eng_429.send_prompt("Rate limited", speak=False))
-        self.assertEqual([c["model"] for c in calls], ["gemini-4-hydrogen", "gemini-4-hydrogen"])
-        self.assertEqual([c["key"] for c in calls], ["k1", "k2"])
+        self.assertEqual(
+            [c["model"] for c in calls],
+            [
+                "gemini-4-hydrogen",
+                "gemini-4-hydrogen",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+            ],
+        )
+        self.assertEqual([c["key"] for c in calls], ["k1", "k2", "k1", "k2", "k1", "k2"])
 
         # 5. InitialTimeout on gemini-4-hydrogen falls back immediately to gemini-2.5-flash with fresh init budget
         calls.clear()

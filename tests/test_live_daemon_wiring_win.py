@@ -23,7 +23,10 @@ if str(ROOT) not in sys.path:
 _TEST_LOG_DIR = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.setdefault("GIDEON_LOG_DIR", _TEST_LOG_DIR.name)
 os.environ.setdefault("GIDEON_CONVERSATION_FILE", str(Path(_TEST_LOG_DIR.name) / "conversation.json"))
+os.environ.setdefault("GIDEON_NO_ENV_FILE", "1")
+os.environ.setdefault("GIDEON_ANSWER_VIEW_PATH", str(Path(_TEST_LOG_DIR.name) / "answer_view.json"))
 
+import answer_view_win
 import decision_router
 import engines_win
 import gideon_win
@@ -230,6 +233,7 @@ class TestLiveToolExecutorAndAsyncRelay(unittest.TestCase):
                 ),
             ):
                 sf = asyncio.run(daemon._execute_live_tool("search_files", {"query": "unique_alpha_test.txt", "limit": 5}))
+            _lf_mod.reset_session_context()
         self.assertTrue(sf["ok"])
         self.assertEqual(sf["count"], 1)
 
@@ -2551,6 +2555,11 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 daemon.live.abort_audio_now = MagicMock()
                 daemon.codex.start = AsyncMock()
                 daemon.codex.send_prompt = AsyncMock(return_value="Warm Gideon answer.")
+                daemon.hydrogen.api_keys = ("test-key",)
+                daemon.hydrogen.send_prompt = AsyncMock(return_value="Warm Gideon answer.")
+                daemon.tts.speak = AsyncMock()
+                daemon.tts.speak_text = AsyncMock()
+                daemon.tts.enqueue = MagicMock()
                 daemon.tts.wait_until_done = AsyncMock()
                 daemon.tts.interrupt = AsyncMock()
                 daemon.tts.abort_active_speech = MagicMock()
@@ -2974,7 +2983,9 @@ class TestPhase2LiveStabilityAndPolicy(unittest.TestCase):
                     await asyncio.sleep(0.02)
                     callbacks["press"]()
                     callbacks["ptt_lock"]()
-                    await asyncio.sleep(0.05)
+                    deadline = time.monotonic() + 0.6
+                    while daemon.live.begin_voice_turn.await_count < 1 and time.monotonic() < deadline:
+                        await asyncio.sleep(0.01)
                     callbacks["lock_cancel"]("ptt")
                     await asyncio.sleep(0.10)
                     stop_file.write_text("stop", encoding="utf-8")

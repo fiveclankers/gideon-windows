@@ -1,11 +1,19 @@
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+_TEST_LOG_DIR = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ.setdefault("GIDEON_LOG_DIR", _TEST_LOG_DIR.name)
+os.environ.setdefault("GIDEON_NO_ENV_FILE", "1")
+os.environ.setdefault("GIDEON_ANSWER_VIEW_PATH", str(Path(_TEST_LOG_DIR.name) / "answer_view.json"))
 
 import music_win
 import reflex_win
@@ -46,9 +54,17 @@ class TestReflexWin(unittest.TestCase):
 
 class TestMusicWin(unittest.TestCase):
     def test_linux_path_mapping_resolves_to_windows_flac(self):
-        mapped = music_win.resolve_track_path("/home/cat/Music/Lossless/Arctic Monkeys/Favourite Worst Nightmare/12 505.flac")
-        self.assertTrue(mapped.endswith(r"Arctic Monkeys\Favourite Worst Nightmare\12 505.flac"))
-        self.assertTrue(Path(mapped).is_file())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            music_dir = Path(tmpdir) / "Music"
+            target = music_dir / "Lossless" / "Arctic Monkeys" / "Favourite Worst Nightmare" / "12 505.flac"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"fLaC")
+            with patch.object(music_win, "MUSIC_DIR", music_dir):
+                mapped = music_win.resolve_track_path(
+                    "/home/cat/Music/Lossless/Arctic Monkeys/Favourite Worst Nightmare/12 505.flac"
+                )
+            self.assertTrue(mapped.endswith(r"Arctic Monkeys\Favourite Worst Nightmare\12 505.flac"))
+            self.assertTrue(Path(mapped).is_file())
 
     def test_library_loads_and_filters(self):
         _, tracks = music_win.load_library()
@@ -95,14 +111,18 @@ class TestWinTools(unittest.TestCase):
         self.assertIn("obsidian", res.get("target", "").lower())
 
     def test_screenshot_creates_valid_png(self):
-        res = win_tools.take_screenshot()
-        if not res.get("ok") and "Screen capture unavailable" in str(res.get("error", "")):
-            self.skipTest(f"Interactive desktop GDI capture unavailable in this session: {res.get('error')}")
-        self.assertTrue(res.get("ok"), msg=res)
-        p = Path(res["path"])
-        self.assertTrue(p.is_file())
-        self.assertGreater(p.stat().st_size, 5000)
-        self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            caps_dir = Path(tmpdir) / "captures"
+            with patch.object(win_tools, "CAPTURES_DIR", caps_dir):
+                res = win_tools.take_screenshot()
+                if not res.get("ok") and "Screen capture unavailable" in str(res.get("error", "")):
+                    self.skipTest(f"Interactive desktop GDI capture unavailable in this session: {res.get('error')}")
+                self.assertTrue(res.get("ok"), msg=res)
+                p = Path(res["path"])
+                self.assertEqual(p.parent.resolve(), caps_dir.resolve())
+                self.assertTrue(p.is_file())
+                self.assertGreater(p.stat().st_size, 5000)
+                self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
 
 class TestAckClipsAndTTSClean(unittest.TestCase):
@@ -177,8 +197,10 @@ class TestAckClipsAndTTSClean(unittest.TestCase):
 
         ducker = AudioDucker(duck_level=0.15)
         try:
-            ducker.duck()
-            ducker.restore()
+            with patch.object(AudioDucker, "_raw_sessions", return_value=[]):
+                ducker.duck()
+                ducker.restore()
+            self.assertFalse(ducker.is_ducked)
         finally:
             ducker.close()
 
@@ -294,21 +316,45 @@ class TestWindowsAgentsHotkeyAndGroq(unittest.TestCase):
     def test_win32_alt_space_hook_installs_and_stops(self):
         import gideon_win
 
-        listener = gideon_win.WinHotkeyListener("alt+space", lambda: None, lambda _held: None)
-        listener.start()
-        try:
-            self.assertIsNotNone(listener._hook_handle)
-            self.assertNotEqual(listener._hook_handle, 0)
-        finally:
-            listener.stop()
+        real_windll = gideon_win.ctypes.WinDLL
+        quit_evt = threading.Event()
+        fake_user32 = MagicMock()
+        fake_user32.SetWindowsHookExW.return_value = 987654
+        fake_user32.UnhookWindowsHookEx.return_value = 1
+
+        def _fake_get_msg(_msg_ptr, _hwnd, _min, _max):
+            quit_evt.wait(timeout=2.0)
+            return 0
+
+        def _fake_post_quit(_tid, _msg, _wp, _lp):
+            quit_evt.set()
+            return 1
+
+        fake_user32.GetMessageW.side_effect = _fake_get_msg
+        fake_user32.PostThreadMessageW.side_effect = _fake_post_quit
+
+        def _fake_windll(name, *args, **kwargs):
+            if str(name).lower().startswith("user32"):
+                return fake_user32
+            return real_windll(name, *args, **kwargs)
+
+        with patch.object(gideon_win.ctypes, "WinDLL", side_effect=_fake_windll):
+            listener = gideon_win.WinHotkeyListener("alt+space", lambda: None, lambda _held: None)
+            listener.start()
+            try:
+                fake_user32.SetWindowsHookExW.assert_called_once()
+                self.assertEqual(listener._hook_handle, 987654)
+            finally:
+                listener.stop()
+        fake_user32.UnhookWindowsHookEx.assert_called_once_with(987654)
+        self.assertIsNone(listener._hook_handle)
 
     def test_groq_stt_active_when_env_loaded(self):
         import inspect
-        import gideon_win
 
-        gideon_win.load_env_file()
-        stt = stt_win.WinSTT()
-        self.assertEqual(stt.active_backend(), "groq")
+        with patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_fake_key"}, clear=False):
+            stt = stt_win.WinSTT()
+            self.assertEqual(stt.active_backend(), "groq")
         src = inspect.getsource(stt_win.WinSTT._transcribe_groq)
         self.assertIn('"whisper-large-v3"', src)
         self.assertNotIn("whisper-large-v3-turbo", src)
@@ -910,6 +956,7 @@ class TestHydrogenEngineAndRouting(unittest.TestCase):
         self.assertIn("desktop_task", router.criteria)
 
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.hot_mic_enabled = True
         daemon.hydrogen.send_prompt = AsyncMock(side_effect=AssertionError("Hydrogen must not be called"))
         daemon.codex.send_prompt = AsyncMock(return_value="Codex reply.")
         daemon.codex._transport = MagicMock()
@@ -958,7 +1005,7 @@ class TestHydrogenEngineAndRouting(unittest.TestCase):
         # 5. Hot-mic follow-up right after an agentic Codex turn stays on Codex even if classified as conversation
         daemon.codex.send_prompt.reset_mock()
         daemon.decision.classify = MagicMock(return_value=("conversation", 0.90, {}))
-        r_follow = asyncio.run(daemon.handle_utterance("Open the first one"))
+        r_follow = asyncio.run(daemon.handle_utterance("Tell me more about the second point"))
         self.assertEqual(r_follow["engine"], "codex")
         self.assertEqual(r_follow["handled_by"], "hot_mic_codex")
         daemon.codex.send_prompt.assert_awaited_once()
@@ -1049,6 +1096,8 @@ class TestWinHotkeyListener(unittest.TestCase):
         # Even if _LLKHF_ALTDOWN is set, Right Alt (0xA5) does not satisfy lalt
         self.assertIsNone(listener._handle_key_event(0xA5, True, False, flags=0x21))
         self.assertIsNone(listener._handle_key_event(0x20, True, False, flags=0x20))
+        self.assertIsNone(listener._handle_key_event(0x20, False, True, flags=0x00))
+        self.assertIsNone(listener._handle_key_event(0xA5, False, True, flags=0x81))
         self.assertTrue(listener._cb_queue.empty())
 
         # Left Alt (0xA4) + Space triggers and swallows Space down/up

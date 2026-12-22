@@ -34,6 +34,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -236,8 +237,18 @@ logging.basicConfig(
 logger = logging.getLogger("gideon.win")
 
 
+def _is_headless_test_env() -> bool:
+    return bool(
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or os.environ.get("GIDEON_HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
 def load_env_file(path: Path = ENV_FILE) -> None:
     """Load key=value pairs from gideon.env without overriding existing env vars."""
+    if os.environ.get("GIDEON_NO_ENV_FILE", "").strip().lower() in {"1", "true", "yes"}:
+        return
     if not path.is_file():
         return
     try:
@@ -254,7 +265,8 @@ def load_env_file(path: Path = ENV_FILE) -> None:
         logger.warning("Could not read %s: %s", path, exc)
 
 
-load_env_file()
+if not _is_headless_test_env():
+    load_env_file()
 
 from decision_win import WinDecisionRouter  # noqa: E402
 from conversation_store_win import ConversationStore  # noqa: E402
@@ -425,6 +437,13 @@ def _pipe_k32() -> Any:
         return _PIPE_K32
 
 
+def _await_overlapped_cancel(k32: Any, handle: int, ov: _OVERLAPPED) -> None:
+    """Cancel an in-flight overlapped I/O and block until the kernel releases ov/buffer."""
+    k32.CancelIoEx(handle, ctypes.byref(ov))
+    transferred = wintypes.DWORD(0)
+    k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(transferred), True)
+
+
 def _write_pipe_overlapped(k32: Any, handle: int, data: bytes, timeout_ms: int = 120) -> bool:
     if not data:
         return True
@@ -444,7 +463,7 @@ def _write_pipe_overlapped(k32: Any, handle: int, data: bytes, timeout_ms: int =
             return False
         wait_res = k32.WaitForSingleObject(evt, timeout_ms)
         if wait_res != _WAIT_OBJECT_0:
-            k32.CancelIoEx(handle, ctypes.byref(ov))
+            _await_overlapped_cancel(k32, handle, ov)
             return False
         if not k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(written), False):
             return False
@@ -482,7 +501,7 @@ def _read_pipe_line_overlapped(
                 handles = (wintypes.HANDLE * 2)(evt, stop_evt)
                 w = k32.WaitForMultipleObjects(2, handles, False, rem_ms)
                 if w != _WAIT_OBJECT_0:
-                    k32.CancelIoEx(handle, ctypes.byref(ov))
+                    _await_overlapped_cancel(k32, handle, ov)
                     break
                 if not k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), False):
                     break
@@ -813,7 +832,7 @@ class WinSignalBus:
                             dummy = wintypes.DWORD(0)
                             connected = bool(k32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(dummy), False))
                         else:
-                            k32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                            _await_overlapped_cancel(k32, h_pipe, ov)
             finally:
                 k32.CloseHandle(ov_evt)
 
@@ -1084,7 +1103,7 @@ class WinCmdPipeServer:
                             dummy = wintypes.DWORD(0)
                             connected = bool(k32.GetOverlappedResult(h_pipe, ctypes.byref(ov), ctypes.byref(dummy), False))
                         else:
-                            k32.CancelIoEx(h_pipe, ctypes.byref(ov))
+                            _await_overlapped_cancel(k32, h_pipe, ov)
             finally:
                 k32.CloseHandle(ov_evt)
 
@@ -1482,7 +1501,6 @@ def retry_latest_dictation():
                 except OSError:
                     logger.warning("[Dictation] Could not remove recovered WAV %s", path)
                 return text
-            return ""
         return ""
     finally:
         stt.close()
@@ -1511,7 +1529,6 @@ class WinAudioCapture:
         self._ptt_lock = threading.Lock()
         self.recording: Optional[DictationRecording] = None
         self._ptt_frames: list[bytes] = []
-        self._preroll: deque[bytes] = deque(maxlen=6)  # ~240ms warm-idle ring buffer
         self._listen_cue_done: Optional[threading.Event] = None
         self._hot_mic_active = False
         self._hot_mic_capturing = False
@@ -1540,13 +1557,6 @@ class WinAudioCapture:
         with self._ptt_lock:
             frames = list(self._ptt_frames)
             self._ptt_frames = []
-            return frames
-
-    def drain_preroll(self) -> list[bytes]:
-        """Pop any warm-idle pre-roll frames captured right before key-down."""
-        with self._ptt_lock:
-            frames = list(self._preroll)
-            self._preroll.clear()
             return frames
 
     def begin_ptt(self, *, listen_cue_done: Optional[threading.Event] = None) -> None:
@@ -1718,8 +1728,6 @@ class WinAudioCapture:
                         data, overflow = stream.read(self.block_frames)
                         raw = bytes(data)
                         if not self._ptt_active.is_set() and not self._hot_mic_active:
-                            with self._ptt_lock:
-                                self._preroll.append(raw)
                             hot_buf.clear()
                             hot_started = False
                             self._hot_mic_capturing = False
@@ -1885,23 +1893,26 @@ def _parse_keyboard_spec(spec: str) -> tuple[set[str], int]:
         return set(), _SIDED_MODIFIER_VKS[parts[0]]
 
     mods: set[str] = set()
-    trigger_token = ""
+    triggers: list[str] = []
     for p in parts:
         if p in _MODIFIER_VKS:
             mods.add(p)
         else:
-            trigger_token = p
-    if not trigger_token:
-        trigger_token = "space"
+            triggers.append(p)
+    if len(triggers) > 1:
+        raise ValueError(f"Multiple non-modifier hotkey tokens in {spec!r}: {triggers}")
+    trigger_token = triggers[0] if triggers else "space"
     if trigger_token == "space":
         vk = 0x20
     elif len(trigger_token) == 1 and trigger_token.isalnum():
         vk = ord(trigger_token.upper())
     elif trigger_token.startswith("f") and trigger_token[1:].isdigit():
         fn = int(trigger_token[1:])
-        vk = 0x70 + max(0, min(11, fn - 1))
+        if not (1 <= fn <= 12):
+            raise ValueError(f"Unsupported function key token in {spec!r}: {trigger_token!r}")
+        vk = 0x70 + (fn - 1)
     else:
-        vk = 0x20
+        raise ValueError(f"Unrecognized hotkey token in {spec!r}: {trigger_token!r}")
     return mods, vk
 
 
@@ -2054,12 +2065,10 @@ class WinHotkeyListener:
         self._dictation_active = False
         self._dictation_press_ts = 0.0
         self._dictation_locked = False
-        self._dictation_unlock_pending = False
         self._dictation_unlock_suppress = False
         self._last_dictation_tap_ts = 0.0
         self._swallowed_dictation_vks: set[int] = set()
         self._swallowed_esc_down = False
-        self._ralt_suppressed_until_up = False
         # Per-VK physical ownership established on first physical KEYDOWN:
         # vk -> True means initial KEYDOWN was swallowed (so paired KEYUP must be swallowed);
         # vk -> False means initial KEYDOWN passed through (so repeats & KEYUP MUST pass through).
@@ -2071,7 +2080,16 @@ class WinHotkeyListener:
         if self._is_mouse_spec:
             self._required_mods, self._trigger_vk = set(), 0
         else:
-            self._required_mods, self._trigger_vk = _parse_keyboard_spec(self.spec)
+            try:
+                self._required_mods, self._trigger_vk = _parse_keyboard_spec(self.spec)
+            except ValueError as exc:
+                logger.error(
+                    "[PTT] Invalid hotkey spec %r (%s); falling back to 'alt+space'",
+                    self.spec,
+                    exc,
+                )
+                self.spec = "alt+space"
+                self._required_mods, self._trigger_vk = {"alt"}, 0x20
         self._required_mod_vks = {vk for mod in self._required_mods for vk in _MODIFIER_VKS[mod]}
 
     @property
@@ -2259,7 +2277,6 @@ class WinHotkeyListener:
                     self._enqueue_event("circle_cancel", "escape")
                 if self._dictation_locked:
                     self._dictation_locked = False
-                    self._dictation_unlock_pending = False
                     self._dictation_unlock_suppress = False
                     self._dictation_active = False
                     self._last_dictation_tap_ts = 0.0
@@ -2292,15 +2309,12 @@ class WinHotkeyListener:
                         _VK_RMENU in self._dictation_vks_down
                         or (is_async_down is not None and is_async_down(_VK_RMENU))
                     )
-                    if vk == _VK_RMENU or ralt_down or self._dictation_unlock_pending:
+                    if vk == _VK_RMENU or ralt_down:
                         self._dictation_locked = False
-                        self._dictation_unlock_pending = False
                         self._dictation_active = False
                         self._last_dictation_tap_ts = 0.0
                         self._last_ptt_tap_ts = 0.0
                         self._dictation_unlock_suppress = True
-                        if _VK_RMENU in self._dictation_vks_down:
-                            self._ralt_suppressed_until_up = True
                         self._swallowed_dictation_vks.add(vk)
                         held = max(0.5, time.monotonic() - self._dictation_press_ts)
                         self._log_async(logging.INFO, "[Dictation] Hands-free lock ended on key-down (elapsed=%.2fs)", held)
@@ -2309,8 +2323,6 @@ class WinHotkeyListener:
                     return _finish_down(False)
                 elif is_up:
                     self._dictation_vks_down.discard(vk)
-                    if vk == _VK_RMENU:
-                        self._ralt_suppressed_until_up = False
                     if vk in self._required_mod_vks:
                         self._mods_down.discard(vk)
                     self._swallowed_dictation_vks.discard(vk)
@@ -2347,12 +2359,10 @@ class WinHotkeyListener:
                             and (now - self._last_dictation_tap_ts) <= self._dictation_double_tap_window_s
                         )
                         self._last_dictation_tap_ts = 0.0
-                        self._ralt_suppressed_until_up = False
                         self._dictation_active = True
                         self._dictation_press_ts = now
                         if is_double_tap:
                             self._dictation_locked = True
-                            self._dictation_unlock_pending = False
                             self._dictation_unlock_suppress = False
                             self._log_async(logging.INFO, "[Dictation] ralt+rshift DOUBLE-TAP -> hands-free locked")
                             self._enqueue_event("dictation_press")
@@ -2365,8 +2375,6 @@ class WinHotkeyListener:
                     return _finish_down(True)
             elif is_up:
                 self._dictation_vks_down.discard(vk)
-                if vk == _VK_RMENU:
-                    self._ralt_suppressed_until_up = False
                 if self._dictation_unlock_suppress:
                     if vk == _VK_RSHIFT or not self._dictation_vks_down:
                         self._dictation_unlock_suppress = False
@@ -2383,8 +2391,6 @@ class WinHotkeyListener:
                     else:
                         self._last_dictation_tap_ts = 0.0
                     self._last_ptt_tap_ts = 0.0
-                    if _VK_RMENU in self._dictation_vks_down:
-                        self._ralt_suppressed_until_up = True
                     self._log_async(logging.INFO, "[Dictation] ralt+rshift UP (held=%.2fs)", held)
                     self._enqueue_event("dictation_release", held)
                     if vk in self._required_mod_vks:
@@ -3118,6 +3124,8 @@ def _truncate_text_tail(value: Any, limit: int = 260) -> str:
     txt = " ".join(str(value or "").split()).strip()
     if len(txt) <= limit:
         return txt
+    if limit <= 3:
+        return txt[: max(0, limit)]
     tail_len = max(0, limit - 3)
     return "..." + txt[-tail_len:].lstrip()
 
@@ -3902,12 +3910,44 @@ def _parse_fast_search_local_files(raw: str) -> Optional[dict[str, Any]]:
     return payload
 
 
-def _is_headless_test_env() -> bool:
-    return bool(
-        "unittest" in sys.modules
-        or "pytest" in sys.modules
-        or os.environ.get("GIDEON_HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"}
-    )
+def _parse_bool_arg(val: Any, default: bool = False) -> bool:
+    """Parse a tool argument into a bool, treating 'false'/'0'/'no'/'off'/'' as False."""
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in {"", "0", "false", "no", "off", "none", "null"}:
+        return False
+    if s in {"1", "true", "yes", "on"}:
+        return True
+    return bool(default)
+
+
+def _write_answer_state_safe(
+    payload: dict[str, Any],
+    *,
+    writer: Optional[Callable[..., Any]] = None,
+) -> Any:
+    """Persist Answer View state without clobbering the user's live file during tests."""
+    default_writer = answer_view_win.write_answer_state
+    target_writer = default_writer if writer is None else writer
+    if target_writer is default_writer and _is_headless_test_env():
+        prod_default = getattr(
+            answer_view_win,
+            "DEFAULT_ANSWER_VIEW_STATE_PATH",
+            LOCAL_APP_DATA / "gideon-win" / "answer_view.json",
+        )
+        if Path(answer_view_win.ANSWER_VIEW_STATE_PATH) != Path(prod_default):
+            return target_writer(payload)
+        env_override = os.environ.get("GIDEON_ANSWER_VIEW_PATH", "").strip()
+        if env_override:
+            return target_writer(payload, path=Path(env_override))
+        test_path = Path(tempfile.gettempdir()) / "gideon-test-answer-view.json"
+        return target_writer(payload, path=test_path)
+    return target_writer(payload)
 
 
 DEFAULT_CIRCLE_QUESTION = "What does this mean here?"
@@ -4373,6 +4413,13 @@ class GideonWindows:
                 await self.codex.interrupt()
                 cancel_res = {"ok": True, "cancelled": True, "status": "cancelled"}
 
+            cancel_dict = cancel_res if isinstance(cancel_res, dict) else {}
+            status_str = str(
+                cancel_dict.get("status")
+                or ("cancelled" if cancel_dict.get("cancelled") else "unknown")
+            )
+            cancelled_ok = bool(cancel_dict.get("cancelled") or status_str == "cancelled")
+
             if job is not None:
                 # Re-check in case job finished just before cancel reached the engine
                 if job.status == "completed":
@@ -4384,13 +4431,27 @@ class GideonWindows:
                         "job_status": "completed",
                         "message": "Codex finished that task just before the cancellation took effect.",
                     }
-                if isinstance(cancel_res, dict) and cancel_res.get("status") == "cancelled":
+                if cancelled_ok and status_str == "cancelled":
                     job.status = "cancelled"
                     job.last_activity_mono = time.monotonic()
                     self._last_codex_job = job
                     if self._active_codex_job is job:
                         self._active_codex_job = None
                     local_files_win.get_session_context().set_active_codex_job(None)
+
+            if not cancelled_ok:
+                return {
+                    "ok": bool(cancel_dict.get("ok", False)),
+                    "action": "cancel",
+                    "cancelled": False,
+                    "status": status_str,
+                    "job_id": job.job_id if job else None,
+                    "message": str(
+                        cancel_dict.get("error")
+                        or cancel_dict.get("message")
+                        or f"Could not cancel the Codex task (status: {status_str})."
+                    ),
+                }
 
             self.bus.set_state(
                 "thinking",
@@ -4409,7 +4470,7 @@ class GideonWindows:
                 "ok": True,
                 "action": "cancel",
                 "cancelled": True,
-                "status": str((cancel_res or {}).get("status") or "cancelled"),
+                "status": status_str,
                 "job_id": job.job_id if job else None,
                 "message": "Cancelled the Codex task.",
             }
@@ -4525,12 +4586,7 @@ class GideonWindows:
         override = getattr(self, "_answer_view_enabled_override", None)
         if override is not None:
             return bool(override)
-        return os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "1").strip().lower() not in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }
+        return bool(self.answer_view_enabled)
 
     def _terminate_optional_ui(self) -> None:
         hud_proc = getattr(self, "_hud_proc", None)
@@ -4863,18 +4919,12 @@ class GideonWindows:
                     phase="running",
                 ).to_dict(),
             )
-            try:
-                h_rep = await self.hydrogen.send_prompt(
-                    h_body,
-                    speak=True,
-                    stateless=False,
-                    context_prefix=h_prefix or None,
-                )
-            except TypeError:
-                h_rep = await self.hydrogen.send_prompt(
-                    f"{h_prefix}\n\n{h_body}" if h_prefix else h_body,
-                    speak=True,
-                )
+            h_rep = await self.hydrogen.send_prompt(
+                h_body,
+                speak=True,
+                stateless=False,
+                context_prefix=h_prefix or None,
+            )
             h_meta = getattr(self.hydrogen, "last_call_meta", None)
             h_mod = (
                 str(h_meta.get("model") or default_h_model or "")
@@ -5276,9 +5326,14 @@ class GideonWindows:
             )
             if jori_remainder:
                 prompt_for_jori = f"{jori_ctx}\n\n{jori_remainder}" if jori_ctx else jori_remainder
-                if self.voice_mode == "live" and getattr(self.live, "is_connected", False):
-                    summary = await self.live.send_text_turn(prompt_for_jori)
-                    if summary.get("outcome") == "ok":
+                send_fn = getattr(self.live, "send_text_turn", None)
+                if self.voice_mode == "live" and callable(send_fn):
+                    try:
+                        summary = await send_fn(prompt_for_jori)
+                    except Exception as exc:
+                        logger.warning("[WarmGideon] Failed forwarding exit remainder to Jori Live: %s", exc)
+                        summary = None
+                    if isinstance(summary, dict) and summary.get("outcome") == "ok":
                         await self.handle_live_voice_turn(summary)
                         return {
                             "handled_by": "warm_gideon_exit",
@@ -5286,17 +5341,6 @@ class GideonWindows:
                             "warm_gideon": False,
                             "live_summary": summary,
                         }
-                send_fn = getattr(self.live, "send_text_turn", None)
-                if callable(send_fn) and type(send_fn).__name__ in {"AsyncMock", "MagicMock"}:
-                    summary = await send_fn(prompt_for_jori)
-                    if isinstance(summary, dict) and summary.get("outcome") == "ok":
-                        await self.handle_live_voice_turn(summary)
-                    return {
-                        "handled_by": "warm_gideon_exit",
-                        "intent": "ask_jori",
-                        "warm_gideon": False,
-                        "live_summary": summary,
-                    }
             self._say("Back to Jori.")
             self._finish_turn_bus(engine="gemini_live", model=self.live.model, reply="Back to Jori.")
             return {
@@ -5814,10 +5858,10 @@ class GideonWindows:
         if tool_name == "search_files":
             query = str(payload.get("query") or "").strip()
             folder = str(payload.get("folder") or "").strip()
-            all_today = bool(payload.get("all_today", False))
+            all_today = _parse_bool_arg(payload.get("all_today", False))
             raw_date_filter = payload.get("date_filter")
             date_filter_str = str(raw_date_filter).strip() if raw_date_filter is not None and str(raw_date_filter).strip() else None
-            raw_full_day = bool(payload.get("full_day", False))
+            raw_full_day = _parse_bool_arg(payload.get("full_day", False))
             allowed_exts = _normalize_extension_filter(payload.get("extension"))
             raw_limit = payload.get("limit")
             if not query and not folder:
@@ -5907,7 +5951,7 @@ class GideonWindows:
                     if not answer_displayed and "I've put them on screen." in speech_sum:
                         speech_sum = speech_sum.replace(" I've put them on screen.", "").replace("I've put them on screen.", "").strip()
                         answer_payload = {**answer_payload, "speech_summary": speech_sum}
-                    answer_view_win.write_answer_state(answer_payload)
+                    _write_answer_state_safe(answer_payload)
                     answer_written = True
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist search_files state: %s", exc)
@@ -6033,7 +6077,7 @@ class GideonWindows:
                 answer_written = False
                 answer_displayed = False
                 try:
-                    answer_view_win.write_answer_state(answer_doc)
+                    _write_answer_state_safe(answer_doc)
                     answer_written = True
                     answer_displayed = bool(self._launch_answer_view_if_enabled())
                 except Exception as exc:
@@ -6182,7 +6226,7 @@ class GideonWindows:
             return {"ok": False, "error": f"Unknown manage_snippet action: {action}"}
 
         if tool_name == "ring_phone":
-            stop = bool(payload.get("stop", False))
+            stop = _parse_bool_arg(payload.get("stop", False))
             return await asyncio.to_thread(win_tools.ring_phone, stop=stop)
 
         if tool_name == "send_file_to_phone":
@@ -6312,7 +6356,7 @@ class GideonWindows:
             destination = str(payload.get("destination") or "downloads").strip()
             folder = str(payload.get("folder") or "").strip()
             kind = str(payload.get("kind") or "auto").strip()
-            open_after = bool(payload.get("open_after", False))
+            open_after = _parse_bool_arg(payload.get("open_after", False))
             device_raw = payload.get("device")
             device = str(device_raw).strip() if device_raw is not None and str(device_raw).strip() else None
             return await asyncio.to_thread(
@@ -6339,9 +6383,18 @@ class GideonWindows:
             if raw_file_queries is None and isinstance(raw_single, (list, tuple)):
                 raw_file_queries = raw_single
             caption = str(payload.get("caption") or "").strip()
+            is_prepare_only = tool_name == "prepare_whatsapp_send"
             if isinstance(raw_file_queries, (list, tuple)):
                 fq_list = [str(item).strip() for item in raw_file_queries if str(item or "").strip()]
                 if fq_list:
+                    if is_prepare_only:
+                        return await asyncio.to_thread(
+                            whatsapp_win.send_whatsapp_documents,
+                            recipient,
+                            fq_list,
+                            caption,
+                            auto_send_trusted=False,
+                        )
                     return await asyncio.to_thread(
                         whatsapp_win.send_whatsapp_documents,
                         recipient,
@@ -6354,6 +6407,14 @@ class GideonWindows:
                 or payload.get("query")
                 or ""
             ).strip()
+            if is_prepare_only:
+                return await asyncio.to_thread(
+                    whatsapp_win.send_whatsapp_document,
+                    recipient,
+                    file_query,
+                    caption,
+                    auto_send_trusted=False,
+                )
             return await asyncio.to_thread(
                 whatsapp_win.send_whatsapp_document,
                 recipient,
@@ -6407,22 +6468,16 @@ class GideonWindows:
                     cur_turn = f"live:{live_epoch}"
 
             def _call_wa_delete() -> dict[str, Any]:
-                try:
-                    return whatsapp_win.delete_whatsapp_message(
-                        recipient_or_id=recipient_or_id,
-                        count=count,
-                        message_ids=message_ids,
-                        filenames=filenames,
-                        batch_id=batch_id,
-                        action=del_action,
-                        confirm_id=confirm_id,
-                        turn_id=cur_turn,
-                    )
-                except TypeError:
-                    return whatsapp_win.delete_whatsapp_message(
-                        recipient_or_id=recipient_or_id,
-                        count=count,
-                    )
+                return whatsapp_win.delete_whatsapp_message(
+                    recipient_or_id=recipient_or_id,
+                    count=count,
+                    message_ids=message_ids,
+                    filenames=filenames,
+                    batch_id=batch_id,
+                    action=del_action,
+                    confirm_id=confirm_id,
+                    turn_id=cur_turn,
+                )
 
             return await asyncio.to_thread(_call_wa_delete)
 
@@ -6437,7 +6492,7 @@ class GideonWindows:
             ordering = str(payload.get("ordering") or "").strip().lower()
             message_id = str(payload.get("message_id") or "").strip()
             destination = str(payload.get("destination") or "downloads").strip().lower()
-            open_after = bool(payload.get("open_after", False))
+            open_after = _parse_bool_arg(payload.get("open_after", False))
             try:
                 limit = max(1, min(50, int(payload.get("limit") or 10)))
             except (TypeError, ValueError):
@@ -7465,7 +7520,7 @@ class GideonWindows:
                 if label and provider and provider.lower() not in label.lower():
                     att_copy["label"] = f"{label} · {provider}"
                 payload["attachment"] = att_copy
-            answer_view_win.write_answer_state(payload)
+            _write_answer_state_safe(payload)
             self._launch_answer_view_if_enabled(force=True)
             return True
         except Exception as exc:
@@ -7841,24 +7896,14 @@ class GideonWindows:
         except Exception:
             ctx_prefix = None
         try:
-            try:
-                reply = await self.hydrogen.send_prompt(
-                    prompt,
-                    speak=should_speak,
-                    image_paths=image_paths,
-                    use_search=use_search,
-                    thinking_level=thinking_level,
-                    context_prefix=ctx_prefix,
-                )
-            except TypeError:
-                full_h_prompt = f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt
-                reply = await self.hydrogen.send_prompt(
-                    full_h_prompt,
-                    speak=should_speak,
-                    image_paths=image_paths,
-                    use_search=use_search,
-                    thinking_level=thinking_level,
-                )
+            reply = await self.hydrogen.send_prompt(
+                prompt,
+                speak=should_speak,
+                image_paths=image_paths,
+                use_search=use_search,
+                thinking_level=thinking_level,
+                context_prefix=ctx_prefix,
+            )
             if turn_gen == self._barge_in_gen and not (reply or "").strip():
                 raise HydrogenUnavailableError("Hydrogen returned an empty response.")
             h_meta = getattr(self.hydrogen, "last_call_meta", None)
@@ -9250,10 +9295,10 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
         last_engine = str(getattr(daemon, "_last_engine", "") or "").strip().lower()
         last_h = getattr(daemon, "_last_hydrogen_dispatch", None) or {}
         quota_until = float(getattr(daemon, "_codex_quota_until", 0.0) or 0.0)
-        if last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("actual_model"):
+        if last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("model"):
             overrides["reasoning"] = {
                 "manual_selection": codex_model or None,
-                "actual_active_model": str(last_h["actual_model"]),
+                "actual_active_model": str(last_h["model"]),
                 "fallback_active": quota_until > time.monotonic(),
             }
         elif codex_model:
@@ -9544,7 +9589,7 @@ def _create_tray_controller(
                 summary = _health_runner()
                 payload = summary.get("answer_payload") if isinstance(summary, dict) else None
                 if payload:
-                    _answer_writer(payload)
+                    _write_answer_state_safe(payload, writer=_answer_writer)
                     launch_fn = getattr(daemon, "_launch_answer_view_if_enabled", None)
                     if callable(launch_fn):
                         launch_fn(force=True)
@@ -11680,6 +11725,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     live_prewarm_task: Optional[asyncio.Task[None]] = None
     music_preload_task: Optional[asyncio.Task[None]] = None
     agy_watch_task: Optional[asyncio.Task[None]] = None
+    dictation_worker_thread: Optional[threading.Thread] = None
+    loop_watch_thread: Optional[threading.Thread] = None
     try:
         lastfm_scrobbler = lastfm_win.start_scrobbler(stop_event)
 
@@ -12179,7 +12226,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 bg_task.cancel()
                 await asyncio.gather(bg_task, return_exceptions=True)
         dictation_job_q.put(None)
-        if dictation_worker_thread.is_alive():
+        if dictation_worker_thread is not None and dictation_worker_thread.is_alive():
             await asyncio.to_thread(dictation_worker_thread.join, 2.0)
         circle_job_q.put(None)
         if circle_worker_thread.is_alive():

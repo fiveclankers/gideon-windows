@@ -779,7 +779,7 @@ class TestGideonWinWiringIntegration(unittest.TestCase):
         with patch.object(whatsapp_win, "send_whatsapp_document", return_value={"ok": True, "status": "needs_confirmation"}) as m_alias:
             r_alias = asyncio.run(daemon._execute_live_tool("prepare_whatsapp_send", {"recipient": "Uncle", "file_query": "notes.pdf"}))
         self.assertEqual(r_alias["status"], "needs_confirmation")
-        m_alias.assert_called_once_with("Uncle", "notes.pdf", "")
+        m_alias.assert_called_once_with("Uncle", "notes.pdf", "", auto_send_trusted=False)
 
         # Multi-file batch dispatch
         with patch.object(whatsapp_win, "send_whatsapp_documents", return_value={"ok": True, "status": "sent", "count": 2}) as m_batch:
@@ -958,6 +958,85 @@ class TestGideonWinWiringIntegration(unittest.TestCase):
             turns_text = (log_dir / "turns.jsonl").read_text(encoding="utf-8")
             self.assertIn("pasted:snippet:my email", turns_text)
             self.assertNotIn("SECRET_EMAIL@example.com", turns_text)
+
+
+class TestSecurityFixesWinTools(unittest.TestCase):
+    def test_bookmark_rejects_bad_schemes_browsers_and_never_runs_cmd_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bm_path = Path(tmp) / "bookmarks.json"
+            with self.assertRaises(ValueError):
+                win_tools.save_bookmark("bad", "foo://x&calc.exe", path=bm_path)
+            with self.assertRaises(ValueError):
+                win_tools.save_bookmark("bad_file", "file:///C:/Windows/System32/calc.exe", path=bm_path)
+            with self.assertRaises(ValueError):
+                win_tools.save_bookmark("bad_browser", "https://example.com", browser="cmd", path=bm_path)
+
+            with (
+                patch.object(win_tools, "_find_ego_exe", return_value=None),
+                patch.object(os, "startfile", side_effect=OSError("no handler")),
+                patch.object(subprocess, "Popen") as m_popen,
+            ):
+                r_file = win_tools.open_bookmark({"name": "evil", "url": "file:///C:/Windows/System32/calc.exe"})
+                self.assertFalse(r_file["ok"])
+                r_cmd = win_tools.open_bookmark({"name": "evil2", "url": "https://example.com", "browser": "cmd"})
+                self.assertFalse(r_cmd["ok"])
+                r_fail = win_tools.open_bookmark({"name": "okurl", "url": "https://example.com"})
+                self.assertFalse(r_fail["ok"])
+                m_popen.assert_not_called()
+
+    def test_resolve_and_launch_app_reject_explicit_paths(self):
+        for bad in (
+            r"C:\Temp\payload.cmd",
+            r"\\server\share\evil.exe",
+            "./evil.bat",
+            "~/evil.exe",
+            "sub/evil.cmd",
+        ):
+            r_res = win_tools.resolve_app(bad)
+            self.assertFalse(r_res["ok"], msg=bad)
+            r_launch = win_tools.launch_app(bad)
+            self.assertFalse(r_launch["ok"], msg=bad)
+
+        with (
+            patch.object(win_tools, "resolve_bookmark", return_value=None),
+            patch.object(win_tools, "resolve_app", return_value={"ok": True, "label": "notepad", "target": "notepad", "source": "app_map"}),
+            patch.object(os, "startfile", side_effect=OSError("boom")),
+            patch.object(subprocess, "Popen") as m_popen,
+        ):
+            r_fail = win_tools.launch_app("notepad")
+            self.assertFalse(r_fail["ok"])
+            m_popen.assert_not_called()
+
+    def test_ensure_ev_wndclass_is_thread_safe(self):
+        fake_u32 = MagicMock()
+        reg_count = 0
+        count_lock = threading.Lock()
+
+        def _fake_register(_wc):
+            nonlocal reg_count
+            with count_lock:
+                reg_count += 1
+            return 1
+
+        fake_u32.RegisterClassExW.side_effect = _fake_register
+        barrier = threading.Barrier(4)
+        results: list[bool] = []
+
+        def _worker():
+            barrier.wait()
+            results.append(win_tools._ensure_ev_wndclass(fake_u32, 123))
+
+        with (
+            patch.object(win_tools, "_EV_CLASS_REGISTERED", False),
+            patch.object(win_tools, "_EV_WNDPROC_REF", None),
+        ):
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+            self.assertEqual(results, [True, True, True, True])
+            self.assertEqual(reg_count, 1)
 
 
 if __name__ == "__main__":

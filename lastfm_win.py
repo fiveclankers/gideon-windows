@@ -158,7 +158,7 @@ def resolve_config(
 
     raw_enabled = str(source_env.get("GIDEON_LASTFM_ENABLED", "")).strip().casefold()
     stored_enabled = session_data.get("enabled")
-    if raw_enabled in _FALSY or stored_enabled is False:
+    if raw_enabled in _FALSY or (stored_enabled is False and raw_enabled not in _TRUTHY):
         enabled = False
     else:
         enabled = raw_enabled in _TRUTHY or stored_enabled is True

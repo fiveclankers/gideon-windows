@@ -601,5 +601,32 @@ class TestMultiFilePhoneTransfer(unittest.TestCase):
             m_nectar.assert_not_called()
 
 
+class TestPhoneTransferSensitivePathGuards(unittest.TestCase):
+    def test_refuses_sensitive_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / ".config" / "gideon"
+            cfg_dir.mkdir(parents=True)
+            gemini_keys = cfg_dir / "gemini_keys.txt"
+            gemini_keys.write_text("SECRET", encoding="utf-8")
+            gideon_env = cfg_dir / "gideon.env"
+            gideon_env.write_text("SECRET=1", encoding="utf-8")
+            wa_sess = root / "whatsapp_session"
+            wa_sess.mkdir(parents=True)
+            creds = wa_sess / "creds.json"
+            creds.write_text('{"secret": true}', encoding="utf-8")
+
+            mgr = pt.PhoneTransferManager(staging_dir=root / "staging")
+            with patch.object(win_tools, "nectarlink_do") as m_nl:
+                for p in (gemini_keys, gideon_env, creds):
+                    res_r = pt.resolve_file_for_phone(str(p))
+                    self.assertFalse(res_r["ok"], msg=str(p))
+                    self.assertEqual(res_r["status"], "access_denied")
+                    res_s = mgr.send_file(str(p), background=False)
+                    self.assertFalse(res_s["ok"], msg=str(p))
+                    self.assertEqual(res_s["status"], "access_denied")
+                m_nl.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

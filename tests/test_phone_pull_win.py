@@ -623,5 +623,88 @@ class TestDaemonAndLiveWiring(unittest.TestCase):
         self.assertEqual(warm["reply"], "Moved notes.pdf to the Recycle Bin.")
 
 
+class TestPhonePullSecurityFixes(unittest.TestCase):
+    def test_open_after_blocks_unsafe_extensions_and_allows_pdf_png(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "Downloads"
+            nl_root = root / "Nectarlink"
+            src_dir = nl_root / "MyPhone" / "Download"
+            src_dir.mkdir(parents=True)
+
+            for fname in ("payload.lnk", "setup.exe", "run.bat", "safe.pdf", "shot.png"):
+                (src_dir / fname).write_bytes(b"DATA1234")
+
+            def _make_fake(fname: str):
+                def fake_nectar(action: str, params=None):
+                    if action == "devices.list":
+                        return {"ok": True, "result": {"devices": [{"id": "d1", "name": "MyPhone", "kind": "phone", "online": True}]}}
+                    if action == "storage.list":
+                        p = (params or {}).get("path", "")
+                        if p == "Download":
+                            return {"ok": True, "result": {"entries": [{"folder": False, "modified": 1000, "name": fname, "size": 8}]}}
+                        return {"ok": True, "result": {"entries": []}}
+                    raise AssertionError(action)
+                return fake_nectar
+
+            for bad_name in ("payload.lnk", "setup.exe", "run.bat"):
+                opened: list[str] = []
+                with patch.object(win_tools, "nectarlink_do", side_effect=_make_fake(bad_name)):
+                    res = pp.pull_from_phone(
+                        bad_name,
+                        destination="downloads",
+                        open_after=True,
+                        downloads_dir=downloads,
+                        nectarlink_root=nl_root,
+                        open_fn=opened.append,
+                    )
+                self.assertTrue(res["ok"], msg=bad_name)
+                self.assertFalse(res["opened"], msg=bad_name)
+                self.assertTrue(res.get("open_blocked"), msg=bad_name)
+                self.assertEqual(opened, [], msg=bad_name)
+
+            for good_name in ("safe.pdf", "shot.png"):
+                opened = []
+                with patch.object(win_tools, "nectarlink_do", side_effect=_make_fake(good_name)):
+                    res = pp.pull_from_phone(
+                        good_name,
+                        destination="downloads",
+                        open_after=True,
+                        downloads_dir=downloads,
+                        nectarlink_root=nl_root,
+                        open_fn=opened.append,
+                    )
+                self.assertTrue(res["ok"], msg=good_name)
+                self.assertTrue(res["opened"], msg=good_name)
+                self.assertFalse(res.get("open_blocked", False), msg=good_name)
+                self.assertEqual(len(opened), 1, msg=good_name)
+
+    def test_sanitize_device_name_prevents_path_traversal(self):
+        self.assertNotIn("/", pp.sanitize_device_name("../../evil"))
+        self.assertNotIn("\\", pp.sanitize_device_name(r"..\..\evil"))
+        self.assertNotIn("..", pp.sanitize_device_name("../../evil"))
+        self.assertNotIn(":", pp.sanitize_device_name(r"C:\Windows\System32"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nl_root = root / "Nectarlink"
+            nl_root.mkdir()
+            outside = root / "evil" / "secret.txt"
+            outside.parent.mkdir(parents=True)
+            outside.write_text("SHOULD_NOT_ESCAPE", encoding="utf-8")
+            dest = root / "Downloads" / "secret.txt"
+            item = {"remote_path": "secret.txt", "size_bytes": len("SHOULD_NOT_ESCAPE")}
+            res = pp._pull_storage_file(
+                item,
+                "../../evil",
+                dest,
+                nectarlink_root=nl_root,
+                adb_bin="",
+                cf_retries=1,
+            )
+            self.assertFalse(res["ok"])
+            self.assertFalse(dest.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

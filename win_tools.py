@@ -257,9 +257,22 @@ _WIN32_INITIALIZED = False
 _USER32: Any = None
 _KERNEL32: Any = None
 _EV_CLASS_NAME = "GideonEverythingIpcWindow"
+_EV_LOCK = threading.Lock()
 _EV_CLASS_REGISTERED = False
 _EV_WNDPROC_REF: Any = None
 _EV_PENDING: dict[int, list[tuple[int, bytes]]] = {}
+
+_ALLOWED_BOOKMARK_BROWSERS: dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "brave": "brave",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "ego": "ego",
+    "ego browser": "ego",
+    "ego-lite": "ego",
+    "ego-browser": "ego",
+}
 
 _SHORTCUT_CACHE_TTL_S = 120.0
 _SHORTCUT_CACHE_LOCK = threading.Lock()
@@ -1377,28 +1390,33 @@ def _parse_everything_list2w(data: bytes) -> dict[str, Any]:
     return {"total": int(totitems), "results": results}
 
 
-def _ensure_ev_wndclass(user32: Any, hinst: int) -> None:
+def _ensure_ev_wndclass(user32: Any, hinst: int) -> bool:
     global _EV_CLASS_REGISTERED, _EV_WNDPROC_REF
-    if _EV_CLASS_REGISTERED:
-        return
+    with _EV_LOCK:
+        if _EV_CLASS_REGISTERED:
+            return True
 
-    def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-        if msg == _WM_COPYDATA and lparam:
-            cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
-            if cds.dwData in (_EV_REPLY_LISTW, _EV_REPLY_LIST2W) and cds.lpData and cds.cbData > 0:
-                buf = ctypes.string_at(cds.lpData, cds.cbData)
-                _EV_PENDING.setdefault(int(hwnd), []).append((int(cds.dwData), buf))
-                return 1
-        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        def _wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == _WM_COPYDATA and lparam:
+                cds = ctypes.cast(lparam, ctypes.POINTER(_COPYDATASTRUCT)).contents
+                if cds.dwData in (_EV_REPLY_LISTW, _EV_REPLY_LIST2W) and cds.lpData and cds.cbData > 0:
+                    buf = ctypes.string_at(cds.lpData, cds.cbData)
+                    with _EV_LOCK:
+                        _EV_PENDING.setdefault(int(hwnd), []).append((int(cds.dwData), buf))
+                    return 1
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
-    _EV_WNDPROC_REF = _WNDPROC(_wndproc)
-    wc = _WNDCLASSEXW()
-    wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
-    wc.lpfnWndProc = _EV_WNDPROC_REF
-    wc.hInstance = hinst
-    wc.lpszClassName = _EV_CLASS_NAME
-    if user32.RegisterClassExW(ctypes.byref(wc)):
-        _EV_CLASS_REGISTERED = True
+        wndproc_cb = _WNDPROC(_wndproc)
+        wc = _WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(_WNDCLASSEXW)
+        wc.lpfnWndProc = wndproc_cb
+        wc.hInstance = hinst
+        wc.lpszClassName = _EV_CLASS_NAME
+        if user32.RegisterClassExW(ctypes.byref(wc)):
+            _EV_WNDPROC_REF = wndproc_cb
+            _EV_CLASS_REGISTERED = True
+            return True
+        return False
 
 
 def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified_desc") -> dict[str, Any]:
@@ -1413,7 +1431,8 @@ def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified
             return {"ok": False, "error": "Everything search service is not running.", "results": []}
 
         hinst = kernel32.GetModuleHandleW(None)
-        _ensure_ev_wndclass(user32, hinst)
+        if not _ensure_ev_wndclass(user32, hinst):
+            return {"ok": False, "error": "Could not register Everything IPC reply window class.", "results": []}
         reply_hwnd = user32.CreateWindowExW(
             0, _EV_CLASS_NAME, "GideonEvReply", 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None
         )
@@ -1421,7 +1440,8 @@ def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified
             return {"ok": False, "error": "Could not create Everything IPC reply window.", "results": []}
 
         hwnd_key = int(reply_hwnd)
-        _EV_PENDING[hwnd_key] = []
+        with _EV_LOCK:
+            _EV_PENDING[hwnd_key] = []
         try:
             sort_id = _EV_SORT_MAP.get(sort, 14)
             q_bytes = (q + "\0").encode("utf-16-le")
@@ -1467,16 +1487,21 @@ def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified
 
             msg = wintypes.MSG()
             deadline = time.monotonic() + 1.5
-            while not _EV_PENDING.get(hwnd_key) and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                with _EV_LOCK:
+                    if _EV_PENDING.get(hwnd_key):
+                        break
                 while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_REMOVE):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
-                if _EV_PENDING.get(hwnd_key):
-                    break
+                with _EV_LOCK:
+                    if _EV_PENDING.get(hwnd_key):
+                        break
                 rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
                 user32.MsgWaitForMultipleObjects(0, None, False, min(rem_ms, 50), _QS_ALLINPUT)
 
-            replies = _EV_PENDING.get(hwnd_key, [])
+            with _EV_LOCK:
+                replies = list(_EV_PENDING.get(hwnd_key, []))
             if not replies:
                 return {"ok": False, "error": "Timed out waiting for Everything search reply.", "results": []}
             msg_id, raw_data = replies[-1]
@@ -1490,7 +1515,8 @@ def everything_search(query: str, *, limit: int = 10, sort: str = "date_modified
                 "results": items,
             }
         finally:
-            _EV_PENDING.pop(hwnd_key, None)
+            with _EV_LOCK:
+                _EV_PENDING.pop(hwnd_key, None)
             user32.DestroyWindow(reply_hwnd)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "results": []}
@@ -2132,14 +2158,70 @@ def _atomic_write_json_file(path: Path, payload: Any) -> None:
                 pass
 
 
+def _is_unsafe_app_name(cleaned: str) -> bool:
+    if not cleaned:
+        return True
+    if any(ch in cleaned for ch in ("/", "\\", ":", "\x00")):
+        return True
+    if cleaned.startswith((".", "~")):
+        return True
+    return False
+
+
+def _is_under_search_roots(candidate: Path) -> bool:
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return False
+    for root in _SEARCH_DIRS:
+        try:
+            root_resolved = root.resolve(strict=False)
+            if resolved.is_relative_to(root_resolved):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _validate_bookmark_url(raw_url: str) -> Optional[str]:
+    clean_url = str(raw_url or "").strip()
+    if not clean_url:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean_url):
+        return None
+    parsed = urlparse(clean_url)
+    if not parsed.scheme:
+        if "://" in clean_url or ":" in clean_url.split("/", 1)[0]:
+            return None
+        clean_url = f"https://{clean_url}"
+        parsed = urlparse(clean_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return clean_url
+
+
+def _validate_bookmark_browser(raw_browser: str) -> Optional[str]:
+    browser = " ".join(str(raw_browser or "").split()).strip()
+    if not browser:
+        return ""
+    if any(ch in browser for ch in ("/", "\\", ":", "\x00")):
+        return None
+    b_cf = browser.casefold()
+    if b_cf not in _ALLOWED_BOOKMARK_BROWSERS:
+        return None
+    return browser
+
+
 def _normalize_bookmark_record(raw: Any) -> Optional[dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     name = " ".join(str(raw.get("name") or "").split()).strip()
-    url = str(raw.get("url") or "").strip()
+    url = _validate_bookmark_url(str(raw.get("url") or ""))
     if not name or not url:
         return None
-    browser = " ".join(str(raw.get("browser") or "").split()).strip()
+    browser = _validate_bookmark_browser(str(raw.get("browser") or ""))
+    if browser is None:
+        return None
     ego_space = " ".join(str(raw.get("ego_space") or "").split()).strip()
     raw_aliases = raw.get("aliases") or []
     aliases: list[str] = []
@@ -2197,14 +2279,12 @@ def save_bookmark(
     clean_url = str(url or "").strip()
     if not clean_name:
         raise ValueError("Bookmark name is required.")
+    clean_url = _validate_bookmark_url(url)
     if not clean_url:
-        raise ValueError("Bookmark URL is required.")
-    parsed = urlparse(clean_url)
-    if not parsed.scheme:
-        clean_url = f"https://{clean_url}"
-        parsed = urlparse(clean_url)
-    if parsed.scheme.lower() not in {"http", "https"} and "://" not in clean_url:
-        raise ValueError(f"Unsupported bookmark URL: '{url}'")
+        raise ValueError(f"Unsupported or invalid bookmark URL (only http/https allowed): '{url}'")
+    clean_browser = _validate_bookmark_browser(browser)
+    if clean_browser is None:
+        raise ValueError(f"Unsupported or disallowed bookmark browser: '{browser}'")
 
     rec = _normalize_bookmark_record(
         {
@@ -2212,7 +2292,7 @@ def save_bookmark(
             "url": clean_url,
             "ego_space": ego_space,
             "aliases": list(aliases or []),
-            "browser": browser,
+            "browser": clean_browser,
         }
     )
     if rec is None:
@@ -2590,12 +2670,18 @@ def _open_url_in_ego_space(url: str, ego_space: str, bookmark_name: str = "") ->
 
 
 def open_bookmark(bookmark: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
-    url = str(bookmark.get("url") or "").strip()
-    name = str(bookmark.get("name") or url).strip()
+    raw_url = str(bookmark.get("url") or "").strip()
+    name = str(bookmark.get("name") or raw_url).strip()
     ego_space = str(bookmark.get("ego_space") or "").strip()
-    browser = str(bookmark.get("browser") or "").strip()
-    if not url:
+    raw_browser = str(bookmark.get("browser") or "").strip()
+    if not raw_url:
         return {"ok": False, "error": f"Bookmark '{name}' has no URL."}
+    url = _validate_bookmark_url(raw_url)
+    if not url:
+        return {"ok": False, "error": f"Bookmark '{name}' has a disallowed URL scheme (only http/https allowed)."}
+    browser = _validate_bookmark_browser(raw_browser)
+    if browser is None:
+        return {"ok": False, "error": f"Bookmark '{name}' specifies a disallowed browser '{raw_browser}'."}
 
     if dry_run:
         return {
@@ -2614,16 +2700,18 @@ def open_bookmark(bookmark: dict[str, Any], *, dry_run: bool = False) -> dict[st
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         if browser:
-            b_cf = browser.casefold()
-            if "ego" in b_cf:
+            alias_target = _ALLOWED_BOOKMARK_BROWSERS[browser.casefold()]
+            if alias_target == "ego":
                 ego_exe = _find_ego_exe()
                 if ego_exe:
                     subprocess.Popen([ego_exe, url], creationflags=creationflags)
                     return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
-            b_exe = shutil.which(browser)
-            if b_exe:
-                subprocess.Popen([b_exe, url], creationflags=creationflags)
-                return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+            else:
+                b_exe = shutil.which(alias_target)
+                if b_exe:
+                    subprocess.Popen([b_exe, url], creationflags=creationflags)
+                    return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
+            return {"ok": False, "error": f"Configured browser '{browser}' is not available."}
 
         ego_exe = _find_ego_exe()
         if ego_exe:
@@ -2632,19 +2720,20 @@ def open_bookmark(bookmark: dict[str, Any], *, dry_run: bool = False) -> dict[st
 
         os.startfile(url)
         return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
-    except OSError:
-        try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            subprocess.Popen(["cmd", "/c", "start", "", url], creationflags=creationflags)
-            return {"ok": True, "source": "bookmark", "label": name, "target": url, "launched": True, "silent": True}
-        except Exception as exc:
-            return {"ok": False, "error": f"Failed to open bookmark '{name}': {exc}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to open bookmark '{name}': {exc}"}
 
 
 def resolve_app(query: str) -> dict[str, Any]:
     cleaned = _clean_launch_query(query)
     if not cleaned:
         return {"ok": False, "error": "Empty launch target"}
+    if _is_unsafe_app_name(cleaned):
+        return {
+            "ok": False,
+            "error": f"Refused unsafe application path '{cleaned}'. Use an allowlisted app name.",
+            "query": cleaned,
+        }
 
     key = cleaned.casefold()
     if key in APP_MAP:
@@ -2655,7 +2744,7 @@ def resolve_app(query: str) -> dict[str, Any]:
         return {"ok": True, "label": cleaned, "target": exe, "source": "path"}
 
     shortcut = _search_shortcuts(cleaned)
-    if shortcut is not None:
+    if shortcut is not None and shortcut.suffix.casefold() == ".lnk" and _is_under_search_roots(shortcut):
         return {"ok": True, "label": shortcut.stem, "target": str(shortcut), "source": "shortcut"}
 
     # Alias partial lookup in APP_MAP
@@ -2670,6 +2759,12 @@ def launch_app(query: str, *, dry_run: bool = False) -> dict[str, Any]:
     cleaned = _clean_launch_query(query)
     if not cleaned:
         return {"ok": False, "error": "Empty launch target"}
+    if _is_unsafe_app_name(cleaned):
+        return {
+            "ok": False,
+            "error": f"Refused unsafe application path '{cleaned}'. Use an allowlisted app name.",
+            "query": cleaned,
+        }
 
     # 1. Workspace / URL Bookmarks (focus open matching tab/window first, else open URL / ego_space)
     bm = resolve_bookmark(cleaned)
@@ -2723,13 +2818,8 @@ def launch_app(query: str, *, dry_run: bool = False) -> dict[str, Any]:
     try:
         os.startfile(target)
         return {**resolved, "launched": True, "silent": True}
-    except OSError:
-        try:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            subprocess.Popen(["cmd", "/c", "start", "", target], creationflags=creationflags)
-            return {**resolved, "launched": True, "silent": True}
-        except Exception as exc:
-            return {"ok": False, "error": f"Failed to launch {resolved['label']}: {exc}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to launch {resolved['label']}: {exc}"}
 
 
 # ---------------------------------------------------------------------------

@@ -168,8 +168,8 @@ def send_pipe_command(
                 f"GIDEON daemon is not running (pipe {target_pipe} unavailable)."
             )
         if err == _ERROR_PIPE_BUSY:
-            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
-            if remaining_ms <= 0 or not k32.WaitNamedPipeW(target_pipe, min(500, remaining_ms)):
+            remaining_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
+            if remaining_ms <= 0 or not k32.WaitNamedPipeW(target_pipe, max(1, min(500, remaining_ms))):
                 raise PipeClientError(f"GIDEON command pipe {target_pipe} is busy.")
             continue
         raise PipeClientError(f"Failed to open pipe {target_pipe} (WinError {err}).")

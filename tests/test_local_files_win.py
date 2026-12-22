@@ -676,5 +676,40 @@ class TestPdfWalkthroughAndPinnedReferences(unittest.TestCase):
                 self.assertEqual(Path(second["path"]), p2.resolve())
 
 
+class TestSensitivePathGuards(unittest.TestCase):
+    def test_refuses_sensitive_files_and_everything_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / ".config" / "gideon"
+            cfg_dir.mkdir(parents=True)
+            gemini_keys = cfg_dir / "gemini_keys.txt"
+            gemini_keys.write_text("AIzaSySECRETKEY1234567890", encoding="utf-8")
+            gideon_env = cfg_dir / "gideon.env"
+            gideon_env.write_text("GROQ_API_KEY=gsk_secret", encoding="utf-8")
+            wa_sess = root / "AppData" / "Local" / "gideon-win" / "whatsapp_session"
+            wa_sess.mkdir(parents=True)
+            creds = wa_sess / "creds.json"
+            creds.write_text('{"registered": true}', encoding="utf-8")
+
+            for secret_path in (gemini_keys, gideon_env, creds):
+                self.assertTrue(lf.is_denied_sensitive_path(secret_path), msg=str(secret_path))
+                r_read = lf.read_local_document_text(str(secret_path))
+                self.assertFalse(r_read["ok"], msg=str(secret_path))
+                self.assertEqual(r_read["status"], "access_denied")
+                r_open = lf.open_local_file(str(secret_path), action="open")
+                self.assertFalse(r_open["ok"], msg=str(secret_path))
+                self.assertTrue(r_open.get("blocked"))
+
+            # Everything fallback must also drop sensitive results
+            with patch.object(
+                win_tools,
+                "everything_search",
+                return_value={"ok": True, "results": [{"path": str(gemini_keys)}, {"path": str(creds)}]},
+            ):
+                found = lf.find_local_files("gemini_keys", use_everything=True)
+                self.assertFalse(found["ok"])
+                self.assertEqual(found["results"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

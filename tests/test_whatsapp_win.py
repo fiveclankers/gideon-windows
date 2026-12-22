@@ -1907,5 +1907,166 @@ class TestWave2HardeningRegressions(unittest.TestCase):
             self.assertIn("--verify", calls[0])
 
 
+class TestWhatsAppSecurityFixes(unittest.TestCase):
+    def test_trusted_string_false_and_phone_change_resets_trust(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            contacts_file = Path(tmp) / "whatsapp_contacts.json"
+            contacts_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "contacts": [
+                            {"name": "Bob", "phone": "+15551112222", "trusted": "false"},
+                            {"name": "Carol", "phone": "+15553334444", "trusted": "no"},
+                            {"name": "Dan", "phone": "+15555556666", "trusted": "0"},
+                            {"name": "Eve", "phone": "+15557778888", "trusted": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = {c["name"]: c["trusted"] for c in wa.load_contacts(contacts_file)}
+            self.assertFalse(loaded["Bob"])
+            self.assertFalse(loaded["Carol"])
+            self.assertFalse(loaded["Dan"])
+            self.assertTrue(loaded["Eve"])
+
+            # Changing phone number resets trusted=True to False when trusted is omitted
+            updated = wa.save_contact("Eve", "+15559990000", path=contacts_file)
+            self.assertFalse(updated["trusted"])
+
+    def test_refuses_sensitive_paths_on_resolve_and_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess_dir = root / "whatsapp_session"
+            sess_dir.mkdir()
+            creds = sess_dir / "creds.json"
+            creds.write_text(
+                json.dumps({"registered": True, "me": {"id": "919990609333:2@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            cfg_dir = root / ".config" / "gideon"
+            cfg_dir.mkdir(parents=True)
+            gemini_keys = cfg_dir / "gemini_keys.txt"
+            gemini_keys.write_text("SECRET_KEY", encoding="utf-8")
+            gideon_env = cfg_dir / "gideon.env"
+            gideon_env.write_text("API_KEY=123", encoding="utf-8")
+
+            contacts_file = root / "contacts.json"
+            wa.save_contact("Dad", "+15551234567", trusted=True, path=contacts_file)
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                calls.append(list(cmd))
+                return 0, json.dumps({"ok": True, "status": "sent"}), ""
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_file,
+                runner=fake_runner,
+            )
+            for p in (creds, gemini_keys, gideon_env):
+                r_send = mgr.send_document("Dad", str(p))
+                self.assertFalse(r_send["ok"], msg=str(p))
+                self.assertEqual(r_send["status"], "access_denied")
+                r_exec = mgr._execute_send_items(
+                    contact_name="Dad",
+                    masked_phone="***4567",
+                    jid="15551234567@s.whatsapp.net",
+                    items=[{"filepath": str(p), "filename": p.name, "size_bytes": p.stat().st_size}],
+                    caption="",
+                )
+                self.assertFalse(r_exec["ok"], msg=str(p))
+                self.assertEqual(r_exec["status"], "access_denied")
+            self.assertEqual(calls, [])
+
+    def test_same_turn_confirm_send_blocked_and_next_turn_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess_dir = root / "sess"
+            sess_dir.mkdir()
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "919990609333:2@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            contacts_file = root / "contacts.json"
+            wa.save_contact("Uncle", "+15551234567", trusted=False, path=contacts_file)
+            pdf = root / "report.pdf"
+            pdf.write_bytes(b"%PDF-1.4\nreport\n")
+            seen_timeouts: list[float] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                seen_timeouts.append(timeout_s)
+                return 0, json.dumps({"ok": True, "status": "sent", "message_id": "M1"}), ""
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_file,
+                runner=fake_runner,
+            )
+            prep = mgr.prepare_send("Uncle", str(pdf), turn_id="t1")
+            self.assertEqual(prep["status"], "needs_confirmation")
+
+            blocked = mgr.confirm_send(prep["confirm_id"], turn_id="t1")
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["status"], "same_turn_confirm_blocked")
+
+            sent = mgr.confirm_send(prep["confirm_id"], turn_id="t2")
+            self.assertTrue(sent["ok"])
+            self.assertEqual(sent["status"], "sent")
+            # Python timeout includes +10s headroom over DEFAULT_SEND_TIMEOUT_S
+            self.assertGreaterEqual(seen_timeouts[0], wa.DEFAULT_SEND_TIMEOUT_S + 10.0)
+
+    def test_pull_doc_open_after_blocks_unsafe_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess_dir = root / "sess"
+            sess_dir.mkdir()
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "919990609333:2@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            dl_dir = root / "Downloads"
+            dl_dir.mkdir()
+
+            def _make_mgr(fname: str):
+                target = dl_dir / fname
+                target.write_bytes(b"PAYLOAD")
+
+                def fake_runner(cmd, *, timeout_s, cwd=None):
+                    return 0, json.dumps({"ok": True, "status": "pulled", "path": str(target), "filename": fname}), ""
+
+                return wa.WhatsAppSendManager(node_exe="node", session_dir=sess_dir, runner=fake_runner)
+
+            for bad_name in ("invoice.pdf.exe", "resume.lnk", "run.bat"):
+                opened: list[str] = []
+                res = _make_mgr(bad_name).pull_doc(
+                    query=bad_name,
+                    destination="downloads",
+                    open_after=True,
+                    downloads_dir=dl_dir,
+                    open_fn=opened.append,
+                )
+                self.assertTrue(res["ok"], msg=bad_name)
+                self.assertFalse(res["opened"], msg=bad_name)
+                self.assertTrue(res.get("open_blocked"), msg=bad_name)
+                self.assertEqual(opened, [], msg=bad_name)
+
+            opened = []
+            res_ok = _make_mgr("clean.pdf").pull_doc(
+                query="clean.pdf",
+                destination="downloads",
+                open_after=True,
+                downloads_dir=dl_dir,
+                open_fn=opened.append,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["opened"])
+            self.assertFalse(res_ok.get("open_blocked", False))
+            self.assertEqual(len(opened), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

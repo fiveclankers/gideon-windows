@@ -358,6 +358,11 @@ class TestIndividualProbesAndCli(unittest.TestCase):
     def test_cli_json_and_no_color_and_quick_schema(self):
         fake_keys = ("AIzaSyCLISECRET1234567890XYZ",)
         with (
+            patch.dict(
+                os.environ,
+                {"GROQ_API_KEY": "gsk_fake_quick_probe", "FISH_API_KEY": "fish_fake_quick_probe"},
+                clear=False,
+            ),
             patch.object(doctor_win, "load_env_file", return_value=None),
             patch.object(doctor_win, "_get_gemini_keys", return_value=fake_keys),
             patch.object(
@@ -424,6 +429,42 @@ class TestIndividualProbesAndCli(unittest.TestCase):
                 doctor_win._gemini_models_to_probe(),
                 ["gemini-4-hydrogen", "gemini-2.5-flash"],
             )
+
+    def test_json_output_redacts_secrets_in_detail_and_meta(self):
+        fake_openai = "sk-proj-TestOpenAISecretKey9876543210"
+        fake_cleanup = "cleanup_secret_token_abcdef"
+        fake_report = {
+            "ok": True,
+            "quick": True,
+            "elapsed_ms": 10.0,
+            "summary": {"total": 1, "healthy": 1, "degraded": 0, "failed": 0, "skipped": 0},
+            "checks": [
+                doctor_win.CheckResult(
+                    id="codex_engine",
+                    group="Codex Engine",
+                    target="codex",
+                    status=doctor_win.STATUS_OK,
+                    latency_ms=5.0,
+                    detail=f"logged in with {fake_openai} and {fake_cleanup}",
+                    meta={"version": f"codex 1.0 ({fake_openai})", "nested": [f"Bearer {fake_cleanup}"]},
+                ).to_dict()
+            ],
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {"OPENAI_API_KEY": fake_openai, "GIDEON_DICTATION_CLEANUP_API_KEY": fake_cleanup},
+                clear=False,
+            ),
+            patch.object(doctor_win, "run_doctor", return_value=fake_report),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = doctor_win.main(["--quick", "--json"])
+            self.assertEqual(rc, 0)
+            out_txt = buf.getvalue()
+            self.assertNotIn(fake_openai, out_txt)
+            self.assertNotIn(fake_cleanup, out_txt)
 
 
 if __name__ == "__main__":

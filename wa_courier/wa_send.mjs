@@ -1690,8 +1690,18 @@ function saveDownloadedMedia(buf, destDir, selected) {
     : 'document.bin';
   const finalPath = uniqueDestPath(destDir, selected.fileName || defaultName);
   const tmpPath = path.join(destDir, `.${path.basename(finalPath)}.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpPath, buf);
-  fs.renameSync(tmpPath, finalPath);
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, finalPath);
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  }
   const stat = fs.statSync(finalPath);
   if (stat.size <= 0) {
     throw new Error('Saved WhatsApp attachment failed non-zero verification.');

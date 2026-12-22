@@ -588,8 +588,8 @@ while ($true) {
         '5' { Start-GideonVerbose }
         '6' { Show-Logs; Read-Host 'Press Enter to continue' | Out-Null }
         '7' { Install-StartupTask; Start-Sleep -Seconds 1 }
-        '0' { break }
-        'q' { break }
+        '0' { exit 0 }
+        'q' { exit 0 }
         default { Write-Host 'Invalid choice.' -ForegroundColor Red; Start-Sleep -Milliseconds 600 }
     }
 }

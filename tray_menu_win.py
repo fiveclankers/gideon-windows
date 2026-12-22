@@ -1263,7 +1263,7 @@ def run_quick_health_summary(
     elapsed_ms = float(report.get("elapsed_ms") or 0.0) if isinstance(report, Mapping) else 0.0
 
     counts = {
-        "ok": int(summary.get("ok", 0) or 0),
+        "ok": int(summary.get("ok", summary.get("healthy", 0)) or 0),
         "slow": int(summary.get("slow", 0) or 0),
         "rate_limited": int(summary.get("rate_limited", 0) or 0),
         "warn": int(summary.get("warn", 0) or 0),

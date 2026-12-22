@@ -148,6 +148,8 @@ def _is_in_captures_dir(path: Path) -> bool:
 
 
 def _is_ignored_search_path(path: Path) -> bool:
+    if local_files_win.is_denied_sensitive_path(path):
+        return True
     parts_cf = [p.casefold() for p in path.parts]
     if "nectarlink" in parts_cf:
         return True
@@ -334,6 +336,14 @@ def resolve_file_for_phone(
     # 2. Explicit filesystem path
     if kind_norm == "path" or _looks_like_explicit_path(q_raw):
         explicit = Path(q_raw).expanduser()
+        extra_roots = [
+            p
+            for p in (downloads_dir, *(screenshot_dirs or ()))
+            if p is not None
+        ]
+        allowed, deny_err = local_files_win.is_allowed_user_file_path(explicit, extra_roots=extra_roots)
+        if not allowed:
+            return {"ok": False, "status": "access_denied", "error": deny_err}
         if explicit.exists():
             ok, err = validate_transfer_file(explicit)
             if not ok:
@@ -702,6 +712,20 @@ class PhoneTransferManager:
             return out
 
         src_path = Path(str(resolved["path"]))
+        extra_roots = [
+            p
+            for p in (downloads_dir, *(screenshot_dirs or ()))
+            if p is not None
+        ]
+        allowed, deny_err = local_files_win.is_allowed_user_file_path(src_path, extra_roots=extra_roots)
+        if not allowed:
+            return {
+                "ok": False,
+                "status": "access_denied",
+                "filename": src_path.name,
+                "path": str(src_path),
+                "error": deny_err,
+            }
         canonical_path = _norm_path_key(src_path)
 
         dev = resolve_nectarlink_phone(device=device)

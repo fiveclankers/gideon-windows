@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Optional
@@ -137,6 +138,14 @@ _BLOCKED_EXECUTABLE_EXTS = frozenset(
         ".cpl",
         ".dll",
         ".sys",
+        ".url",
+        ".scf",
+        ".application",
+        ".appref-ms",
+        ".jar",
+        ".msc",
+        ".chm",
+        ".msixbundle",
     }
 )
 
@@ -612,7 +621,131 @@ def resolve_known_folder(
     return None
 
 
+_DENIED_SENSITIVE_FILENAMES = frozenset(
+    {
+        "creds.json",
+        "auth.json",
+        "gemini_keys.txt",
+        "gideon.env",
+        "id_rsa",
+        "id_ed25519",
+        ".env",
+    }
+)
+
+_DENIED_HOME_SUBDIRS = (
+    (".config", "gideon"),
+    (".ssh",),
+    (".aws",),
+    (".gnupg",),
+    (".codex",),
+    (".kube",),
+)
+
+
+def is_denied_sensitive_path(path: Path | str) -> bool:
+    """Return True if *path* targets a hard-denied secret, credential, or app-state file/dir."""
+    try:
+        resolved = Path(path).expanduser().resolve(strict=False)
+    except Exception:
+        return True
+
+    name_cf = resolved.name.casefold()
+    if name_cf in _DENIED_SENSITIVE_FILENAMES:
+        return True
+
+    # Deny %LOCALAPPDATA%\gideon-win EXCEPT win_tools.CAPTURES_DIR
+    local_app_raw = os.environ.get("LOCALAPPDATA", "").strip()
+    local_app = Path(local_app_raw).expanduser() if local_app_raw else (Path.home() / "AppData" / "Local")
+    try:
+        gideon_state_root = (local_app / "gideon-win").resolve(strict=False)
+        captures_root = Path(win_tools.CAPTURES_DIR).expanduser().resolve(strict=False)
+        if resolved.is_relative_to(gideon_state_root) and not resolved.is_relative_to(captures_root):
+            return True
+    except (OSError, ValueError):
+        pass
+
+    # Also deny GIDEON_WA_SESSION_DIR override if set
+    wa_sess_env = os.environ.get("GIDEON_WA_SESSION_DIR", "").strip()
+    if wa_sess_env:
+        try:
+            wa_sess_root = Path(wa_sess_env).expanduser().resolve(strict=False)
+            if resolved.is_relative_to(wa_sess_root):
+                return True
+        except (OSError, ValueError):
+            pass
+
+    # Deny sensitive dirs under home (~/.config/gideon, ~/.ssh, ~/.aws, ~/.gnupg, ~/.codex, ~/.kube)
+    home = Path.home()
+    for parts in _DENIED_HOME_SUBDIRS:
+        try:
+            denied_root = home.joinpath(*parts).resolve(strict=False)
+            if resolved.is_relative_to(denied_root):
+                return True
+        except (OSError, ValueError):
+            continue
+
+    # Defense-in-depth: also deny path segments matching whatsapp_session or .config/gideon
+    parts_cf = [p.casefold() for p in resolved.parts]
+    if "whatsapp_session" in parts_cf:
+        return True
+    for idx in range(len(parts_cf) - 1):
+        if parts_cf[idx] == ".config" and parts_cf[idx + 1] == "gideon":
+            return True
+
+    return False
+
+
+def is_allowed_user_file_path(
+    path: Path | str,
+    *,
+    extra_roots: Optional[list[Path]] = None,
+) -> tuple[bool, str]:
+    """Check canonical containment against allowed user roots and hard-deny sensitive files."""
+    try:
+        resolved = Path(path).expanduser().resolve(strict=False)
+    except Exception:
+        return False, "Invalid file path."
+
+    if is_denied_sensitive_path(resolved):
+        return False, f"Access denied to protected or sensitive file '{resolved.name}'."
+
+    allowed_roots: list[Path] = []
+    for folder_name in ("downloads", "desktop", "documents", "pictures"):
+        try:
+            allowed_roots.append(get_known_folder(folder_name).resolve(strict=False))
+        except Exception:
+            continue
+    try:
+        allowed_roots.append(Path(win_tools.CAPTURES_DIR).expanduser().resolve(strict=False))
+    except Exception:
+        pass
+    try:
+        allowed_roots.append(Path(tempfile.gettempdir()).resolve(strict=False))
+    except Exception:
+        pass
+    if extra_roots:
+        for root in extra_roots:
+            if root is None:
+                continue
+            try:
+                allowed_roots.append(Path(root).expanduser().resolve(strict=False))
+            except Exception:
+                continue
+
+    for root in allowed_roots:
+        try:
+            if resolved.is_relative_to(root):
+                return True, ""
+        except (OSError, ValueError):
+            continue
+
+    return False, f"Access denied: '{resolved.name}' is outside allowed user folders."
+
+
 def _is_ignored_search_path(path: Path) -> bool:
+    if is_denied_sensitive_path(path):
+        return True
     parts_cf = [p.casefold() for p in path.parts]
     if "nectarlink" in parts_cf or "transfer_staging" in parts_cf:
         return True
@@ -2198,13 +2331,22 @@ def find_local_files(
                 p = Path(raw_p)
                 if _is_ignored_search_path(p):
                     continue
+                ev_allowed, _ = is_allowed_user_file_path(
+                    p,
+                    extra_roots=[d for d, _ in scoped_dirs],
+                )
+                if not ev_allowed:
+                    continue
                 if parsed["allowed_exts"] is not None and p.suffix.lower() not in parsed["allowed_exts"]:
                     continue
                 ok, _ = validate_local_file(p)
                 if not ok:
                     continue
-                in_dl = _is_in_dir(p, dl_dir)
-                meta = _file_record_dict(p, in_downloads=in_dl)
+                try:
+                    in_dl = _is_in_dir(p, dl_dir)
+                    meta = _file_record_dict(p, in_downloads=in_dl)
+                except OSError:
+                    continue
                 if parsed["date_filter"] is not None:
                     start_ts, end_ts = _local_day_bounds(parsed["date_filter"])
                     rec_ts = float(meta["recency_ts"])
@@ -2323,6 +2465,14 @@ def resolve_local_file(
     # 2. Explicit filesystem path
     if _looks_like_explicit_path(q_raw):
         explicit = Path(q_raw).expanduser()
+        extra_roots = [
+            p
+            for p in (downloads_dir, desktop_dir, documents_dir, pictures_dir, *(screenshot_dirs or ()))
+            if p is not None
+        ]
+        allowed, deny_err = is_allowed_user_file_path(explicit, extra_roots=extra_roots)
+        if not allowed:
+            return {"ok": False, "status": "access_denied", "error": deny_err}
         if not explicit.exists():
             return {"ok": False, "status": "not_found", "error": f"File not found at '{q_raw}'."}
         ok, err = validate_local_file(explicit)
@@ -2492,15 +2642,33 @@ def open_local_file(
         ctx=context,
     )
     if not resolved.get("ok"):
-        return {
+        out_fail: dict[str, Any] = {
             "ok": False,
             "action": "reveal_file" if act == "reveal" else "open_file",
             "status": resolved.get("status", "not_found"),
             "error": resolved.get("error") or f"Could not find '{target_query}'.",
             **({"candidates": resolved["candidates"]} if resolved.get("candidates") else {}),
         }
+        if resolved.get("status") == "access_denied":
+            out_fail["blocked"] = True
+        return out_fail
 
     target_path = Path(str(resolved["path"]))
+    extra_roots = [
+        p
+        for p in (downloads_dir, desktop_dir, documents_dir, pictures_dir, *(screenshot_dirs or ()))
+        if p is not None
+    ]
+    allowed, deny_err = is_allowed_user_file_path(target_path, extra_roots=extra_roots)
+    if not allowed:
+        return {
+            "ok": False,
+            "action": "reveal_file" if act == "reveal" else "open_file",
+            "blocked": True,
+            "path": str(target_path),
+            "filename": target_path.name,
+            "error": deny_err,
+        }
     ok, err = validate_local_file(target_path)
     if not ok:
         return {
@@ -2649,6 +2817,15 @@ def read_local_document_text(
         return dict(resolved)
 
     path = Path(str(resolved["path"]))
+    allowed, deny_err = is_allowed_user_file_path(path)
+    if not allowed:
+        return {
+            "ok": False,
+            "status": "access_denied",
+            "path": str(path),
+            "filename": path.name,
+            "error": deny_err,
+        }
     ext = path.suffix.lower()
     size_bytes = int(resolved.get("size_bytes") or path.stat().st_size)
 

@@ -312,6 +312,16 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
                 pass
 
 
+def _parse_strict_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "1"}
+    return False
+
+
 def _normalize_contact_record(raw: Any) -> Optional[dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
@@ -343,7 +353,7 @@ def _normalize_contact_record(raw: Any) -> Optional[dict[str, Any]]:
         "phone": norm_phone,
         "jid": jid,
         "aliases": aliases,
-        "trusted": bool(raw.get("trusted", False)),
+        "trusted": _parse_strict_bool(raw.get("trusted", False)),
     }
 
 
@@ -411,9 +421,11 @@ def save_contact(
 
     # Reject collisions against other existing contacts' names or aliases
     existing_trusted = False
+    existing_jid: Optional[str] = None
     for existing in contacts:
         if _clean_query_key(existing["name"]) == name_key:
-            existing_trusted = bool(existing.get("trusted", False))
+            existing_trusted = _parse_strict_bool(existing.get("trusted", False))
+            existing_jid = existing.get("jid")
             continue
         existing_keys = {_clean_query_key(existing["name"])}
         existing_keys.update(_clean_query_key(a) for a in existing.get("aliases") or [])
@@ -423,7 +435,10 @@ def save_contact(
                 f"Name or alias conflicts with existing contact '{existing['name']}'."
             )
 
-    effective_trusted = existing_trusted if trusted is None else bool(trusted)
+    if trusted is None:
+        effective_trusted = existing_trusted if existing_jid == jid else False
+    else:
+        effective_trusted = _parse_strict_bool(trusted)
     record = {
         "name": clean_name,
         "phone": norm_phone,
@@ -772,10 +787,26 @@ class WhatsAppSendManager:
         if record.get("volatile_capture") and record.get("filepath"):
             phone_transfer_win.unprotect_capture_path(record["filepath"])
 
+    def _prune_expired_pending_locked(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        expired_sends = [cid for cid, rec in self._pending.items() if ts > rec["expires_at"]]
+        for cid in expired_sends:
+            rec = self._pending.pop(cid, None)
+            if self._latest_confirm_id == cid:
+                self._latest_confirm_id = None
+            if rec is not None:
+                self._release_volatile(rec)
+        expired_deletes = [cid for cid, rec in self._pending_deletes.items() if ts > rec["expires_at"]]
+        for cid in expired_deletes:
+            self._pending_deletes.pop(cid, None)
+            if self._latest_delete_confirm_id == cid:
+                self._latest_delete_confirm_id = None
+
     def get_pending_confirmation(self) -> Optional[dict[str, Any]]:
         """Inspect the latest active unexpired pending confirmation without consuming it."""
         now = time.monotonic()
         with self._lock:
+            self._prune_expired_pending_locked(now)
             cid = self._latest_confirm_id
             if not cid:
                 return None
@@ -885,6 +916,12 @@ class WhatsAppSendManager:
 
         items: list[dict[str, Any]] = []
         seen_paths: set[str] = set()
+        extra_roots = [
+            p
+            for p in (downloads_dir, *(screenshot_dirs or ()))
+            if p is not None
+        ]
+        completed = False
         try:
             for q_raw in raw_queries:
                 fq_norm = " ".join(q_raw.strip().lower().split())
@@ -925,6 +962,11 @@ class WhatsAppSendManager:
 
                 filepath = str(resolved["path"])
                 file_path_obj = Path(filepath)
+                allowed, deny_err = local_files_win.is_allowed_user_file_path(
+                    file_path_obj, extra_roots=extra_roots
+                )
+                if not allowed:
+                    return [], {"ok": False, "status": "access_denied", "error": deny_err}
                 ok, err = phone_transfer_win.validate_transfer_file(file_path_obj)
                 if not ok:
                     return [], {"ok": False, "status": "invalid_file", "error": err}
@@ -957,19 +999,21 @@ class WhatsAppSendManager:
                         "volatile_capture": volatile_capture,
                     }
                 )
-        except Exception:
-            self._release_volatile({"files": items})
-            raise
-
-        if not items:
-            return [], {"ok": False, "status": "invalid_file", "error": "No valid files specified."}
-        return items, None
+            if not items:
+                return [], {"ok": False, "status": "invalid_file", "error": "No valid files specified."}
+            completed = True
+            return items, None
+        finally:
+            if not completed and items:
+                self._release_volatile({"files": items})
 
     def _create_pending_confirmation(
         self,
         contact: dict[str, Any],
         items: list[dict[str, Any]],
         clean_caption: str,
+        *,
+        turn_id: Any = None,
     ) -> dict[str, Any]:
         confirm_id = f"wa_{uuid.uuid4().hex[:10]}"
         now = time.monotonic()
@@ -988,11 +1032,13 @@ class WhatsAppSendManager:
             "jid": contact["jid"],
             "caption": clean_caption,
             "volatile_capture": any(bool(it.get("volatile_capture")) for it in items),
+            "turn_id": str(turn_id) if turn_id is not None else None,
             "created_ts": now,
             "expires_at": now + self._confirm_ttl_s,
         }
 
         with self._lock:
+            self._prune_expired_pending_locked(now)
             self._pending[confirm_id] = record
             self._latest_confirm_id = confirm_id
 
@@ -1056,7 +1102,18 @@ class WhatsAppSendManager:
     ) -> dict[str, Any]:
         try:
             for it in items:
-                ok, err = phone_transfer_win.validate_transfer_file(Path(it["filepath"]))
+                item_path = Path(it["filepath"])
+                allowed, deny_err = local_files_win.is_allowed_user_file_path(item_path)
+                if not allowed:
+                    out_deny: dict[str, Any] = {
+                        "ok": False,
+                        "status": "access_denied",
+                        "error": deny_err,
+                    }
+                    if confirm_id:
+                        out_deny["confirm_id"] = confirm_id
+                    return out_deny
+                ok, err = phone_transfer_win.validate_transfer_file(item_path)
                 if not ok:
                     out: dict[str, Any] = {
                         "ok": False,
@@ -1073,7 +1130,8 @@ class WhatsAppSendManager:
             if caption:
                 args.extend(["--caption", caption])
 
-            timeout_s = self._send_timeout_s + 15.0 * max(0, len(items) - 1)
+            # Keep Python timeout strictly above Node's internal deadline (+10s headroom)
+            timeout_s = self._send_timeout_s + 15.0 * max(0, len(items) - 1) + 10.0
             courier_res = self._run_serialized_courier(args, timeout_s=timeout_s)
             batch_id = f"batch_{uuid.uuid4().hex[:8]}"
 
@@ -1276,6 +1334,7 @@ class WhatsAppSendManager:
         file_kind: str = "auto",
         screenshot_dirs: Optional[list[Path]] = None,
         downloads_dir: Optional[Path] = None,
+        turn_id: Any = None,
     ) -> dict[str, Any]:
         """Validate allowlist, link state, and file(s), returning a confirmation prompt without sending."""
         contact, err = self._validate_send_preconditions(recipient_query)
@@ -1295,7 +1354,7 @@ class WhatsAppSendManager:
             return file_err
 
         clean_caption = str(caption or "").strip()
-        return self._create_pending_confirmation(contact, items, clean_caption)
+        return self._create_pending_confirmation(contact, items, clean_caption, turn_id=turn_id)
 
     def send_document(
         self,
@@ -1308,6 +1367,7 @@ class WhatsAppSendManager:
         screenshot_dirs: Optional[list[Path]] = None,
         downloads_dir: Optional[Path] = None,
         auto_send_trusted: bool = True,
+        turn_id: Any = None,
     ) -> dict[str, Any]:
         """Send one or more documents: fires immediately for trusted contacts, or prepares confirmation."""
         contact, err = self._validate_send_preconditions(recipient_query)
@@ -1391,7 +1451,7 @@ class WhatsAppSendManager:
                     self._recent_trusted_sends[idem_key] = (time.monotonic(), dict(res))
             return res
 
-        return self._create_pending_confirmation(contact, items, clean_caption)
+        return self._create_pending_confirmation(contact, items, clean_caption, turn_id=turn_id)
 
     def send_documents(
         self,
@@ -1403,6 +1463,7 @@ class WhatsAppSendManager:
         screenshot_dirs: Optional[list[Path]] = None,
         downloads_dir: Optional[Path] = None,
         auto_send_trusted: bool = True,
+        turn_id: Any = None,
     ) -> dict[str, Any]:
         """Batch-send multiple documents in one WhatsApp connection (trusted) or prepare confirmation."""
         return self.send_document(
@@ -1413,9 +1474,15 @@ class WhatsAppSendManager:
             screenshot_dirs=screenshot_dirs,
             downloads_dir=downloads_dir,
             auto_send_trusted=auto_send_trusted,
+            turn_id=turn_id,
         )
 
-    def confirm_send(self, confirm_id: Optional[str] = None) -> dict[str, Any]:
+    def confirm_send(
+        self,
+        confirm_id: Optional[str] = None,
+        *,
+        turn_id: Any = None,
+    ) -> dict[str, Any]:
         """Consume a valid unexpired confirmation and execute the one-shot WhatsApp send."""
         if not is_whatsapp_enabled():
             return {
@@ -1426,7 +1493,18 @@ class WhatsAppSendManager:
 
         now = time.monotonic()
         with self._lock:
-            target_id = confirm_id or self._latest_confirm_id
+            target_id = confirm_id
+            if not target_id:
+                # Prune expired entries first (leaving target_id intact if it was already expired)
+                active_ids = [cid for cid, rec in self._pending.items() if now <= rec["expires_at"]]
+                if len(active_ids) > 1:
+                    return {
+                        "ok": False,
+                        "status": "ambiguous_pending",
+                        "error": "Multiple pending WhatsApp sends exist; please specify confirm_id explicitly.",
+                    }
+                self._prune_expired_pending_locked(now)
+                target_id = self._latest_confirm_id or (active_ids[0] if len(active_ids) == 1 else None)
             if not target_id:
                 return {
                     "ok": False,
@@ -1447,9 +1525,7 @@ class WhatsAppSendManager:
                     "confirm_id": target_id,
                     "error": "That WhatsApp send was cancelled.",
                 }
-            record = self._pending.pop(target_id, None)
-            if self._latest_confirm_id == target_id:
-                self._latest_confirm_id = None
+            record = self._pending.get(target_id)
             if record is None:
                 return {
                     "ok": False,
@@ -1458,6 +1534,9 @@ class WhatsAppSendManager:
                     "error": f"No pending WhatsApp send found for '{target_id}'.",
                 }
             if now > record["expires_at"]:
+                self._pending.pop(target_id, None)
+                if self._latest_confirm_id == target_id:
+                    self._latest_confirm_id = None
                 self._release_volatile(record)
                 return {
                     "ok": False,
@@ -1465,7 +1544,20 @@ class WhatsAppSendManager:
                     "confirm_id": target_id,
                     "error": "That WhatsApp confirmation expired. Please request the send again.",
                 }
+            pending_turn = record.get("turn_id")
+            if turn_id is not None and pending_turn is not None and str(turn_id) == str(pending_turn):
+                return {
+                    "ok": False,
+                    "status": "same_turn_confirm_blocked",
+                    "confirm_id": target_id,
+                    "error": "Confirmation must come from the user in a subsequent turn.",
+                }
+            # Consume atomically only after turn guard succeeds
+            self._pending.pop(target_id, None)
+            if self._latest_confirm_id == target_id:
+                self._latest_confirm_id = None
             self._consumed_ids.append(target_id)
+            self._prune_expired_pending_locked(now)
 
         items = record.get("files") or [
             {
@@ -1476,6 +1568,25 @@ class WhatsAppSendManager:
                 "volatile_capture": bool(record.get("volatile_capture")),
             }
         ]
+
+        # Re-validate contact against the current allowlist before sending
+        contacts_path = self._effective_contacts_path()
+        try:
+            current_contact = resolve_contact(record["contact_name"], path=contacts_path)
+        except ValueError:
+            current_contact = None
+        if current_contact is None or current_contact.get("jid") != record["jid"]:
+            self._release_volatile({"files": items})
+            return {
+                "ok": False,
+                "status": "recipient_changed",
+                "confirm_id": target_id,
+                "recipient": record["contact_name"],
+                "error": (
+                    f"'{record['contact_name']}' is no longer in your allowlist or their number changed. "
+                    "Please prepare the WhatsApp send again."
+                ),
+            }
         for it in items:
             p = Path(it["filepath"])
             expected_size = it.get("size_bytes")
@@ -1591,7 +1702,7 @@ class WhatsAppSendManager:
             args = ["delete", "--to", jid]
             for mid in ids:
                 args.extend(["--id", mid])
-            timeout_s = self._send_timeout_s + 10.0 * max(0, len(ids) - 1)
+            timeout_s = self._send_timeout_s + 10.0 * max(0, len(ids) - 1) + 10.0
             res = self._run_serialized_courier(args, timeout_s=timeout_s)
 
             raw_deleted = res.get("deleted_ids")
@@ -2009,6 +2120,7 @@ class WhatsAppSendManager:
             cid = f"wadel_{uuid.uuid4().hex[:10]}"
             now = time.monotonic()
             with self._lock:
+                self._prune_expired_pending_locked(now)
                 self._pending_deletes[cid] = {
                     "confirm_id": cid,
                     "targets": immutable_targets,
@@ -2049,6 +2161,7 @@ class WhatsAppSendManager:
     def cancel_send(self, confirm_id: Optional[str] = None) -> dict[str, Any]:
         """Cancel a pending WhatsApp confirmation cleanly without sending."""
         with self._lock:
+            self._prune_expired_pending_locked()
             target_id = confirm_id or self._latest_confirm_id
             if not target_id:
                 return {
@@ -2273,7 +2386,7 @@ class WhatsAppSendManager:
         if dry_run:
             args.append("--dry-run")
 
-        res = self._run_serialized_courier(args, timeout_s=max(self._send_timeout_s, 45.0))
+        res = self._run_serialized_courier(args, timeout_s=max(self._send_timeout_s, 45.0) + 10.0)
         if isinstance(res, dict) and res.get("ok") and res.get("status") == "pulled" and res.get("path"):
             final_path = Path(str(res["path"]))
             phone_pull_win._set_last_pulled_path(final_path)
@@ -2282,23 +2395,32 @@ class WhatsAppSendManager:
             except Exception:
                 pass
             opened = False
+            open_blocked = False
             open_error: Optional[str] = None
             if open_after:
-                opener = open_fn or getattr(os, "startfile", None)
-                if opener is None:
-                    open_error = "os.startfile is unavailable on this platform."
+                ext = final_path.suffix.lower()
+                if ext not in phone_pull_win.SAFE_OPEN_EXTS:
+                    open_blocked = True
+                    open_error = (
+                        f"Refused to automatically open '{final_path.name}' ({ext or 'no extension'}). "
+                        "Please open it manually if you trust it."
+                    )
                 else:
-                    try:
-                        opener(str(final_path))
-                        opened = True
+                    opener = open_fn or getattr(os, "startfile", None)
+                    if opener is None:
+                        open_error = "os.startfile is unavailable on this platform."
+                    else:
                         try:
-                            local_files_win.get_session_context().record_opened_file(
-                                final_path, source="whatsapp_pull_open"
-                            )
-                        except Exception:
-                            pass
-                    except Exception as exc:
-                        open_error = str(exc)
+                            opener(str(final_path))
+                            opened = True
+                            try:
+                                local_files_win.get_session_context().record_opened_file(
+                                    final_path, source="whatsapp_pull_open"
+                                )
+                            except Exception:
+                                pass
+                        except Exception as exc:
+                            open_error = str(exc)
             out = {
                 **res,
                 "destination": dest_label,
@@ -2306,6 +2428,8 @@ class WhatsAppSendManager:
                 "untrusted_data": True,
                 "untrusted_data_notice": _UNTRUSTED_WA_NOTICE,
             }
+            if open_blocked:
+                out["open_blocked"] = True
             if open_error:
                 out["open_error"] = open_error
             return out
@@ -2336,6 +2460,7 @@ def prepare_whatsapp_send(
     *,
     files: Optional[list[str] | tuple[str, ...]] = None,
     file_kind: str = "auto",
+    turn_id: Any = None,
 ) -> dict[str, Any]:
     return get_default_manager().prepare_send(
         recipient_query,
@@ -2343,6 +2468,7 @@ def prepare_whatsapp_send(
         caption=caption,
         files=files,
         file_kind=file_kind,
+        turn_id=turn_id,
     )
 
 
@@ -2354,6 +2480,7 @@ def send_whatsapp_document(
     files: Optional[list[str] | tuple[str, ...]] = None,
     file_kind: str = "auto",
     auto_send_trusted: bool = True,
+    turn_id: Any = None,
 ) -> dict[str, Any]:
     """Send one or more documents immediately for trusted contacts, or prompt for confirmation."""
     return get_default_manager().send_document(
@@ -2363,6 +2490,7 @@ def send_whatsapp_document(
         files=files,
         file_kind=file_kind,
         auto_send_trusted=auto_send_trusted,
+        turn_id=turn_id,
     )
 
 
@@ -2373,6 +2501,7 @@ def send_whatsapp_documents(
     *,
     file_kind: str = "auto",
     auto_send_trusted: bool = True,
+    turn_id: Any = None,
 ) -> dict[str, Any]:
     """Batch-send multiple documents on one WhatsApp socket (trusted) or prompt for confirmation."""
     return get_default_manager().send_documents(
@@ -2381,11 +2510,12 @@ def send_whatsapp_documents(
         caption=caption,
         file_kind=file_kind,
         auto_send_trusted=auto_send_trusted,
+        turn_id=turn_id,
     )
 
 
-def confirm_whatsapp_send(confirm_id: Optional[str] = None) -> dict[str, Any]:
-    return get_default_manager().confirm_send(confirm_id=confirm_id)
+def confirm_whatsapp_send(confirm_id: Optional[str] = None, *, turn_id: Any = None) -> dict[str, Any]:
+    return get_default_manager().confirm_send(confirm_id=confirm_id, turn_id=turn_id)
 
 
 def cancel_whatsapp_send(confirm_id: Optional[str] = None) -> dict[str, Any]:

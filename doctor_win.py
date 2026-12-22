@@ -114,7 +114,7 @@ class CheckResult:
         if self.latency_ms is not None:
             payload["latency_ms"] = round(float(self.latency_ms), 1)
         payload["status_label"] = _STATUS_LABELS.get(self.status, self.status)
-        return payload
+        return _redact_value(payload)
 
 
 def load_env_file(path: Optional[Path] = None) -> Optional[Path]:
@@ -149,7 +149,13 @@ def mask_key(key: str, index: Optional[int] = None) -> str:
 
 def _collect_known_secrets(extra: Iterable[str] = ()) -> list[str]:
     secrets: list[str] = []
-    for env_name in ("GEMINI_API_KEY", "GROQ_API_KEY", "FISH_API_KEY"):
+    for env_name in (
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "FISH_API_KEY",
+        "GIDEON_DICTATION_CLEANUP_API_KEY",
+        "OPENAI_API_KEY",
+    ):
         val = os.environ.get(env_name, "").strip()
         if len(val) >= 6:
             secrets.append(val)
@@ -189,6 +195,19 @@ def redact_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     for pattern, repl in _EXTRA_SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     return " ".join(cleaned.split())
+
+
+def _redact_value(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
+    """Recursively scrub secrets from all strings inside JSON-like structures."""
+    if isinstance(value, str):
+        return redact_text(value, extra_secrets)
+    if isinstance(value, dict):
+        return {k: _redact_value(v, extra_secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v, extra_secrets) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_value(v, extra_secrets) for v in value]
+    return value
 
 
 def sanitize_untrusted(text: Any, max_len: int = 48) -> str:
@@ -854,14 +873,16 @@ def probe_codex_engine(timeout_s: float = 8.0) -> CheckResult:
     auth_ok = False
     try:
         ver_proc = _run_codex_subcmd(codex_bin, ["--version"], env, timeout_s=min(timeout_s, 4.0))
-        version_str = ((ver_proc.stdout or "") + " " + (ver_proc.stderr or "")).strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
+        raw_ver = ((ver_proc.stdout or "") + " " + (ver_proc.stderr or "")).strip()
+        ver_lines = raw_ver.splitlines()
+        version_str = redact_text(ver_lines[0]) if ver_lines else ""
     except Exception as exc:
         version_str = f"ver err ({type(exc).__name__})"
 
     try:
         auth_proc = _run_codex_subcmd(codex_bin, ["login", "status"], env, timeout_s=min(timeout_s, 5.0))
         raw_auth = ((auth_proc.stdout or "") + " " + (auth_proc.stderr or "")).strip()
-        auth_str = sanitize_untrusted(raw_auth, max_len=48)
+        auth_str = redact_text(sanitize_untrusted(raw_auth, max_len=48))
         auth_ok = auth_proc.returncode == 0 and "logged in" in raw_auth.lower()
     except Exception as exc:
         auth_str = f"{type(exc).__name__}"
@@ -1443,7 +1464,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     load_env_file()
     report = run_doctor(quick=bool(args.quick), timeout_s=float(args.timeout), load_env=False)
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(_redact_value(report), indent=2, ensure_ascii=False))
     else:
         want_color = not args.no_color and not os.environ.get("NO_COLOR")
         if want_color and sys.stdout.isatty():

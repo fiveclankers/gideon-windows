@@ -683,19 +683,19 @@ def list_phone_files(
 
 
 def _resolve_destination_dir(
-    destination: str,
+    destination: str = "downloads",
     *,
     desktop_dir: Optional[Path] = None,
     downloads_dir: Optional[Path] = None,
 ) -> tuple[str, Path]:
-    dest_norm = str(destination or "desktop").strip().lower()
-    if dest_norm in {"downloads", "download"}:
-        return "downloads", (downloads_dir if downloads_dir is not None else Path.home() / "Downloads")
+    dest_norm = str(destination or "downloads").strip().lower()
+    if dest_norm == "desktop":
+        return "desktop", (desktop_dir if desktop_dir is not None else Path.home() / "Desktop")
     if dest_norm == "pictures":
         return "pictures", Path.home() / "Pictures"
     if dest_norm == "documents":
         return "documents", Path.home() / "Documents"
-    return "desktop", (desktop_dir if desktop_dir is not None else Path.home() / "Desktop")
+    return "downloads", (downloads_dir if downloads_dir is not None else Path.home() / "Downloads")
 
 
 def _unique_dest_path(dest_dir: Path, filename: str) -> Path:
@@ -711,42 +711,52 @@ def _unique_dest_path(dest_dir: Path, filename: str) -> Path:
     return dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
 
 
-def _resolve_cached_item(query: str) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
-    """Try resolving an ordinal, pronoun, or direct query against cached listed items."""
-    cached = get_last_listed_items()
-    if not cached:
+def resolve_cached_item(
+    items: list[dict[str, Any]],
+    query: str,
+) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """Pure helper: resolve an ordinal, pronoun, or reference against an explicit shortlist."""
+    if not items:
         return None, []
     q = str(query or "").strip().strip('"').strip("'")
+
+    def _item_name(it: dict[str, Any]) -> str:
+        return str(it.get("raw_name") or it.get("name") or it.get("fileName") or "")
 
     m_ord = _ORDINAL_PHRASE_RE.match(q)
     if m_ord:
         ord_tok = m_ord.group("ord").lower()
         if ord_tok == "last":
-            return cached[-1], []
+            return items[-1], []
         idx = _ORDINAL_MAP.get(ord_tok)
-        if idx is not None and 1 <= idx <= len(cached):
-            return cached[idx - 1], []
+        if idx is not None and 1 <= idx <= len(items):
+            return items[idx - 1], []
         return None, []
 
     if not q or _PRONOUN_REF_RE.match(q):
         q_low = q.lower()
         if "pdf" in q_low:
-            pdfs = [it for it in cached if Path(it["raw_name"]).suffix.lower() == ".pdf"]
+            pdfs = [it for it in items if Path(_item_name(it)).suffix.lower() == ".pdf"]
             if len(pdfs) == 1:
                 return pdfs[0], []
             if len(pdfs) > 1:
                 return None, pdfs[:5]
         if any(w in q_low for w in ("photo", "picture", "pic", "image")):
-            photos = [it for it in cached if it.get("kind") == "photo"]
+            photos = [it for it in items if it.get("kind") == "photo"]
             if len(photos) == 1:
                 return photos[0], []
             if len(photos) > 1:
                 return None, photos[:5]
-        if len(cached) == 1 or q_low in {"it", "that", "that one", "this", "this one"}:
-            return cached[0], []
-        return None, cached[:5]
+        if len(items) == 1 or q_low in {"it", "that", "that one", "this", "this one"}:
+            return items[0], []
+        return None, items[:5]
 
     return None, []
+
+
+def _resolve_cached_item(query: str) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """Try resolving an ordinal, pronoun, or direct query against cached listed items."""
+    return resolve_cached_item(get_last_listed_items(), query)
 
 
 def _select_best_item(items: list[dict[str, Any]], query: str) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
@@ -904,6 +914,59 @@ def _pull_photo_via_nectarlink(
         return {"ok": False, "error": f"Failed to place photo at destination: {exc}"}
 
 
+def _find_authorized_adb_serial(
+    adb_exe: str,
+    *,
+    creationflags: int,
+    timeout_s: float = 10.0,
+) -> tuple[Optional[str], Optional[str]]:
+    """Run ``adb devices`` and return ``(serial, error)`` for an authorized device."""
+    try:
+        proc = subprocess.run(
+            [adb_exe, "devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "ADB device check timed out."
+    except OSError as exc:
+        return None, f"ADB error: {exc}"
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return None, f"ADB device check failed: {detail}"
+
+    authorized: list[str] = []
+    unauthorized: list[str] = []
+    offline: list[str] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("list of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1].lower()
+        if state == "device":
+            authorized.append(serial)
+        elif state == "unauthorized":
+            unauthorized.append(serial)
+        elif state == "offline":
+            offline.append(serial)
+
+    if authorized:
+        return authorized[0], None
+    if unauthorized:
+        return None, "ADB device is unauthorized; unlock your phone and allow USB/wireless debugging."
+    if offline:
+        return None, "ADB device is offline; reconnect your phone over USB or wireless ADB."
+    return None, "No authorized ADB device connected; connect your phone over USB or wireless ADB."
+
+
 def _pull_storage_file(
     item: dict[str, Any],
     device_name: str,
@@ -911,6 +974,8 @@ def _pull_storage_file(
     *,
     nectarlink_root: Path,
     adb_bin: str,
+    cf_retries: int = 3,
+    cf_retry_delay_s: float = 0.5,
 ) -> dict[str, Any]:
     remote_path = str(item.get("remote_path") or "").strip().strip("/")
     if not _is_safe_rel_path(remote_path):
@@ -920,63 +985,84 @@ def _pull_storage_file(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_part = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:6]}.part")
     cf_errors: list[str] = []
+    max_attempts = max(1, int(cf_retries))
 
     try:
-        # 1. Primary: NectarLink Cloud Files hydration (verified fast binary copy on Windows)
+        # 1. Primary: NectarLink Cloud Files hydration with bounded retry for syncing/empty placeholders
         rel_parts = remote_path.split("/")
         cf_candidates = [nectarlink_root / device_name / Path(*rel_parts)]
 
-        for cf_src in cf_candidates:
-            try:
-                if cf_src.is_file():
-                    shutil.copy2(cf_src, tmp_part)
-                    st_size = int(tmp_part.stat().st_size) if tmp_part.exists() else 0
-                    if st_size > 0 and (expected_size <= 0 or st_size == expected_size):
-                        os.replace(tmp_part, dest_path)
-                        return {
-                            "ok": True,
-                            "path": dest_path,
-                            "size_bytes": st_size,
-                            "transport": "cloud_files",
-                        }
-                    cf_errors.append(f"Cloud Files size mismatch ({st_size} vs {expected_size})")
+        for attempt in range(max_attempts):
+            saw_syncing = False
+            for cf_src in cf_candidates:
+                try:
+                    if cf_src.is_file():
+                        saw_syncing = True
+                        shutil.copy2(cf_src, tmp_part)
+                        st_size = int(tmp_part.stat().st_size) if tmp_part.exists() else 0
+                        if st_size > 0 and (expected_size <= 0 or st_size == expected_size):
+                            os.replace(tmp_part, dest_path)
+                            return {
+                                "ok": True,
+                                "path": dest_path,
+                                "size_bytes": st_size,
+                                "transport": "cloud_files",
+                            }
+                        if attempt == max_attempts - 1:
+                            cf_errors.append(f"Cloud Files size mismatch ({st_size} vs {expected_size})")
+                        tmp_part.unlink(missing_ok=True)
+                except OSError as exc:
+                    saw_syncing = True
+                    if attempt == max_attempts - 1:
+                        cf_errors.append(f"Cloud Files error: {exc}")
                     tmp_part.unlink(missing_ok=True)
-            except OSError as exc:
-                cf_errors.append(f"Cloud Files error: {exc}")
-                tmp_part.unlink(missing_ok=True)
+            if attempt < max_attempts - 1:
+                if saw_syncing and cf_retry_delay_s > 0:
+                    time.sleep(cf_retry_delay_s)
+                else:
+                    # File path not surfaced in Cloud Files yet; wait briefly only on first retry
+                    if attempt == 0 and cf_retry_delay_s > 0:
+                        time.sleep(min(cf_retry_delay_s, 0.25))
+                    else:
+                        break
 
-        # 2. Fallback: Wireless ADB pull (/sdcard/<remote_path>) when Cloud Files hasn't synced yet
+        # 2. Fallback: Wireless ADB pull (/sdcard/<remote_path>) with explicit authorized device check
         adb_exe = os.environ.get("GIDEON_ADB_BIN", "").strip() or adb_bin
         if adb_exe and (Path(adb_exe).is_file() or shutil.which(adb_exe)):
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            try:
-                proc = subprocess.run(
-                    [adb_exe, "pull", f"/sdcard/{remote_path}", str(tmp_part)],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60.0,
-                    creationflags=creationflags,
-                )
-                if proc.returncode == 0 and tmp_part.is_file():
-                    st_size = int(tmp_part.stat().st_size)
-                    if st_size > 0:
-                        os.replace(tmp_part, dest_path)
-                        return {
-                            "ok": True,
-                            "path": dest_path,
-                            "size_bytes": st_size,
-                            "transport": "adb_pull",
-                        }
-                adb_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                cf_errors.append(f"ADB pull failed: {adb_err}")
-            except subprocess.TimeoutExpired:
-                cf_errors.append("ADB pull timed out")
-            except OSError as exc:
-                cf_errors.append(f"ADB error: {exc}")
-            finally:
-                tmp_part.unlink(missing_ok=True)
+            serial, dev_err = _find_authorized_adb_serial(adb_exe, creationflags=creationflags)
+            if not serial:
+                cf_errors.append(dev_err or "No authorized ADB device connected.")
+            else:
+                try:
+                    proc = subprocess.run(
+                        [adb_exe, "-s", serial, "pull", f"/sdcard/{remote_path}", str(tmp_part)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=60.0,
+                        creationflags=creationflags,
+                    )
+                    if proc.returncode == 0 and tmp_part.is_file():
+                        st_size = int(tmp_part.stat().st_size)
+                        if st_size > 0:
+                            os.replace(tmp_part, dest_path)
+                            return {
+                                "ok": True,
+                                "path": dest_path,
+                                "size_bytes": st_size,
+                                "transport": "adb_pull",
+                                "device_serial": serial,
+                            }
+                    adb_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                    cf_errors.append(f"ADB pull failed: {adb_err}")
+                except subprocess.TimeoutExpired:
+                    cf_errors.append("ADB pull timed out")
+                except OSError as exc:
+                    cf_errors.append(f"ADB error: {exc}")
+                finally:
+                    tmp_part.unlink(missing_ok=True)
         elif not cf_errors:
             cf_errors.append("File not yet synced in NectarLink Cloud Files and ADB is unavailable.")
 
@@ -991,7 +1077,7 @@ def _pull_storage_file(
 
 def pull_from_phone(
     query: str = "",
-    destination: str = "desktop",
+    destination: str = "downloads",
     folder: str = "",
     kind: str = "auto",
     open_after: bool = False,
@@ -1005,7 +1091,7 @@ def pull_from_phone(
     poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
     open_fn: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
-    """Pull a matched file or photo from the paired phone onto Desktop (or Downloads)."""
+    """Pull a matched file or photo from the paired phone onto Downloads (or Desktop)."""
     q_raw = str(query or "").strip().strip('"').strip("'")
     if not q_raw and not get_last_listed_items():
         return {"ok": False, "status": "invalid", "error": "Missing file or photo name to pull from your phone."}
@@ -1158,6 +1244,8 @@ def pull_from_phone(
         "untrusted_data": True,
         "untrusted_data_notice": _UNTRUSTED_NOTICE,
     }
+    if tx_res.get("device_serial"):
+        res["device_serial"] = str(tx_res["device_serial"])
     if open_error:
         res["open_error"] = open_error
     return res
@@ -1232,7 +1320,10 @@ def _is_under_dir(path: Path, parent: Path) -> bool:
 
 def _is_protected_system_path(path: Path) -> Optional[str]:
     """Return a refusal reason if *path* is a protected OS, system, or Cloud-Files path."""
-    resolved = path.resolve(strict=False)
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
     if resolved == Path(resolved.anchor) or len(resolved.parts) <= 1:
         return "Refused to delete a drive root."
 

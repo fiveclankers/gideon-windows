@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for the Gemini Decision 1 Tier-1 router (no real API calls)."""
+"""Unit tests for the Gemini Decision 2 Tier-1 router (no real API calls)."""
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import os
@@ -11,21 +10,19 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
 
 import decision_router
-import reflex_router
 from decision_router import (
     DECISION_MODEL,
     GeminiDecisionDispatcher,
     _INTENT_INSTRUCTIONS,
     gemini_api_keys,
     load_intent_criteria,
-    select_tier1_mode,
 )
 
 
@@ -38,7 +35,7 @@ def _response(payload: dict, status_code: int = 200, headers: dict | None = None
     return resp
 
 
-def _choice_answer(choice: str = "media_pause", confidence: float = 0.99) -> dict:
+def _choice_answer(choice: str = "music_control", confidence: float = 0.99) -> dict:
     return {
         "answers": {
             "intent": {
@@ -52,47 +49,37 @@ def _choice_answer(choice: str = "media_pause", confidence: float = 0.99) -> dic
     }
 
 
-class _FakeBGE:
-    id2label = {0: "media_play", 1: "conversation"}
-
-    def __init__(self, calls: list[str] | None = None) -> None:
-        self.calls = calls if calls is not None else []
-
-    def predict(self, text: str):
-        self.calls.append(text)
-        return "media_play", 0.88, [0.88, 0.12]
-
-
 class TestGeminiDecisionDispatcher(unittest.TestCase):
     def setUp(self) -> None:
         self.client = MagicMock()
         self.dispatcher = GeminiDecisionDispatcher(api_keys=["test-key"], client=self.client)
 
-    def test_choice_prediction_loads_all_65_intents_and_caches(self):
+    def test_choice_prediction_loads_windows_schema_and_caches(self):
         self.client.post.return_value = _response(_choice_answer())
         intent, confidence, probs = self.dispatcher.predict("pause the music")
 
-        self.assertEqual(intent, "media_pause")
+        self.assertEqual(intent, "music_control")
         self.assertEqual(confidence, 0.99)
-        self.assertEqual(probs["media_pause"], 0.99)
+        self.assertEqual(probs["music_control"], 0.99)
         call = self.client.post.call_args.kwargs
         self.assertEqual(call["headers"]["x-goog-api-key"], "test-key")
         payload = call["json"]
-        self.assertEqual(payload["model"], "gemini-decision-1")
+        self.assertEqual(payload["model"], "gemini-decision-2")
         self.assertEqual(payload["input"], "pause the music")
         question = payload["questions"]["intent"]
         self.assertEqual(question["type"], "choice")
-        self.assertEqual(len(question["criteria"]), 65)
+        self.assertEqual(len(question["criteria"]), 11)
+        self.assertIn("music_control", question["criteria"])
         self.assertEqual(question["instructions"], _INTENT_INSTRUCTIONS)
         self.assertEqual(question["instructions"], "Pick the best intent for the voice command.")
-        self.assertEqual(question["criteria"]["media_pause"], "Pause playback")
-        self.assertEqual(self.dispatcher.peek_cached_intent("pause the music"), "media_pause")
+        self.assertIn("shuffle", question["criteria"]["music_control"])
+        self.assertEqual(self.dispatcher.peek_cached_intent("pause the music"), "music_control")
         self.assertIsNone(self.dispatcher.peek_cached_intent("something else"))
 
     def test_peek_cached_intent_expires(self):
         self.client.post.return_value = _response(_choice_answer())
         self.dispatcher.predict("pause")
-        self.dispatcher._last_prediction = ("pause", "media_pause", 0.99, 0.0)
+        self.dispatcher._last_prediction = ("pause", "music_control", 0.99, 0.0)
         self.assertIsNone(self.dispatcher.peek_cached_intent("pause"))
 
     def test_429_rotates_keys_and_success_uses_next_key(self):
@@ -103,35 +90,71 @@ class TestGeminiDecisionDispatcher(unittest.TestCase):
         ]
         dispatcher = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client)
         intent, _confidence, _probs = dispatcher.predict("pause")
-        self.assertEqual(intent, "media_pause")
+        self.assertEqual(intent, "music_control")
         headers = [call.kwargs["headers"]["x-goog-api-key"] for call in client.post.call_args_list]
         self.assertEqual(headers, ["key-a", "key-b"])
 
-    def test_all_keys_429_falls_back_to_bge(self):
+    def test_all_keys_429_falls_back_to_conversation(self):
         client = MagicMock()
         client.post.return_value = _response({}, status_code=429)
         dispatcher = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client)
-        fake_bge = _FakeBGE()
-        with patch.object(dispatcher, "_get_bge", return_value=fake_bge):
-            intent, confidence, probs = dispatcher.predict("play some music")
-        self.assertEqual((intent, confidence), ("media_play", 0.88))
-        self.assertEqual(probs, {"media_play": 0.88, "conversation": 0.12})
-        self.assertEqual(client.post.call_count, 2)
+        intent, confidence, probs = dispatcher.predict("play some music")
+        self.assertEqual((intent, confidence), ("conversation", 0.0))
+        self.assertEqual(probs, {"conversation": 1.0})
+        # 2 keys on gemini-decision-2 + 2 keys on gemini-decision-1 fallback
+        self.assertEqual(client.post.call_count, 4)
+        models = [call.kwargs["json"]["model"] for call in client.post.call_args_list]
+        self.assertEqual(
+            models,
+            ["gemini-decision-2", "gemini-decision-2", "gemini-decision-1", "gemini-decision-1"],
+        )
         self.assertEqual(dispatcher.fallback_count, 1)
-        self.assertEqual(fake_bge.calls, ["play some music"])
-        self.assertEqual(dispatcher.peek_cached_intent("play some music"), "media_play")
+        self.assertIsNone(dispatcher.peek_cached_intent("play some music"))
 
-    def test_timeout_and_missing_key_fall_back_to_bge(self):
+    def test_decision_2_falls_back_to_decision_1_on_404_and_429(self):
+        # 1. HTTP 404 on gemini-decision-2 immediately falls back to gemini-decision-1 without cooling healthy keys
+        client = MagicMock()
+        client.post.side_effect = [
+            _response({}, status_code=404),
+            _response(_choice_answer("music_control", 0.97)),
+            _response(_choice_answer("music_control", 0.98)),
+        ]
+        dispatcher = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client)
+        with patch.object(decision_router.time, "monotonic", return_value=1000.0):
+            intent, _conf, _probs = dispatcher.predict("pause")
+            self.assertEqual(intent, "music_control")
+            self.assertEqual(dispatcher.last_model_used, "gemini-decision-1")
+            self.assertEqual(dispatcher._cooldown_until.get("key-a", 0.0), 0.0)
+            self.assertGreater(dispatcher._model_cooldown_until.get("gemini-decision-2", 0.0), 1000.0)
+            # Next turn skips cooled gemini-decision-2 and goes straight to gemini-decision-1
+            self.assertEqual(dispatcher.predict("pause again")[0], "music_control")
+        models = [call.kwargs["json"]["model"] for call in client.post.call_args_list]
+        self.assertEqual(models, ["gemini-decision-2", "gemini-decision-1", "gemini-decision-1"])
+        keys = [call.kwargs["headers"]["x-goog-api-key"] for call in client.post.call_args_list]
+        self.assertEqual(keys, ["key-a", "key-b", "key-a"])
+
+        # 2. HTTP 429 on gemini-decision-2 for all keys still tries gemini-decision-1 on the same keys
+        client2 = MagicMock()
+        client2.post.side_effect = [
+            _response({}, status_code=429),
+            _response({}, status_code=429),
+            _response(_choice_answer("music_control", 0.96)),
+        ]
+        dispatcher2 = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client2)
+        with patch.object(decision_router.time, "monotonic", return_value=2000.0):
+            self.assertEqual(dispatcher2.predict("pause")[0], "music_control")
+            self.assertEqual(dispatcher2.last_model_used, "gemini-decision-1")
+        models2 = [call.kwargs["json"]["model"] for call in client2.post.call_args_list]
+        self.assertEqual(models2, ["gemini-decision-2", "gemini-decision-2", "gemini-decision-1"])
+
+    def test_timeout_and_missing_key_fall_back_to_conversation(self):
         self.client.post.side_effect = httpx.TimeoutException("timed out")
-        fake_bge = _FakeBGE()
-        with patch.object(self.dispatcher, "_get_bge", return_value=fake_bge):
-            intent, _confidence, probs = self.dispatcher.predict("play")
-        self.assertEqual(intent, "media_play")
-        self.assertTrue(probs)
+        intent, confidence, probs = self.dispatcher.predict("play")
+        self.assertEqual((intent, confidence), ("conversation", 0.0))
+        self.assertEqual(probs, {"conversation": 1.0})
 
         no_key = GeminiDecisionDispatcher(api_keys=[], client=MagicMock())
-        with patch.object(no_key, "_get_bge", return_value=fake_bge):
-            self.assertEqual(no_key.predict("play")[0], "media_play")
+        self.assertEqual(no_key.predict("play")[0], "conversation")
         self.assertEqual(no_key.fallback_count, 1)
 
     def test_browser_step_payload_is_multimodal_and_single_pass(self):
@@ -180,20 +203,6 @@ class TestGeminiDecisionDispatcher(unittest.TestCase):
         with self.assertRaises(ValueError):
             dispatcher.decide_browser_step("goal", "<div/>", {})
 
-    def test_dropin_dispatch_delegates_to_shared_bge_pipeline(self):
-        from gideon_handler import GideonDispatcher
-
-        with patch.object(GideonDispatcher, "dispatch", new_callable=AsyncMock) as mock_dispatch, patch.object(
-            GideonDispatcher, "dispatch_confirmed", new_callable=AsyncMock
-        ) as mock_confirmed:
-            outcome = asyncio.run(self.dispatcher.dispatch("pause"))
-            asyncio.run(self.dispatcher.dispatch_confirmed("media_pause", {"x": 1}, "pause"))
-        self.assertEqual(outcome, mock_dispatch.return_value)
-        mock_dispatch.assert_awaited_once_with("pause", dry_run=False, confirmed=False)
-        mock_confirmed.assert_awaited_once_with(
-            "media_pause", params={"x": 1}, utterance="pause", risk_tier=None
-        )
-
 
 class TestKeyPoolCooldown(unittest.TestCase):
     """429 handling, cooldown rotation and pool status (no real network)."""
@@ -207,11 +216,11 @@ class TestKeyPoolCooldown(unittest.TestCase):
         ]
         dispatcher = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client)
         with patch.object(decision_router.time, "monotonic", return_value=1000.0):
-            self.assertEqual(dispatcher.predict("pause")[0], "media_pause")
+            self.assertEqual(dispatcher.predict("pause")[0], "music_control")
             self.assertEqual(dispatcher._rate_limit_strikes["key-a"], 1)
             self.assertAlmostEqual(dispatcher._cooldown_until["key-a"], 1062.0)
             # Second turn must never touch the cooling key again.
-            self.assertEqual(dispatcher.predict("pause again")[0], "media_pause")
+            self.assertEqual(dispatcher.predict("pause again")[0], "music_control")
         keys = [call.kwargs["headers"]["x-goog-api-key"] for call in client.post.call_args_list]
         self.assertEqual(keys, ["key-a", "key-b", "key-b"])
 
@@ -220,10 +229,8 @@ class TestKeyPoolCooldown(unittest.TestCase):
             client = MagicMock()
             client.post.return_value = _response({}, status_code=429, headers={"Retry-After": header})
             dispatcher = GeminiDecisionDispatcher(api_keys=["key-a"], client=client)
-            with patch.object(dispatcher, "_get_bge", return_value=_FakeBGE()), patch.object(
-                decision_router.time, "monotonic", return_value=500.0
-            ):
-                dispatcher.predict("pause")
+            with patch.object(decision_router.time, "monotonic", return_value=500.0):
+                self.assertEqual(dispatcher.predict("pause")[0], "conversation")
             self.assertAlmostEqual(
                 dispatcher._cooldown_until["key-a"], 500.0 + expected, msg=header
             )
@@ -233,17 +240,16 @@ class TestKeyPoolCooldown(unittest.TestCase):
         client.post.return_value = _response({}, status_code=429)
         dispatcher = GeminiDecisionDispatcher(api_keys=["key-a"], client=client)
         now = 1000.0
-        with patch.object(dispatcher, "_get_bge", return_value=_FakeBGE()):
-            for strikes, expected in ((1, 62.0), (2, 180.0), (3, 600.0)):
-                with patch.object(decision_router.time, "monotonic", return_value=now):
-                    self.assertEqual(dispatcher.predict("pause")[0], "media_play")
-                self.assertEqual(dispatcher._rate_limit_strikes["key-a"], strikes)
-                self.assertAlmostEqual(dispatcher._cooldown_until["key-a"], now + expected)
-                now += expected + 1.0  # let the cooldown lapse before the next turn
-
-            client.post.return_value = _response(_choice_answer())
+        for strikes, expected in ((1, 62.0), (2, 180.0), (3, 600.0)):
             with patch.object(decision_router.time, "monotonic", return_value=now):
-                self.assertEqual(dispatcher.predict("pause")[0], "media_pause")
+                self.assertEqual(dispatcher.predict("pause")[0], "conversation")
+            self.assertEqual(dispatcher._rate_limit_strikes["key-a"], strikes)
+            self.assertAlmostEqual(dispatcher._cooldown_until["key-a"], now + expected)
+            now += expected + 1.0  # let the cooldown lapse before the next turn
+
+        client.post.return_value = _response(_choice_answer())
+        with patch.object(decision_router.time, "monotonic", return_value=now):
+            self.assertEqual(dispatcher.predict("pause")[0], "music_control")
         self.assertEqual(dispatcher._rate_limit_strikes.get("key-a", 0), 0)
         self.assertNotIn("key-a", dispatcher._cooldown_until)
 
@@ -251,16 +257,14 @@ class TestKeyPoolCooldown(unittest.TestCase):
         client = MagicMock()
         client.post.return_value = _response({}, status_code=429)
         dispatcher = GeminiDecisionDispatcher(api_keys=["key-a", "key-b"], client=client)
-        with patch.object(dispatcher, "_get_bge", return_value=_FakeBGE()), patch.object(
-            decision_router.time, "monotonic", return_value=1000.0
-        ):
-            self.assertEqual(dispatcher.predict("pause")[0], "media_play")
-            self.assertEqual(client.post.call_count, 2)
+        with patch.object(decision_router.time, "monotonic", return_value=1000.0):
+            self.assertEqual(dispatcher.predict("pause")[0], "conversation")
+            self.assertEqual(client.post.call_count, 4)
             self.assertEqual(dispatcher.key_pool_status()["available_keys"], 0)
             self.assertEqual(dispatcher.key_pool_status()["cooling_down_keys"], 2)
-            # Second turn: no HTTP at all, straight to BGE-small.
-            self.assertEqual(dispatcher.predict("play something")[0], "media_play")
-        self.assertEqual(client.post.call_count, 2)
+            # Second turn: no HTTP at all, straight to the safe conversation fallback.
+            self.assertEqual(dispatcher.predict("play something")[0], "conversation")
+        self.assertEqual(client.post.call_count, 4)
         self.assertEqual(dispatcher.fallback_count, 2)
 
     def test_key_pool_status_never_leaks_key_strings(self):
@@ -342,19 +346,19 @@ class TestHotReloadKeysFile(unittest.TestCase):
 
 
 class TestCompactCriteria(unittest.TestCase):
-    """Compact descriptions must cover every intent and still be distinguishable."""
+    """Compact descriptions must cover every Windows intent and stay distinguishable."""
 
-    def test_compact_criteria_cover_all_65_intents_and_stay_distinct(self):
+    def test_compact_criteria_cover_windows_schema_and_stay_distinct(self):
         raw = load_intent_criteria(compact=False)
         compact = load_intent_criteria(compact=True)
-        self.assertEqual(len(raw), 65)
-        self.assertEqual(len(compact), 65)
+        self.assertEqual(len(raw), 11)
+        self.assertEqual(len(compact), 11)
         self.assertEqual(set(raw), set(compact))
         for intent_id, text in compact.items():
             self.assertTrue(text.strip(), intent_id)
             self.assertLessEqual(len(text), 55, intent_id)
             self.assertNotEqual(text, raw[intent_id], intent_id)
-        self.assertEqual(len(set(compact.values())), 65, "compact descriptions must be distinct")
+        self.assertEqual(len(set(compact.values())), 11, "compact descriptions must be distinct")
 
     def test_compact_criteria_cut_serialized_payload_substantially(self):
         def payload(criteria: dict) -> str:
@@ -375,99 +379,49 @@ class TestCompactCriteria(unittest.TestCase):
 
         raw_size = len(payload(load_intent_criteria(compact=False)))
         compact_size = len(payload(load_intent_criteria(compact=True)))
-        self.assertLessEqual(compact_size, 2600)
-        self.assertGreaterEqual(1 - compact_size / raw_size, 0.40)
+        self.assertLessEqual(compact_size, 1000)
+        self.assertGreaterEqual(1 - compact_size / raw_size, 0.38)
 
     def test_compact_flag_and_env_toggle(self):
+        raw = load_intent_criteria(compact=False)
+        compact = load_intent_criteria(compact=True)
         with patch.dict(os.environ, {"GIDEON_DECISION_COMPACT_CRITERIA": "0"}, clear=True):
             dispatcher = GeminiDecisionDispatcher(api_keys=["k"], client=MagicMock())
-            self.assertEqual(dispatcher.criteria["media_pause"], "Pause currently playing media")
+            self.assertEqual(dispatcher.criteria["conversation"], raw["conversation"])
         with patch.dict(os.environ, {"GIDEON_DECISION_COMPACT_CRITERIA": "1"}, clear=True):
             dispatcher = GeminiDecisionDispatcher(api_keys=["k"], client=MagicMock())
-            self.assertEqual(dispatcher.criteria["media_pause"], "Pause playback")
+            self.assertEqual(dispatcher.criteria["conversation"], compact["conversation"])
         with patch.dict(os.environ, {"GIDEON_DECISION_COMPACT_CRITERIA": "off"}, clear=True):
             dispatcher = GeminiDecisionDispatcher(api_keys=["k"], client=MagicMock())
-            self.assertEqual(len(dispatcher.criteria["media_pause"]), len("Pause currently playing media"))
+            self.assertEqual(dispatcher.criteria["conversation"], raw["conversation"])
 
 
-class TestTier1ModeSelection(unittest.TestCase):
-    def setUp(self) -> None:
-        self.saved_instance = reflex_router._gideon_dispatcher_instance
-        reflex_router._gideon_dispatcher_instance = None
-
-    def tearDown(self) -> None:
-        reflex_router._gideon_dispatcher_instance = self.saved_instance
-
-    def test_auto_mode_follows_api_key_presence(self):
-        with patch.dict(os.environ, {"GIDEON_GEMINI_KEYS_FILE": ""}, clear=True):
-            self.assertEqual(select_tier1_mode(), "bge")
-            self.assertEqual(gemini_api_keys(), ())
-        with patch.dict(
-            os.environ, {"GIDEON_GEMINI_KEYS_FILE": "", "GEMINI_API_KEY": "***"}, clear=True
-        ):
-            self.assertEqual(select_tier1_mode(), "decision")
-        with patch.dict(
-            os.environ,
-            {
-                "GIDEON_GEMINI_KEYS_FILE": "",
-                "GEMINI_API_KEYS": "key-one, key-two",
-                "GIDEON_TIER1_ROUTER": "AUTO",
-            },
-            clear=True,
-        ):
-            self.assertEqual(select_tier1_mode(), "decision")
-            self.assertEqual(gemini_api_keys(), ("key-one", "key-two"))
-
-    def test_auto_mode_treats_non_empty_keys_file_as_configured(self):
+class TestGeminiApiKeys(unittest.TestCase):
+    def test_env_and_key_file_order_and_dedupe(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "gemini_keys.txt"
-            with patch.dict(
-                os.environ, {"GIDEON_GEMINI_KEYS_FILE": str(path)}, clear=True
-            ):
-                # File does not exist yet -> still BGE.
-                self.assertEqual(select_tier1_mode(), "bge")
-                path.write_text("# only comments\n\n", encoding="utf-8")
-                self.assertEqual(select_tier1_mode(), "bge")
-                path.write_text("file-only-key\n", encoding="utf-8")
-                self.assertEqual(select_tier1_mode(), "decision")
-                self.assertEqual(gemini_api_keys(), ("file-only-key",))
-                # Key file entries win ordering but are deduplicated against env.
-                with patch.dict(os.environ, {"GEMINI_API_KEY": "file-only-key"}, clear=False):
-                    self.assertEqual(gemini_api_keys(), ("file-only-key",))
+            path.write_text("# comment\n\nfile-key-1\nfile-key-2\n", encoding="utf-8")
+            env = {
+                "GIDEON_GEMINI_KEYS_FILE": str(path),
+                "GEMINI_API_KEY": "file-key-2",
+                "GEMINI_API_KEYS": "env-key-3, env-key-4, env-key-1",
+            }
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    gemini_api_keys(),
+                    ("file-key-1", "file-key-2", "env-key-3", "env-key-4", "env-key-1"),
+                )
+            env["GEMINI_API_KEY"] = "env-key-1"
+            env["GEMINI_API_KEYS"] = "env-key-1, env-key-2"
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    gemini_api_keys(), ("file-key-1", "file-key-2", "env-key-1", "env-key-2")
+                )
 
-    def test_explicit_modes_and_unknown_value(self):
-        with patch.dict(
-            os.environ,
-            {"GIDEON_GEMINI_KEYS_FILE": "", "GIDEON_TIER1_ROUTER": "bge", "GEMINI_API_KEY": "***"},
-            clear=True,
-        ):
-            self.assertEqual(select_tier1_mode(), "bge")
-        with patch.dict(os.environ, {"GIDEON_TIER1_ROUTER": "decision"}, clear=True):
-            self.assertEqual(select_tier1_mode(), "decision")  # keyless decision mode still allowed
-        with patch.dict(
-            os.environ, {"GIDEON_GEMINI_KEYS_FILE": "", "GIDEON_TIER1_ROUTER": "nonsense"}, clear=True
-        ):
-            self.assertEqual(select_tier1_mode(), "bge")
-
-    def test_factory_uses_selected_router_only(self):
-        with patch.dict(
-            os.environ, {"GIDEON_TIER1_ROUTER": "decision", "GEMINI_API_KEY": "***"}, clear=True
-        ), patch("decision_router.GeminiDecisionDispatcher") as decision_cls, patch(
-            "gideon_handler.GideonDispatcher"
-        ) as bge_cls:
-            dispatcher = reflex_router.get_gideon_dispatcher()
-            self.assertIs(dispatcher, decision_cls.return_value)
-            decision_cls.assert_called_once_with()
-            bge_cls.assert_not_called()
-
-        reflex_router._gideon_dispatcher_instance = None
-        with patch.dict(os.environ, {"GIDEON_TIER1_ROUTER": "bge"}, clear=True), patch(
-            "decision_router.GeminiDecisionDispatcher"
-        ) as decision_cls, patch("gideon_handler.GideonDispatcher") as bge_cls:
-            dispatcher = reflex_router.get_gideon_dispatcher()
-            self.assertIs(dispatcher, bge_cls.return_value)
-            bge_cls.assert_called_once_with()
-            decision_cls.assert_not_called()
+    def test_blank_keys_file_env_falls_back_to_environment(self):
+        env = {"GIDEON_GEMINI_KEYS_FILE": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": " k1 , k2 , k1 "}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(gemini_api_keys(), ("k1", "k2"))
 
 
 if __name__ == "__main__":

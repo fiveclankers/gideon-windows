@@ -136,7 +136,10 @@ class TestDailyDriverFileAndWhatsAppWorkflows(unittest.TestCase):
             wa.save_contact("Dad", "+919990609333", aliases=["Father", "Papa"], trusted=True, path=contacts_path)
             sess_dir = wa_dir / "session"
             sess_dir.mkdir()
-            (sess_dir / "creds.json").write_text("{}", encoding="utf-8")
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"me": {"id": "919999999999:1@s.whatsapp.net"}, "registered": True}),
+                encoding="utf-8",
+            )
 
             sent_cmds: list[list[str]] = []
 
@@ -237,7 +240,10 @@ class TestDailyDriverFileAndWhatsAppWorkflows(unittest.TestCase):
             wa.save_contact("Dad", "+919990609333", trusted=True, path=contacts_path)
             sess_dir = wa_dir / "session"
             sess_dir.mkdir()
-            (sess_dir / "creds.json").write_text("{}", encoding="utf-8")
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"me": {"id": "919999999999:1@s.whatsapp.net"}, "registered": True}),
+                encoding="utf-8",
+            )
 
             sent_cmds: list[list[str]] = []
 

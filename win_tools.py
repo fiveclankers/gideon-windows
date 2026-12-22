@@ -105,6 +105,7 @@ _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _VK_CONTROL = 0x11
 _VK_V = 0x56
+_VK_RMENU = 0xA5
 _RELEASE_MODIFIER_VKS = (0xA5, 0xA1, 0xA4, 0xA0, 0x5B, 0x5C)  # RMENU, RSHIFT, LMENU, LSHIFT, LWIN, RWIN
 _EXTENDED_VKS = frozenset({0xA5, 0xA3, 0x5B, 0x5C})
 _WM_CLOSE = 0x0010
@@ -227,6 +228,7 @@ _WINDOW_TARGET_ALIASES: dict[str, tuple[str, ...]] = {
     "notes": ("notepad.exe", "notepad"),
     "discord": ("discord", "discord.exe"),
     "spotify": ("spotify", "spotify.exe"),
+    "mpv": ("mpv", "mpv.exe"),
     "obsidian": ("obsidian", "obsidian.exe"),
 }
 
@@ -692,21 +694,20 @@ def _compact_alnum(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text or "").casefold())
 
 
-def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional[dict[str, Any]]:
+def _match_window_targets(windows: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
     cleaned = " ".join(str(target or "").split()).strip()
     cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
     cleaned = re.sub(r"\s+window$", "", cleaned, flags=re.I).strip()
     if not cleaned:
-        return None
+        return []
 
     q = cleaned.casefold()
     q_compact = _compact_alnum(q)
     q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", q) if tok]
     aliases = _WINDOW_TARGET_ALIASES.get(q, ())
 
-    best_score = 0
-    best_win: Optional[dict[str, Any]] = None
-    for win in windows:
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for win_idx, win in enumerate(windows):
         title_cf = str(win.get("title") or "").casefold()
         proc_cf = str(win.get("process") or "").casefold()
         proc_stem = Path(proc_cf).stem if proc_cf else ""
@@ -734,21 +735,174 @@ def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional
             elif len(q_compact) >= 4 and (q_compact in title_alnum or q_compact in proc_alnum):
                 score = 150
 
-        if score > best_score:
-            best_score = score
-            best_win = win
+        if score > 0:
+            scored.append((score, win_idx, win))
 
-    return best_win
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [win for _score, _win_idx, win in scored]
 
 
-def _focus_hwnd(user32: Any, hwnd: int) -> None:
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, _SW_RESTORE)
+def _match_window_target(windows: list[dict[str, Any]], target: str) -> Optional[dict[str, Any]]:
+    hits = _match_window_targets(windows, target)
+    return hits[0] if hits else None
+
+
+def _iter_running_processes() -> list[dict[str, Any]]:
+    """Enumerate running processes as ``[{'pid': int, 'name': str}, ...]``."""
+    procs: list[dict[str, Any]] = []
     try:
-        user32.BringWindowToTop(hwnd)
-    except Exception:
-        pass
-    user32.SetForegroundWindow(hwnd)
+        import psutil  # type: ignore[import-untyped]
+    except ImportError:
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                creationflags=creationflags,
+            )
+            if out.returncode == 0 and out.stdout:
+                import csv
+                import io
+
+                for row in csv.reader(io.StringIO(out.stdout)):
+                    if len(row) >= 2 and row[0].strip():
+                        try:
+                            pid_val = int(row[1].strip())
+                        except ValueError:
+                            continue
+                        procs.append({"pid": pid_val, "name": row[0].strip()})
+        except Exception:
+            pass
+        return procs
+
+    no_such = getattr(psutil, "NoSuchProcess", Exception)
+    access_denied = getattr(psutil, "AccessDenied", Exception)
+    zombie = getattr(psutil, "ZombieProcess", Exception)
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            info = getattr(proc, "info", None) or {}
+            pid_val = int(info.get("pid") or 0)
+            name_val = str(info.get("name") or "").strip()
+            if pid_val > 0 and name_val:
+                procs.append({"pid": pid_val, "name": name_val})
+        except (no_such, access_denied, zombie):
+            continue
+        except Exception:
+            continue
+    return procs
+
+
+def is_process_running(target: str) -> dict[str, Any]:
+    """Check whether any running OS process matches ``target`` (alias-aware)."""
+    cleaned = " ".join(str(target or "").split()).strip()
+    cleaned = re.sub(r"^(?:the|my)\s+", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"\s+(?:window|app|application|process)$", "", cleaned, flags=re.I).strip()
+    if not cleaned:
+        return {
+            "ok": False,
+            "target": "",
+            "running": False,
+            "count": 0,
+            "processes": [],
+            "error": "Empty process target",
+        }
+
+    q = cleaned.casefold()
+    q_stem = q[:-4] if q.endswith(".exe") else q
+    q_compact = _compact_alnum(q_stem)
+    aliases = _WINDOW_TARGET_ALIASES.get(q) or _WINDOW_TARGET_ALIASES.get(q_stem) or ()
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    seen_pids: set[int] = set()
+    for proc in _iter_running_processes():
+        pid_val = int(proc.get("pid") or 0)
+        name = str(proc.get("name") or "").strip()
+        if pid_val <= 0 or not name or pid_val in seen_pids:
+            continue
+        proc_cf = name.casefold()
+        proc_stem = proc_cf[:-4] if proc_cf.endswith(".exe") else proc_cf
+        proc_alnum = _compact_alnum(proc_stem)
+
+        score = 0
+        if proc_cf == q or proc_stem == q_stem:
+            score = 500
+        elif len(q_compact) >= 3 and proc_alnum == q_compact:
+            score = 480
+        elif aliases:
+            for idx, al in enumerate(aliases):
+                al_cf = al.casefold()
+                al_stem = al_cf[:-4] if al_cf.endswith(".exe") else al_cf
+                if proc_cf == al_cf or proc_stem == al_stem:
+                    score = max(score, 450 - idx)
+                    break
+                if len(al_stem) >= 4 and " " in al_stem and proc_stem.startswith(al_stem):
+                    score = max(score, 400 - idx)
+                    break
+        if score == 0 and len(q_stem) >= 5 and proc_stem.startswith(q_stem):
+            score = 200
+
+        if score > 0:
+            seen_pids.add(pid_val)
+            scored.append((score, pid_val, {"pid": pid_val, "name": name}))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    matches = [item[2] for item in scored]
+    return {
+        "ok": True,
+        "target": cleaned,
+        "running": bool(matches),
+        "count": len(matches),
+        "processes": matches,
+    }
+
+
+def _no_window_error_payload(act: str, clean_target: str) -> dict[str, Any]:
+    proc_info = is_process_running(clean_target)
+    procs = list(proc_info.get("processes") or [])
+    has_proc = bool(procs)
+    if has_proc:
+        names = sorted({str(p.get("name") or "") for p in procs if p.get("name")})
+        proc_label = ", ".join(names[:2]) or clean_target
+        err = f"No open window matching '{clean_target}' (process {proc_label} is running in background)"
+    else:
+        err = f"No open window matching '{clean_target}'"
+    return {
+        "ok": False,
+        "action": act,
+        "error": err,
+        "running_process": has_proc,
+        "processes": procs,
+    }
+
+
+def _focus_hwnd(
+    user32: Any,
+    hwnd: int,
+    *,
+    attempts: int = 3,
+    retry_delay_s: float = 0.04,
+) -> int:
+    """Restore/focus ``hwnd`` using bounded retries without AttachThreadInput or fake VK_MENU."""
+    target_hwnd = int(hwnd)
+    total_attempts = max(1, int(attempts))
+    fg_after = 0
+    for attempt in range(total_attempts):
+        if attempt > 0 and retry_delay_s > 0:
+            time.sleep(retry_delay_s)
+        if user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, _SW_RESTORE)
+        try:
+            user32.BringWindowToTop(target_hwnd)
+        except Exception:
+            pass
+        user32.SetForegroundWindow(target_hwnd)
+        fg_after = int(user32.GetForegroundWindow() or 0)
+        if fg_after == target_hwnd:
+            break
+    return fg_after
 
 
 def window_control(action: str, target: str = "") -> dict[str, Any]:
@@ -761,7 +915,7 @@ def window_control(action: str, target: str = "") -> dict[str, Any]:
     elif act == "max":
         act = "maximize"
 
-    if act not in {"minimize", "maximize", "restore", "close", "switch", "list"}:
+    if act not in {"minimize", "maximize", "restore", "close", "switch", "list", "check"}:
         return {"ok": False, "error": f"Unknown window action: {action}"}
 
     try:
@@ -787,46 +941,103 @@ def window_control(action: str, target: str = "") -> dict[str, Any]:
                 "windows": cleaned_list,
             }
 
+        if act == "check":
+            if not clean_target:
+                return {
+                    "ok": False,
+                    "action": "check",
+                    "error": "Specify an app or window name to check",
+                    "silent": False,
+                }
+            windows = _enum_top_windows(user32, kernel32, include_protected=False)
+            matched_windows = [
+                {
+                    "hwnd": w["hwnd"],
+                    "title": w["title"],
+                    "process": w["process"],
+                    "pid": w["pid"],
+                    "minimized": w["minimized"],
+                }
+                for w in _match_window_targets(windows, clean_target)
+            ]
+            proc_info = is_process_running(clean_target)
+            matched_procs = list(proc_info.get("processes") or [])
+            running = bool(matched_windows or matched_procs)
+            if matched_windows:
+                if len(matched_windows) == 1:
+                    w0 = matched_windows[0]
+                    if w0["minimized"]:
+                        message = f"{clean_target} is open (minimized)."
+                    else:
+                        message = f"{clean_target} is open ({w0['title']})."
+                else:
+                    message = f"{clean_target} has {len(matched_windows)} open windows."
+            elif matched_procs:
+                names = sorted({str(p.get("name") or "") for p in matched_procs if p.get("name")})
+                proc_label = ", ".join(names[:2]) or clean_target
+                message = f"{clean_target} is running in the background ({proc_label}) with no visible window."
+            else:
+                message = f"{clean_target} is not running."
+            return {
+                "ok": True,
+                "action": "check",
+                "target": clean_target,
+                "running": running,
+                "window_found": bool(matched_windows),
+                "process_found": bool(matched_procs),
+                "windows": matched_windows,
+                "processes": matched_procs,
+                "silent": False,
+                "message": message,
+            }
+
         if act == "switch":
             windows = _enum_top_windows(user32, kernel32, include_protected=False)
             if clean_target:
                 chosen = _match_window_target(windows, clean_target)
                 if not chosen:
-                    return {
-                        "ok": False,
-                        "action": "switch",
-                        "error": f"No open window matching '{clean_target}'",
-                    }
+                    return _no_window_error_payload("switch", clean_target)
             else:
                 fg_hwnd = int(user32.GetForegroundWindow() or 0)
-                candidates = [
+                non_minimized = [
                     w for w in windows
                     if not w["minimized"] and w["hwnd"] != fg_hwnd
+                ]
+                candidates = non_minimized or [
+                    w for w in windows
+                    if w["hwnd"] != fg_hwnd
                 ]
                 if not candidates:
                     return {
                         "ok": False,
                         "action": "switch",
-                        "error": "No other non-minimized window to switch to",
+                        "error": "No other window to switch to",
                     }
                 chosen = candidates[0]
 
             target_hwnd = int(chosen["hwnd"])
-            _focus_hwnd(user32, target_hwnd)
-            fg_after = int(user32.GetForegroundWindow() or 0)
-            if fg_after != target_hwnd:
-                for _ in range(5):
-                    time.sleep(0.01)
-                    fg_after = int(user32.GetForegroundWindow() or 0)
-                    if fg_after == target_hwnd:
-                        break
+            fg_after = _focus_hwnd(user32, target_hwnd)
+            verified = fg_after == target_hwnd
+            if not verified:
+                label = str(chosen.get("title") or chosen.get("process") or target_hwnd).strip()
+                return {
+                    "ok": False,
+                    "action": "switch",
+                    "hwnd": target_hwnd,
+                    "title": chosen["title"],
+                    "process": chosen["process"],
+                    "verified_foreground": False,
+                    "foreground_hwnd": fg_after,
+                    "silent": False,
+                    "error": f"Windows prevented switching foreground focus to '{label}'",
+                }
             return {
                 "ok": True,
                 "action": "switch",
                 "hwnd": target_hwnd,
                 "title": chosen["title"],
                 "process": chosen["process"],
-                "verified_foreground": fg_after == target_hwnd,
+                "verified_foreground": True,
                 "foreground_hwnd": fg_after,
                 "silent": True,
             }
@@ -837,11 +1048,7 @@ def window_control(action: str, target: str = "") -> dict[str, Any]:
             windows = _enum_top_windows(user32, kernel32, include_protected=include_prot)
             chosen = _match_window_target(windows, clean_target)
             if not chosen:
-                return {
-                    "ok": False,
-                    "action": act,
-                    "error": f"No open window matching '{clean_target}'",
-                }
+                return _no_window_error_payload(act, clean_target)
             hwnd = int(chosen["hwnd"])
             title = str(chosen["title"])
             proc_name = str(chosen["process"])
@@ -996,6 +1203,18 @@ def _make_keyboard_input(vk: int, *, keyup: bool = False) -> _INPUT:
     inp.type = _INPUT_KEYBOARD
     inp.union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
     return inp
+
+
+def release_ralt_keyup() -> bool:
+    """Emit a single extended KEYUP event for VK_RMENU (0xA5) only (preserves AltGr/Ctrl/Shift/LAlt)."""
+    try:
+        user32, _kernel32 = _win32()
+        evt = _make_keyboard_input(_VK_RMENU, keyup=True)
+        arr = (_INPUT * 1)(evt)
+        sent = int(user32.SendInput(1, ctypes.byref(arr), ctypes.sizeof(_INPUT)))
+        return sent == 1
+    except Exception:
+        return False
 
 
 def paste_text(
@@ -2176,7 +2395,7 @@ def _parse_ego_json_tail(ok: bool, out: str) -> Any:
 
 def _query_ego_spaces(*, timeout_s: float = 5.0) -> list[dict[str, Any]]:
     ok, out = _run_ego_browser_script(
-        "const spaces = await listTaskSpaces();\nconsole.log(JSON.stringify(spaces));\n",
+        "const saved = (await profiles()).map(p => ({profileName:p.name, profileId:p.id, saved:true}));\nconst spaces = await listTaskSpaces();\nconsole.log(JSON.stringify([...saved, ...spaces]));\n",
         timeout_s=timeout_s,
     )
     parsed = _parse_ego_json_tail(ok, out)
@@ -2187,30 +2406,18 @@ def _query_ego_spaces(*, timeout_s: float = 5.0) -> list[dict[str, Any]]:
 
 def _match_ego_space(spaces: list[dict[str, Any]], ego_space: str) -> Optional[dict[str, Any]]:
     want_cf = " ".join(str(ego_space or "").split()).strip().casefold()
-    want_alnum = _compact_alnum(want_cf)
-    want_tokens = [tok for tok in re.split(r"[^a-z0-9]+", want_cf) if tok]
     if not want_cf:
         return None
-    for sp in spaces:
-        for field in ("name", "profileName"):
-            val = " ".join(str(sp.get(field) or "").split()).strip()
-            if not val:
-                continue
-            if val.casefold() == want_cf or (want_alnum and _compact_alnum(val) == want_alnum):
-                return sp
-    for sp in spaces:
-        for field in ("name", "profileName"):
-            val = " ".join(str(sp.get(field) or "").split()).strip().casefold()
-            val_tokens = [tok for tok in re.split(r"[^a-z0-9]+", val) if tok]
-            if (
-                len(val) >= 4
-                and len(want_cf) >= 4
-                and want_tokens
-                and val_tokens
-                and (all(t in val_tokens for t in want_tokens) or all(t in want_tokens for t in val_tokens))
-            ):
-                return sp
-    return None
+
+    def exact(value):
+        return " ".join(str(value or "").split()).casefold() == want_cf
+
+    # A task title in another profile must never shadow a saved profile.
+    saved = [s for s in spaces if s.get("saved") and exact(s.get("profileName"))]
+    if saved:
+        return saved[0] if len(saved) == 1 and saved[0].get("profileId") else None
+    matches = [s for s in spaces if exact(s.get("profileName")) or exact(s.get("name"))]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _find_open_window_for_bookmark(
@@ -2318,7 +2525,7 @@ def _open_url_in_ego_space(url: str, ego_space: str, bookmark_name: str = "") ->
 
     profile_id = str(matched.get("profileId") or "").strip()
     ego_exe = _find_ego_exe()
-    if ego_exe and profile_id:
+    if ego_exe and profile_id and not matched.get("saved"):
         subprocess.Popen(
             [ego_exe, f"--profile-directory={profile_id}", url],
             creationflags=creationflags,
@@ -2346,7 +2553,9 @@ def _open_url_in_ego_space(url: str, ego_space: str, bookmark_name: str = "") ->
             f"const p1 = task.page('p1');\n"
             f"await p1.goto({url_js});\n"
             f"const finalUrl = typeof p1.url === 'function' ? await p1.url() : '';\n"
-            f"await task.finish({{ keep: 'all' }});\n"
+            f"const valid = new URL(finalUrl).hostname.toLowerCase() === targetHost;\n"
+            f"await task.finish({{ keep: valid ? 'all' : [] }});\n"
+            f"if (!valid) throw new Error('Unexpected bookmark destination');\n"
             f"console.log(JSON.stringify({{ ok: true, targetHost, finalUrl }}));\n"
         )
         ok, out = _run_ego_browser_script(script, timeout_s=12.0)

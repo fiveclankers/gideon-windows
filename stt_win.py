@@ -13,7 +13,8 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from difflib import SequenceMatcher
 import inspect
 import io
 import json
@@ -491,6 +492,61 @@ def _strip_sealed_prefix(incoming: str, segments: Sequence["LiveSegment"]) -> st
     return cleaned
 
 
+def _match_revised_sealed_suffix(incoming: str, segments: Sequence["LiveSegment"]) -> Optional[int]:
+    """Return ``start_idx`` if ``incoming`` is a SMART-mode revised cumulative version of ``segments[start_idx:]``.
+
+    Gemini ``gemini-transcribe-live-1`` (``mode="SMART"``) periodically revises a word
+    (e.g. ``"don't not"`` -> ``"don't mean"``) or replaces a pause-boundary artifact
+    (e.g. ``"Over and out."``) when re-emitting its cumulative ``inputTranscription``.
+    Exact prefix stripping fails on that 1-word edit and would otherwise duplicate the
+    entire prior paragraph. This detector requires strong word-level alignment so genuine
+    distinct sentences sharing a 6-word opening are never merged.
+    """
+    cleaned = incoming.strip()
+    if not cleaned or not segments:
+        return None
+    inc_words = _normalize_transcript_prefix(cleaned).split()
+    if len(inc_words) < 6:
+        return None
+
+    for start_idx in range(len(segments)):
+        cand = " ".join(seg.text for seg in segments[start_idx:] if seg.text)
+        cand_words = _normalize_transcript_prefix(cand).split()
+        n_cand = len(cand_words)
+        if n_cand < 6:
+            continue
+
+        # Count exact leading word match
+        lcp = 0
+        for a_w, b_w in zip(cand_words, inc_words):
+            if a_w == b_w:
+                lcp += 1
+            else:
+                break
+
+        # Signal A: revised cumulative prefix (same or longer continuation)
+        prefix_slice = inc_words[: min(len(inc_words), n_cand + 4)]
+        sm_prefix = SequenceMatcher(None, cand_words, prefix_slice, autojunk=False)
+        matched = sum(b.size for b in sm_prefix.get_matching_blocks())
+        coverage = matched / float(n_cand)
+
+        if n_cand >= 10 and lcp >= 4 and coverage >= 0.80:
+            return start_idx
+        if n_cand >= 6 and lcp >= 3 and len(inc_words) >= n_cand and coverage >= 0.85:
+            return start_idx
+
+        # Signal B: revised replacement slightly shorter than prior sealed text (e.g. stutter removed)
+        if n_cand >= 10 and len(inc_words) >= int(0.75 * n_cand) and lcp >= 4:
+            if SequenceMatcher(None, cand_words, inc_words, autojunk=False).ratio() >= 0.82:
+                return start_idx
+
+        # Signal C: first word(s) edited (e.g. capitalization/contraction split) on a long near-identical paragraph
+        if n_cand >= 14 and coverage >= 0.88 and len(inc_words) >= int(0.85 * n_cand):
+            return start_idx
+
+    return None
+
+
 @dataclass(frozen=True)
 class LiveSegment:
     text: str
@@ -507,6 +563,7 @@ class LiveSessionResult:
     transport_events: int
     active_s: float
     overflows: int
+    peak_draft_words: int = 0
 
     @property
     def text(self) -> str:
@@ -514,7 +571,7 @@ class LiveSessionResult:
 
     @property
     def verified(self) -> bool:
-        return self.reason in {"completed", "already_final_before_release"}
+        return self.reason in {"completed", "already_final_before_release", "sealed_filler_tail"}
 
 
 @dataclass(frozen=True)
@@ -575,6 +632,7 @@ class GeminiTranscribeLiveSession:
         self._finish_requested = False
         self._audio_stream_end_sent = False
         self._last_interim = ""
+        self._peak_draft_words = 0
         self._segments: list[LiveSegment] = []
         self._captured = self._last_speech = self._final_byte = 0
         self._events = self._transport = self._overflows = 0
@@ -691,11 +749,33 @@ class GeminiTranscribeLiveSession:
     def finish_result(self, timeout_s: float = 3.5, *, failure: str = "") -> LiveSessionResult:
         with self._lock:
             early = self._continuous and self._sealed_locked()
+            unsealed_start_s = self._active_s - max(self._sealed_s, self._final_s)
+            filler_tail_candidate = bool(
+                self._continuous
+                and self._segments
+                and not self._active_segment
+                and not self._pending_interim
+                and not self._overflows
+                and unsealed_start_s <= 1.0
+            )
             self._finish_requested = True
             started = self._started and not self._cancelled
         self._wake_async_loop()
-        done = started and not failure and self._done_event.wait(min(timeout_s, .9) if early else timeout_s)
+        wait_limit = min(timeout_s, 0.9) if (early or filler_tail_candidate) else timeout_s
+        done = started and not failure and self._done_event.wait(wait_limit)
+        tail_diag: Optional[tuple[float, int, bool, int, bool, int]] = None
         with self._lock:
+            unsealed_s = self._active_s - max(self._sealed_s, self._final_s)
+            still_filler_tail = bool(
+                self._continuous
+                and self._segments
+                and not self._active_segment
+                and not self._pending_interim
+                and self._audio_stream_end_sent
+                and self._bytes_sent == self._captured
+                and not self._overflows
+                and unsealed_s <= 1.0
+            )
             if failure:
                 reason = failure
             elif self._cancelled:
@@ -706,14 +786,31 @@ class GeminiTranscribeLiveSession:
                 reason = "incomplete_audio"
             elif early and self._sealed_locked() and self._audio_stream_end_sent:
                 reason = "already_final_before_release"
+            elif not done and still_filler_tail:
+                reason = "sealed_filler_tail"
             elif not done:
                 reason = "tail_timeout"
+                tail_diag = (
+                    unsealed_s,
+                    len(self._segments),
+                    self._pending_interim,
+                    len(self._active_segment),
+                    self._audio_stream_end_sent,
+                    max(0, self._captured - self._bytes_sent),
+                )
             elif self._generation_complete and (self._sealed_locked() or (not self._last_speech and not self._pending_interim and not self._active_segment)):
                 reason = "completed"
             else:
                 reason = "incomplete_audio"
             result = LiveSessionResult(reason, tuple(self._segments), self._captured, self._bytes_sent,
-                                       self._events, self._transport, self._active_s, self._overflows)
+                                        self._events, self._transport, self._active_s, self._overflows,
+                                        self._peak_draft_words)
+        if tail_diag is not None:
+            logger.info(
+                "[Dictation] tail_timeout detail: unsealed=%.2fs segments=%d pending_interim=%s "
+                "active_seg_len=%d end_sent=%s sent_deficit=%d",
+                *tail_diag,
+            )
         if not done:
             self.cancel()
         return result
@@ -824,14 +921,30 @@ class GeminiTranscribeLiveSession:
         self._active_segment = f"{prev} {cleaned}".strip()
 
     def _commit_active_segment_locked(self) -> None:
-        seg = _strip_sealed_prefix(self._active_segment.strip(), self._segments)
+        raw = self._active_segment.strip()
         self._active_segment = ""
+        if not raw:
+            return
+        seg = _strip_sealed_prefix(raw, self._segments)
         if not seg:
             if self._segments:
                 self._sealed_byte = max(self._sealed_byte, self._final_byte)
                 self._sealed_s = max(self._sealed_s, self._final_s)
                 self._last_final = ""
             return
+        if seg == raw and self._segments:
+            rev_idx = _match_revised_sealed_suffix(raw, self._segments)
+            if rev_idx is not None:
+                replaced_n = len(self._segments) - rev_idx
+                self._segments[rev_idx:] = [LiveSegment(raw, self._final_byte)]
+                self._sealed_byte = max(self._sealed_byte, self._final_byte)
+                self._sealed_s = max(self._sealed_s, self._final_s)
+                self._last_final = ""
+                logger.info(
+                    "[Dictation] Replaced %d revised sealed segment(s) with updated cumulative final",
+                    replaced_n,
+                )
+                return
         self._segments.append(LiveSegment(seg, self._final_byte))
         self._sealed_byte = max(self._sealed_byte, self._final_byte)
         self._sealed_s = self._final_s
@@ -851,8 +964,12 @@ class GeminiTranscribeLiveSession:
                     preview = f"{accumulated} {stripped}".strip() if stripped else accumulated
                 elif not cleaned.startswith(accumulated):
                     preview = f"{accumulated} {cleaned}"
-            if preview == self._last_interim:
+            if preview == self._last_interim or (
+                self._continuous and
+                _normalize_transcript_prefix(preview) == _normalize_transcript_prefix(self._last_interim)
+            ):
                 return
+            self._peak_draft_words = max(self._peak_draft_words, len(preview.split()))
             self._pending_interim = True
             self._events += 1
             self._progress_s = self._sent_active_s
@@ -1053,6 +1170,17 @@ class GeminiTranscribeLiveSession:
                     self._commit_active_segment_locked()
                     end_sent = self._audio_stream_end_sent
                     continuous = self._continuous
+                    if (
+                        continuous
+                        and end_sent
+                        and self._segments
+                        and not self._active_segment
+                        and not self._pending_interim
+                        and (self._active_s - max(self._sealed_s, self._final_s)) <= 1.25
+                    ):
+                        # Trailing sigh/breath/filler after the last confirmed segment:
+                        # Gemini completed the turn after audioStreamEnd with no pending draft.
+                        self._sealed_byte = max(self._sealed_byte, self._bytes_sent)
                     if not continuous or (end_sent and self._sealed_locked()):
                         self._generation_complete = True
                         return
@@ -1136,6 +1264,10 @@ class GeminiTranscribeLiveSession:
         finally:
             with self._lock:
                 self._ready = False
+                # A verified stream end needn't wait for the socket close handshake.
+                if (self._continuous and self._audio_stream_end_sent and self._generation_complete
+                        and not self._failed and not self._cancelled):
+                    self._done_event.set()
             await _close_ws_connection(ws, cm)
 
 
@@ -1150,6 +1282,22 @@ def _join_overlap(left: str, right: str) -> str:
         if (tail[:-1] == head[:-1] and len(tail[-1]) >= 3
                 and head[-1].startswith(tail[-1])):
             return " ".join(a[:-1] + b[n-1:])
+    # Handle 1-2 garbled cut-off words at the forced-rollover seam (e.g.
+    # "... like the entire code's page" + "Like the entire codebase..."):
+    norm_a = [_normalize_transcript_prefix(w) for w in a]
+    norm_b = [_normalize_transcript_prefix(w) for w in b]
+    for drop_a in (1, 2):
+        if len(a) <= drop_a + 2:
+            continue
+        for k in range(min(8, len(a) - drop_a, len(b)), 2, -1):
+            if norm_a[len(a) - drop_a - k : len(a) - drop_a] == norm_b[:k] and any(norm_b[:k]):
+                return " ".join(a[: len(a) - drop_a - k] + b)
+    for drop_b in (1, 2):
+        if len(b) <= drop_b + 2:
+            continue
+        for k in range(min(8, len(a), len(b) - drop_b), 2, -1):
+            if norm_a[len(a) - k :] == norm_b[drop_b : drop_b + k] and any(norm_a[len(a) - k :]):
+                return " ".join(a + b[drop_b + k :])
     return " ".join(a + b)
 
 
@@ -1191,11 +1339,12 @@ class ContinuousLiveTranscriber:
             del self.tail[:-tail_cap]
         age = self.window / self.bps
         quiet_text, unsealed, pause = session.progress()
-        # A changing interim can precede a delayed final. Bound that grace too.
-        stalled = quiet_text >= 8 or unsealed >= 16
+        # Long utterances may produce only revisions until audioStreamEnd.
+        # Normal rollover bounds the wait for a final without aborting the stream.
+        stalled = quiet_text >= 8
         if self._retrying and (session.is_ready or session._transport > 0 or session._events > 0):
             self._retrying = False
-        if quiet_text >= 5 or unsealed >= 12:
+        if quiet_text >= 5:
             self.health = "Live stalled"
         elif self._retrying:
             self.health = "Retrying"
@@ -1206,9 +1355,14 @@ class ContinuousLiveTranscriber:
             if self.next_session:
                 self.next_session.start_preconnect()
         natural = age >= 30 and pause >= .4
-        if not (natural or age >= 45 or stalled or session.failed):
+        # Ask for a final earlier on uninterrupted monologues. Keep the
+        # overlap and verification path used for ordinary mid-word switches.
+        long_draft = age >= 35 and unsealed >= 20
+        if not (natural or long_draft or age >= 45 or stalled or session.failed):
             return
         failure = "speech_progress_stalled" if stalled and not session.failed else ""
+        logger.info("[Dictation] rotate age=%.2fs unchanged=%.2fs unsealed=%.2fs pause=%.2fs failed=%s",
+                    age, quiet_text, unsealed, pause, session.failed)
         self._retire(failure)
         self.current = self.next_session
         self.next_session = None
@@ -1246,18 +1400,79 @@ class ContinuousLiveTranscriber:
         self._resolved = True
         if self.next_session:
             self.next_session.cancel()
+        tail_session = None
         if self.current and self.pending and self.window == 0:
             self.current.cancel()
             self.current = None
         else:
+            tail_session = self.current
             self._retire()
-        self.pool.shutdown(wait=True)
+
+        futures = [f for _, f in self.pending]
+        hedge_future: Optional[Future[str]] = None
+        hedge_done_ev = threading.Event()
+        hedge_early_win = False
+        try:
+            hedge_delay_s = float(os.environ.get("GIDEON_STT_HEDGE_DELAY_S", "0.9"))
+        except ValueError:
+            hedge_delay_s = 0.9
+        try:
+            hedge_cutover_s = float(os.environ.get("GIDEON_STT_HEDGE_CUTOVER_S", "1.35"))
+        except ValueError:
+            hedge_cutover_s = 1.35
+
+        t_resolve = time.monotonic()
+        if futures and pcm and hedge_delay_s > 0.0:
+            _done, not_done = wait_futures(futures, timeout=hedge_delay_s)
+            if not_done:
+                # Start hedged batch fallback in parallel so a stalled Gemini tail
+                # doesn't incur a full serial 3.5s timeout + Groq upload delay.
+                hedge_future = Future()
+
+                def _run_hedge() -> None:
+                    try:
+                        hedge_future.set_result(fallback())
+                    except BaseException as exc:
+                        hedge_future.set_exception(exc)
+                    finally:
+                        hedge_done_ev.set()
+
+                threading.Thread(target=_run_hedge, name="dict-hedge", daemon=True).start()
+                while not_done:
+                    elapsed = time.monotonic() - t_resolve
+                    if hedge_done_ev.is_set() and elapsed >= hedge_cutover_s:
+                        # Gemini is still stuck well past normal completion and Groq returned usable text.
+                        try:
+                            _cand = str(hedge_future.result() or "").strip()
+                        except Exception:
+                            _cand = ""
+                        if _cand:
+                            hedge_early_win = True
+                            if tail_session is not None:
+                                tail_session.cancel()
+                            break
+                    step = 0.05
+                    _d2, not_done = wait_futures(list(not_done), timeout=step)
+
+        self.pool.shutdown(wait=not hedge_early_win)
+        if hedge_early_win and hedge_future is not None:
+            logger.warning(
+                "[Dictation] rollovers=%d fallback=tail_timeout (hedged cutover at %.2fs)",
+                max(0, len(self.pending) - 1),
+                time.monotonic() - t_resolve,
+            )
+            if self.on_recovering:
+                self.on_recovering()
+            self.result = DictationResult(hedge_future.result(), backend, (), "tail_timeout")
+            return self.result
+
         sessions = tuple(f.result() for _, f in self.pending)
         text = reason = ""
         covered = 0
         for i, (result, (overlap, _)) in enumerate(zip(sessions, self.pending)):
             covered += result.captured_bytes - overlap
-            sparse = result.active_s >= 8 and len(result.text.split()) < 1.2 * result.active_s
+            words = len(result.text.split())
+            sparse = result.active_s >= 8 and words < 1.2 * result.active_s
             logger.info("[Dictation] session=%d captured=%.2fs sent=%.2fs active=%.2fs events=%d rx=%d "
                         "sealed=%d overflow=%d overlap=%.2fs sparse=%s reason=%s",
                         i, result.captured_bytes/self.bps, result.sent_bytes/self.bps, result.active_s,
@@ -1265,6 +1480,9 @@ class ContinuousLiveTranscriber:
                         result.overflows, overlap/self.bps, sparse, result.reason)
             if not result.verified:
                 reason = reason or result.reason
+            elif (result.peak_draft_words - words >= 12 and words < .6 * result.peak_draft_words):
+                # Sent bytes alone cannot prove that Gemini kept the whole draft.
+                reason = reason or "truncated_final"
             elif result.active_s and is_hallucination(result.text):
                 reason = reason or "incomplete_audio"
             text = _join_overlap(text, result.text) if overlap else (text + " " + result.text).strip()
@@ -1276,7 +1494,8 @@ class ContinuousLiveTranscriber:
             logger.warning("[Dictation] rollovers=%d fallback=%s", max(0, len(sessions)-1), reason)
             if self.on_recovering:
                 self.on_recovering()
-            self.result = DictationResult(fallback(), backend, sessions, reason)
+            fb_text = hedge_future.result() if hedge_future is not None else fallback()
+            self.result = DictationResult(fb_text, backend, sessions, reason)
         else:
             self.result = DictationResult(text, "gemini_transcribe_live", sessions)
         return self.result

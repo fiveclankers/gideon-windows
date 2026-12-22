@@ -43,6 +43,7 @@ MPV_SMTC_SCRIPT = ROOT / "scripts" / "mpv_smtc_metadata.lua"
 _ONLINE_CACHE_DIR = RUNTIME_DIR / "online-cache"
 _PLAYBACK_GEN_PATH = RUNTIME_DIR / "music-mpv.gen"
 DEFAULT_LIMIT = 50
+DEFAULT_SHUFFLE_LIMIT = 75
 MPV_VOLUME = int(os.environ.get("GIDEON_MPV_VOLUME", "100"))
 _DEFAULT_RESCAN_TTL_S = 60.0
 _ONLINE_FALLBACK_MAX_DURATION_S = 900.0
@@ -1359,7 +1360,7 @@ def find_tracks(query: str, limit: int = 8) -> list[dict]:
     return [dict(track_summary(t), score=round(sc, 3)) for sc, _, t in scored[:max_limit]]
 
 
-_WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis)\s*[,:]?\s*", re.I)
+_WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis|jori)\s*[,:]?\s*", re.I)
 _POLITE_PREFIX_RE = re.compile(
     r"^(?:"
     r"(?:can|could|would|will)\s+you\s+(?:please\s+)?"
@@ -1528,10 +1529,26 @@ _EXACT_GENERIC_MUSIC_QUERIES = frozenset({
     "play some music",
     "put on some music",
     "put on something",
+    "put something on",
+    "put some music on",
+    "play a song",
+    "play a track",
+    "play a random song",
+    "play a random track",
+    "play some songs",
+    "play some tracks",
+    "play some tunes",
+    "play tunes",
+    "play whatever",
+    "play me something",
     "something",
     "something locally",
+    "something to listen to",
+    "something good",
     "anything",
     "anything locally",
+    "anything good",
+    "whatever",
     "local",
     "local music",
     "local songs",
@@ -1542,15 +1559,32 @@ _EXACT_GENERIC_MUSIC_QUERIES = frozenset({
     "my library",
     "all songs",
     "all tracks",
+    "a song",
+    "a track",
+    "song",
+    "songs",
+    "track",
+    "tracks",
+    "tunes",
+    "some songs",
+    "some tracks",
+    "some tunes",
+    "a random song",
+    "a random track",
     "random",
     "random music",
     "random song",
     "random track",
+    "random songs",
+    "random tracks",
+    "random tunes",
     "shuffle",
     "shuffle music",
     "shuffle my library",
     "shuffle local music",
     "shuffle library",
+    "shuffle all",
+    "shuffle everything",
 })
 
 _GENERIC_PLAY_UTTERANCES = _EXACT_GENERIC_MUSIC_QUERIES | frozenset({
@@ -1618,12 +1652,14 @@ def _is_generic_play_utterance(user_utterance: str) -> bool:
     tier0 = reflex_win.parse_tier0(raw)
     if isinstance(tier0, dict) and tier0.get("intent") == "music_play_local_shuffle":
         return True
+    if reflex_win.parse_fast_local_shuffle(raw) is not None:
+        return True
 
     cleaned = _WAKE_PREFIX_RE.sub("", raw).strip()
     cleaned = _POLITE_PREFIX_RE.sub("", cleaned).strip()
     cleaned = re.sub(r"^(?:yes|ready|yeah(?:\s*,\s*go)?)(?:\s*[?!.,:]+\s*|\s+)", "", cleaned, flags=re.I).strip()
     cleaned = re.sub(r"[.!?,\s]+$", "", cleaned).strip()
-    cleaned = re.sub(r"\s+(?:please|for\s+me|right\s+now|now)$", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r"(?:\s+(?:please|for\s+me|right\s+now|now|on\s+shuffle))+$", "", cleaned, flags=re.I).strip()
     norm = _normalize_generic_text(cleaned)
     if norm in _GENERIC_PLAY_UTTERANCES or norm in reflex_win._LOCAL_PLAY_LITERALS:
         return True
@@ -1642,13 +1678,29 @@ def normalize_play_music_request(
     raw_query = (query or "").strip()
     if norm_mode == "shuffle":
         return ("shuffle", "")
-    if norm_mode not in {"auto", "local"}:
-        return (norm_mode, raw_query)
 
     import reflex_win
 
     norm_query = _normalize_generic_text(raw_query)
-    if norm_query in _EXACT_GENERIC_MUSIC_QUERIES or norm_query in reflex_win._LOCAL_PLAY_LITERALS:
+    if norm_mode == "online":
+        invented_tokens = _INVENTED_GENERIC_MUSIC_QUERIES.get(norm_query)
+        if invented_tokens is not None and user_utterance.strip():
+            utt_lower = user_utterance.lower()
+            explicit_in_utterance = any(
+                re.search(rf"\b{re.escape(tok)}\b", utt_lower) for tok in invented_tokens
+            )
+            if not explicit_in_utterance and _is_generic_play_utterance(user_utterance):
+                return ("shuffle", "")
+        return (norm_mode, raw_query)
+
+    if norm_mode not in {"auto", "local"}:
+        return (norm_mode, raw_query)
+
+    if (
+        norm_query in _EXACT_GENERIC_MUSIC_QUERIES
+        or norm_query in reflex_win._LOCAL_PLAY_LITERALS
+        or reflex_win.parse_fast_local_shuffle(raw_query) is not None
+    ):
         return ("shuffle", "")
 
     invented_tokens = _INVENTED_GENERIC_MUSIC_QUERIES.get(norm_query)
@@ -1723,6 +1775,8 @@ def select_tracks(args) -> tuple[list[dict], dict]:
         limit = arg_limit
     elif playlist and playlist.get("limit") is not None:
         limit = playlist["limit"]
+    elif shuffle and not any((arg_track, moods, genres, artists, albums, searches)):
+        limit = DEFAULT_SHUFFLE_LIMIT
     else:
         limit = DEFAULT_LIMIT
 
@@ -2697,10 +2751,11 @@ def play_local_inprocess(
     mood=None,
     playlist=None,
     shuffle: bool = False,
-    limit: int = DEFAULT_LIMIT,
+    limit: int | None = None,
     append: bool = False,
 ) -> dict:
     """Select and play local tracks in-process without spawning a CLI subprocess."""
+    effective_limit = (DEFAULT_SHUFFLE_LIMIT if shuffle else DEFAULT_LIMIT) if limit is None else limit
     ns = argparse.Namespace(
         path=_opt_arg_list(path),
         search=_opt_arg_list(search),
@@ -2711,7 +2766,7 @@ def play_local_inprocess(
         track=None,
         album=None,
         shuffle=shuffle,
-        limit=limit,
+        limit=effective_limit,
         dry_run=False,
         online=False,
         append=append,

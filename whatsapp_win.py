@@ -50,6 +50,7 @@ FALLBACK_NODE_EXE = Path(r"C:\Users\cat\AppData\Local\Programs\nodejs-22.23.4\no
 MAX_WHATSAPP_DOC_BYTES = 100 * 1024 * 1024
 MAX_RECENT_SENT = 20
 DEFAULT_CONFIRM_TTL_S = 90.0
+DEFAULT_DELETE_CONFIRM_TTL_S = 120.0
 DEFAULT_STATUS_TIMEOUT_S = 10.0
 DEFAULT_SEND_TIMEOUT_S = 35.0
 DEFAULT_IDEMPOTENCY_TTL_S = 10.0
@@ -124,6 +125,60 @@ _RECENT_SENT_LOCK = threading.Lock()
 _WA_LIST_LOCK = threading.RLock()
 _WA_LAST_LISTED_ITEMS: list[dict[str, Any]] = []
 _WA_LAST_LIST_META: dict[str, Any] = {}
+
+
+def _mask_jid_py(jid: Any) -> Optional[str]:
+    if not jid:
+        return None
+    raw = str(jid)
+    user = raw.split("@", 1)[0].split(":", 1)[0]
+    digits = re.sub(r"\D", "", user)
+    if len(digits) < 4:
+        return "****"
+    return f"****{digits[-4:]}"
+
+
+def _read_local_session_status_py(session_dir: Path) -> dict[str, Any]:
+    """0ms Python mirror of wa_send.mjs readLocalSessionStatus(sessionDir)."""
+    creds_path = session_dir / "creds.json"
+    if not creds_path.is_file():
+        return {
+            "ok": True,
+            "linked": False,
+            "me": None,
+            "session_dir": str(session_dir),
+            "reason": "no_creds_file",
+        }
+    try:
+        raw = creds_path.read_text(encoding="utf-8")
+        creds = json.loads(raw)
+        if not isinstance(creds, dict):
+            return {
+                "ok": True,
+                "linked": False,
+                "me": None,
+                "session_dir": str(session_dir),
+                "reason": "invalid_creds:not_object",
+            }
+        me_obj = creds.get("me")
+        me_id = me_obj.get("id") if isinstance(me_obj, dict) else None
+        registered = creds.get("registered") is True
+        linked = bool(me_id and (registered or len(creds) > 3))
+        return {
+            "ok": True,
+            "linked": linked,
+            "me": _mask_jid_py(me_id),
+            "session_dir": str(session_dir),
+            "reason": "creds_present" if linked else "creds_unregistered",
+        }
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            "ok": True,
+            "linked": False,
+            "me": None,
+            "session_dir": str(session_dir),
+            "reason": f"invalid_creds:{exc}",
+        }
 
 
 def is_whatsapp_enabled() -> bool:
@@ -585,6 +640,9 @@ class WhatsAppSendManager:
         self._latest_confirm_id: Optional[str] = None
         self._consumed_ids: deque[str] = deque(maxlen=_MAX_TRACKED_TERMINAL_IDS)
         self._cancelled_ids: deque[str] = deque(maxlen=_MAX_TRACKED_TERMINAL_IDS)
+        self._pending_deletes: dict[str, dict[str, Any]] = {}
+        self._latest_delete_confirm_id: Optional[str] = None
+        self._consumed_delete_ids: deque[str] = deque(maxlen=_MAX_TRACKED_TERMINAL_IDS)
         self._recent_trusted_sends: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
         self._inflight_trusted: dict[tuple[str, tuple[str, ...]], threading.Event] = {}
 
@@ -667,11 +725,10 @@ class WhatsAppSendManager:
         }
 
     def get_courier_status(self, *, verify: bool = False) -> dict[str, Any]:
-        """Query the one-shot courier for local link status (optionally verifying online)."""
-        args = ["status"]
-        if verify:
-            args.append("--verify")
-        return self._invoke_courier(args, timeout_s=self._status_timeout_s)
+        """Return local link status in 0ms via Python creds.json inspection; verify=True runs Node online."""
+        if not verify:
+            return _read_local_session_status_py(self._effective_session_dir())
+        return self._invoke_courier(["status", "--verify"], timeout_s=self._status_timeout_s)
 
     def get_status(self, *, verify: bool = False) -> dict[str, Any]:
         """Return overall WhatsApp readiness (enabled flag, linked status, allowlist count)."""
@@ -1464,36 +1521,294 @@ class WhatsAppSendManager:
             trusted=False,
         )
 
-    def delete_message(self, recipient_or_id: str = "", count: int = 1) -> dict[str, Any]:
-        """Unsend ('Delete for Everyone') recent sent WhatsApp message(s) by contact, ID, or recency."""
-        if not is_whatsapp_enabled():
-            return {
-                "ok": False,
-                "status": "disabled",
-                "error": "WhatsApp integration is disabled (GIDEON_WHATSAPP_ENABLED=0).",
-            }
+    def _resolve_recent_sent_scope(
+        self,
+        recent: list[dict[str, Any]],
+        recipient_or_id: str,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Filter recent sent entries by contact, JID, exact message_id, or contact name.
 
-        courier_status = self.get_courier_status(verify=False)
-        if not courier_status.get("ok"):
-            return {
-                "ok": False,
-                "status": str(courier_status.get("status") or "courier_error"),
-                "error": str(courier_status.get("error") or "WhatsApp courier is unavailable."),
-            }
-        if not courier_status.get("linked"):
-            return {
-                "ok": False,
-                "status": "not_linked",
-                "error": "WhatsApp is not linked yet. Please scan the QR code to link your device first.",
-                "login_command": self.login_command(),
-            }
+        Returns ``(matching_entries_newest_first, is_exact_message_id_match)``.
+        """
+        newest_first = list(reversed(recent))
+        q = str(recipient_or_id or "").strip()
+        if not q:
+            return newest_first, False
 
+        contacts_path = self._effective_contacts_path()
+        contact = None
         try:
-            count_n = max(1, min(MAX_RECENT_SENT, int(count or 1)))
-        except (TypeError, ValueError):
-            count_n = 1
+            contact = resolve_contact(q, path=contacts_path)
+        except ValueError:
+            contact = None
 
+        if contact is not None:
+            return [m for m in newest_first if m.get("jid") == contact["jid"]], False
+        if "@" in q:
+            try:
+                _, norm_jid = normalize_phone_to_jid(q)
+                return [m for m in newest_first if m.get("jid") == norm_jid], False
+            except ValueError:
+                return [], False
+
+        by_id = [m for m in newest_first if m.get("message_id") == q]
+        if by_id:
+            return by_id[:1], True
+
+        q_key = _clean_query_key(q)
+        return [m for m in newest_first if _clean_query_key(m.get("contact_name", "")) == q_key], False
+
+    def _execute_delete_targets(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        recent_path: Path,
+        confirm_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Execute deletion of exact resolved message targets and reconcile partial failures."""
+        err = self._check_courier_ready()
+        if err is not None:
+            return err
+
+        grouped: list[tuple[str, list[dict[str, Any]]]] = []
+        jid_index: dict[str, int] = {}
+        for item in targets:
+            jid = item["jid"]
+            if jid not in jid_index:
+                jid_index[jid] = len(grouped)
+                grouped.append((jid, [item]))
+            else:
+                grouped[jid_index[jid]][1].append(item)
+
+        deleted_items: list[dict[str, Any]] = []
+        deleted_ids_all: list[str] = []
+        failed_ids_all: list[str] = []
+        errors: list[str] = []
+
+        for jid, group_items in grouped:
+            ids = [it["message_id"] for it in group_items]
+            by_mid = {it["message_id"]: it for it in group_items}
+            args = ["delete", "--to", jid]
+            for mid in ids:
+                args.extend(["--id", mid])
+            timeout_s = self._send_timeout_s + 10.0 * max(0, len(ids) - 1)
+            res = self._run_serialized_courier(args, timeout_s=timeout_s)
+
+            raw_deleted = res.get("deleted_ids")
+            raw_failed = res.get("failed_ids")
+            if isinstance(raw_deleted, list):
+                group_deleted_ids = [str(mid) for mid in raw_deleted if mid]
+            elif res.get("ok") and res.get("status") == "deleted":
+                resp_ids = res.get("message_ids")
+                group_deleted_ids = [str(mid) for mid in (resp_ids if isinstance(resp_ids, list) else ids) if mid]
+            else:
+                group_deleted_ids = []
+
+            deleted_set = set(group_deleted_ids)
+            if isinstance(raw_failed, list):
+                group_failed_ids = [str(mid) for mid in raw_failed if mid]
+            else:
+                group_failed_ids = [mid for mid in ids if mid not in deleted_set]
+
+            for mid in group_deleted_ids:
+                deleted_ids_all.append(mid)
+                if mid in by_mid:
+                    deleted_items.append(by_mid[mid])
+            failed_ids_all.extend(group_failed_ids)
+            if group_failed_ids and res.get("error"):
+                errors.append(str(res["error"]))
+            elif not group_deleted_ids and not group_failed_ids:
+                failed_ids_all.extend(ids)
+                errors.append(str(res.get("error") or "WhatsApp delete failed."))
+
+        if deleted_ids_all:
+            _remove_recent_sent(set(deleted_ids_all), path=recent_path)
+
+        primary = deleted_items[0] if deleted_items else targets[0]
+        recipient_label = primary.get("contact_name") or mask_phone(primary["jid"])
+        deleted_filenames = [d.get("filename") or "" for d in deleted_items]
+
+        if not deleted_ids_all:
+            out_fail: dict[str, Any] = {
+                "ok": False,
+                "status": "failed",
+                "count": 0,
+                "deleted_count": 0,
+                "deleted_ids": [],
+                "deleted_filenames": [],
+                "failed_ids": failed_ids_all,
+                "recipient": recipient_label,
+                "deleted": [],
+                "error": "; ".join(errors) or "WhatsApp delete failed.",
+            }
+            if confirm_id:
+                out_fail["confirm_id"] = confirm_id
+            return out_fail
+
+        if failed_ids_all:
+            out_partial: dict[str, Any] = {
+                "ok": False,
+                "status": "partial",
+                "count": len(deleted_ids_all),
+                "deleted_count": len(deleted_ids_all),
+                "deleted_ids": deleted_ids_all,
+                "deleted_filenames": deleted_filenames,
+                "failed_ids": failed_ids_all,
+                "message_id": deleted_ids_all[0],
+                "message_ids": deleted_ids_all,
+                "recipient": recipient_label,
+                "masked_phone": mask_phone(primary["jid"]),
+                "jid": primary["jid"],
+                "filename": deleted_filenames[0] if deleted_filenames else "",
+                "filenames": deleted_filenames,
+                "deleted": deleted_items,
+                "error": "; ".join(errors) or f"Deleted {len(deleted_ids_all)} message(s); {len(failed_ids_all)} failed.",
+            }
+            if confirm_id:
+                out_partial["confirm_id"] = confirm_id
+            return out_partial
+
+        out_ok: dict[str, Any] = {
+            "ok": True,
+            "status": "deleted",
+            "count": len(deleted_ids_all),
+            "deleted_count": len(deleted_ids_all),
+            "deleted_ids": deleted_ids_all,
+            "deleted_filenames": deleted_filenames,
+            "failed_ids": [],
+            "message_id": deleted_ids_all[0],
+            "message_ids": deleted_ids_all,
+            "recipient": recipient_label,
+            "masked_phone": mask_phone(primary["jid"]),
+            "jid": primary["jid"],
+            "filename": deleted_filenames[0] if deleted_filenames else "",
+            "filenames": deleted_filenames,
+            "deleted": deleted_items,
+            "revocation_note": (
+                "Revocation request sent via WhatsApp; recipient-side copies or messages "
+                "sent from other devices are not guaranteed to be covered."
+            ),
+        }
+        if confirm_id:
+            out_ok["confirm_id"] = confirm_id
+        return out_ok
+
+    def delete_message(
+        self,
+        recipient_or_id: str = "",
+        count: int = 1,
+        *,
+        message_ids: Optional[list[str]] = None,
+        filenames: Optional[list[str]] = None,
+        batch_id: str = "",
+        action: str = "delete",   # "list_recent" | "delete" | "confirm"
+        confirm_id: str = "",
+        turn_id: Any = None,
+    ) -> dict[str, Any]:
+        """Unsend ('Delete for Everyone') recent sent WhatsApp message(s) with immutable confirmation."""
         recent_path = self._effective_recent_sent_path()
+        action_norm = str(action or "delete").strip().lower()
+        cid_raw = str(confirm_id or "").strip()
+
+        if action_norm == "list_recent":
+            recent = load_recent_sent(recent_path)
+            scoped, _ = self._resolve_recent_sent_scope(recent, recipient_or_id)
+            return {
+                "ok": True,
+                "status": "ok",
+                "count": len(scoped),
+                "items": scoped,
+            }
+
+        if action_norm == "cancel":
+            with self._lock:
+                target_cid = cid_raw or str(self._latest_delete_confirm_id or "").strip()
+                if not target_cid or target_cid not in self._pending_deletes:
+                    return {
+                        "ok": False,
+                        "status": "not_found",
+                        "error": "No pending WhatsApp delete to cancel.",
+                    }
+                self._pending_deletes.pop(target_cid, None)
+                if self._latest_delete_confirm_id == target_cid:
+                    self._latest_delete_confirm_id = None
+            return {
+                "ok": True,
+                "status": "cancelled",
+                "confirm_id": target_cid,
+                "message": "Cancelled the pending WhatsApp delete.",
+            }
+
+        if action_norm == "confirm":
+            now = time.monotonic()
+            with self._lock:
+                target_cid = cid_raw
+                if not target_cid:
+                    return {
+                        "ok": False,
+                        "status": "missing_confirm_id",
+                        "error": "An explicit confirm_id is required to confirm a WhatsApp delete.",
+                    }
+                if target_cid in self._consumed_delete_ids:
+                    return {
+                        "ok": False,
+                        "status": "already_consumed",
+                        "confirm_id": target_cid,
+                        "error": "That WhatsApp delete confirmation has already been used.",
+                    }
+                pending = self._pending_deletes.get(target_cid)
+                if pending is None:
+                    return {
+                        "ok": False,
+                        "status": "not_found",
+                        "confirm_id": target_cid,
+                        "error": f"No pending WhatsApp delete found for '{target_cid}'.",
+                    }
+                if now > pending["expires_at"]:
+                    self._pending_deletes.pop(target_cid, None)
+                    if self._latest_delete_confirm_id == target_cid:
+                        self._latest_delete_confirm_id = None
+                    return {
+                        "ok": False,
+                        "status": "expired",
+                        "confirm_id": target_cid,
+                        "error": "That WhatsApp delete confirmation expired. Please request the delete again.",
+                    }
+                pending_turn = pending.get("turn_id")
+                if turn_id is not None and pending_turn is not None and str(turn_id) == str(pending_turn):
+                    return {
+                        "ok": False,
+                        "status": "same_turn_confirm_blocked",
+                        "confirm_id": target_cid,
+                        "error": "Confirmation must come from the user in a subsequent turn.",
+                    }
+                # Atomically consume token before executing deletion
+                self._pending_deletes.pop(target_cid, None)
+                if self._latest_delete_confirm_id == target_cid:
+                    self._latest_delete_confirm_id = None
+                self._consumed_delete_ids.append(target_cid)
+
+            staged_targets = [
+                {
+                    "jid": t[0],
+                    "message_id": t[1],
+                    "filename": t[2],
+                    "contact_name": t[3],
+                    "ts": t[4],
+                }
+                for t in pending["targets"]
+            ]
+            return self._execute_delete_targets(
+                staged_targets,
+                recent_path=recent_path,
+                confirm_id=target_cid,
+            )
+
+        # Validate courier readiness upfront for delete requests (0ms Python preflight)
+        ready_err = self._check_courier_ready()
+        if ready_err is not None:
+            return ready_err
+
         recent = load_recent_sent(recent_path)
         if not recent:
             return {
@@ -1503,10 +1818,101 @@ class WhatsAppSendManager:
             }
 
         q = str(recipient_or_id or "").strip()
+        try:
+            count_n = max(1, min(MAX_RECENT_SENT, int(count or 1)))
+        except (TypeError, ValueError):
+            count_n = 1
+
+        scope_pool, is_exact_mid = self._resolve_recent_sent_scope(recent, q)
+        if q and not scope_pool:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "error": f"No recent sent WhatsApp messages found matching '{q}'.",
+            }
+
         targets: list[dict[str, Any]] = []
-        if not q:
-            candidate_slice = list(reversed(recent))[:count_n]
-            if count_n > 1:
+        clean_ids = [str(mid).strip() for mid in (message_ids or []) if str(mid).strip()]
+        clean_files = [str(fn).strip() for fn in (filenames or []) if str(fn).strip()]
+        clean_batch = str(batch_id or "").strip()
+
+        if clean_ids:
+            by_id = {str(m["message_id"]): m for m in scope_pool if m.get("message_id")}
+            seen_ids: set[str] = set()
+            missing_ids: list[str] = []
+            for mid in clean_ids:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                hit = by_id.get(mid)
+                if hit is None:
+                    missing_ids.append(mid)
+                else:
+                    targets.append(hit)
+            if missing_ids:
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "missing_ids": missing_ids,
+                    "error": f"Requested message ID(s) not found in recent sent history: {', '.join(missing_ids)}.",
+                }
+        elif clean_batch:
+            targets = [m for m in scope_pool if str(m.get("batch_id") or "") == clean_batch]
+            if not targets:
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "error": f"No recent sent WhatsApp messages found for batch '{clean_batch}'.",
+                }
+        elif clean_files:
+            def _norm_fname(val: str) -> str:
+                return " ".join(str(val or "").strip().casefold().split())
+
+            used_ids: set[str] = set()
+            for req_fn in clean_files:
+                want = _norm_fname(req_fn)
+                want_stem = _norm_fname(Path(req_fn).stem)
+                exact_hits = [
+                    m for m in scope_pool
+                    if m.get("message_id") not in used_ids and _norm_fname(m.get("filename", "")) == want
+                ]
+                hits = exact_hits
+                if not hits:
+                    hits = [
+                        m for m in scope_pool
+                        if m.get("message_id") not in used_ids
+                        and (
+                            _norm_fname(Path(m.get("filename", "")).stem) == want_stem
+                            or want in _norm_fname(m.get("filename", ""))
+                        )
+                    ]
+                if not hits:
+                    return {
+                        "ok": False,
+                        "status": "not_found",
+                        "error": f"No recent sent WhatsApp message found matching filename '{req_fn}'.",
+                    }
+                if len(hits) > 1:
+                    return {
+                        "ok": False,
+                        "status": "ambiguous",
+                        "error": f"Multiple recent sent WhatsApp messages matched filename '{req_fn}'; please specify message_id.",
+                        "candidates": [
+                            {
+                                "message_id": h["message_id"],
+                                "recipient": h.get("contact_name") or mask_phone(h["jid"]),
+                                "jid": h["jid"],
+                                "filename": h.get("filename") or "",
+                                "ts": h.get("ts", 0.0),
+                            }
+                            for h in hits[:5]
+                        ],
+                    }
+                targets.append(hits[0])
+                used_ids.add(str(hits[0]["message_id"]))
+        else:
+            if not q and count_n > 1:
+                candidate_slice = scope_pool[:count_n]
                 distinct_jids = list(dict.fromkeys(m["jid"] for m in candidate_slice))
                 if len(distinct_jids) > 1:
                     candidates: list[dict[str, Any]] = []
@@ -1536,33 +1942,16 @@ class WhatsAppSendManager:
                             "Please specify which contact's messages you want to unsend."
                         ),
                     }
-            targets = candidate_slice
-        else:
-            contacts_path = self._effective_contacts_path()
-            contact = None
-            try:
-                contact = resolve_contact(q, path=contacts_path)
-            except ValueError:
-                contact = None
-
-            if contact is not None:
-                targets = [m for m in reversed(recent) if m["jid"] == contact["jid"]][:count_n]
-            elif "@" in q:
-                try:
-                    _, norm_jid = normalize_phone_to_jid(q)
-                    targets = [m for m in reversed(recent) if m["jid"] == norm_jid][:count_n]
-                except ValueError:
-                    targets = []
-            else:
-                # Exact message_id match first, then case-insensitive contact_name fallback
-                by_id = [m for m in reversed(recent) if m["message_id"] == q]
-                if by_id:
-                    targets = by_id[:1]
-                else:
-                    q_key = _clean_query_key(q)
-                    targets = [
-                        m for m in reversed(recent) if _clean_query_key(m.get("contact_name", "")) == q_key
-                    ][:count_n]
+            if count_n > len(scope_pool):
+                return {
+                    "ok": False,
+                    "status": "not_found",
+                    "error": (
+                        f"Only {len(scope_pool)} recent sent message(s) found"
+                        f"{f' for {q}' if q else ''}; cannot delete {count_n}."
+                    ),
+                }
+            targets = scope_pool[:count_n]
 
         if not targets:
             return {
@@ -1571,54 +1960,91 @@ class WhatsAppSendManager:
                 "error": f"No recent sent WhatsApp messages found matching '{q}'.",
             }
 
-        # Group by JID preserving recency order so multi-delete to one contact uses one socket
-        grouped: list[tuple[str, list[dict[str, Any]]]] = []
-        jid_index: dict[str, int] = {}
-        for item in targets:
-            jid = item["jid"]
-            if jid not in jid_index:
-                jid_index[jid] = len(grouped)
-                grouped.append((jid, [item]))
-            else:
-                grouped[jid_index[jid]][1].append(item)
+        # Cross-chat ambiguity guard for all resolved target sets
+        distinct_target_jids = list(dict.fromkeys(t["jid"] for t in targets))
+        if len(distinct_target_jids) > 1:
+            candidates = []
+            seen_jids = set()
+            for m in targets:
+                m_jid = m["jid"]
+                if m_jid in seen_jids:
+                    continue
+                seen_jids.add(m_jid)
+                candidates.append(
+                    {
+                        "recipient": m.get("contact_name") or mask_phone(m_jid),
+                        "masked_phone": mask_phone(m_jid),
+                        "jid": m_jid,
+                        "filename": m.get("filename") or "",
+                        "message_id": m["message_id"],
+                    }
+                )
+            names = " and ".join(c["recipient"] for c in candidates[:3])
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "count": len(targets),
+                "candidates": candidates,
+                "error": (
+                    f"Selected messages span multiple chats ({names}). "
+                    "Please delete one contact's messages at a time."
+                ),
+            }
 
-        deleted_items: list[dict[str, Any]] = []
-        for jid, group_items in grouped:
-            ids = [it["message_id"] for it in group_items]
-            args = ["delete", "--to", jid]
-            for mid in ids:
-                args.extend(["--id", mid])
-            timeout_s = self._send_timeout_s + 10.0 * max(0, len(ids) - 1)
-            res = self._run_serialized_courier(args, timeout_s=timeout_s)
-            if not (res.get("ok") and res.get("status") == "deleted"):
-                if deleted_items:
-                    _remove_recent_sent({d["message_id"] for d in deleted_items}, path=recent_path)
-                return {
-                    "ok": False,
-                    "status": "failed",
-                    "deleted": deleted_items,
-                    "error": str(res.get("error") or "WhatsApp delete failed."),
+        has_explicit_selector = bool(clean_ids or clean_files or clean_batch or is_exact_mid)
+        is_bulk = len(targets) > 1 or count_n > 1
+        is_blind = (not q) and (not has_explicit_selector)
+
+        if is_bulk or is_blind:
+            immutable_targets = tuple(
+                (
+                    str(t["jid"]),
+                    str(t["message_id"]),
+                    str(t.get("filename") or ""),
+                    str(t.get("contact_name") or mask_phone(t["jid"])),
+                    float(t.get("ts") or 0.0),
+                )
+                for t in targets
+            )
+            cid = f"wadel_{uuid.uuid4().hex[:10]}"
+            now = time.monotonic()
+            with self._lock:
+                self._pending_deletes[cid] = {
+                    "confirm_id": cid,
+                    "targets": immutable_targets,
+                    "turn_id": turn_id,
+                    "created_ts": now,
+                    "expires_at": now + DEFAULT_DELETE_CONFIRM_TTL_S,
                 }
-            deleted_items.extend(group_items)
+                self._latest_delete_confirm_id = cid
 
-        _remove_recent_sent({d["message_id"] for d in deleted_items}, path=recent_path)
-        return {
-            "ok": True,
-            "status": "deleted",
-            "count": len(deleted_items),
-            "message_id": deleted_items[0]["message_id"],
-            "message_ids": [d["message_id"] for d in deleted_items],
-            "recipient": deleted_items[0].get("contact_name") or mask_phone(deleted_items[0]["jid"]),
-            "masked_phone": mask_phone(deleted_items[0]["jid"]),
-            "jid": deleted_items[0]["jid"],
-            "filename": deleted_items[0].get("filename") or "",
-            "filenames": [d.get("filename") or "" for d in deleted_items],
-            "deleted": deleted_items,
-            "revocation_note": (
-                "Revocation request sent via WhatsApp; recipient-side copies or messages "
-                "sent from other devices are not guaranteed to be covered."
-            ),
-        }
+            recipient_label = immutable_targets[0][3]
+            file_preview = [t[2] or t[1] for t in immutable_targets]
+            desc = ", ".join(file_preview[:3]) + (", ..." if len(file_preview) > 3 else "")
+            return {
+                "ok": True,
+                "status": "needs_confirmation",
+                "confirm_id": cid,
+                "recipient": recipient_label,
+                "targets": [
+                    {
+                        "jid": t[0],
+                        "message_id": t[1],
+                        "filename": t[2],
+                        "contact_name": t[3],
+                        "ts": t[4],
+                    }
+                    for t in immutable_targets
+                ],
+                "count": len(immutable_targets),
+                "expires_in_s": int(DEFAULT_DELETE_CONFIRM_TTL_S),
+                "message": (
+                    f"Ready to unsend {len(immutable_targets)} message(s) for {recipient_label} "
+                    f"({desc}). Say confirm to delete or cancel."
+                ),
+            }
+
+        return self._execute_delete_targets(targets, recent_path=recent_path)
 
     def cancel_send(self, confirm_id: Optional[str] = None) -> dict[str, Any]:
         """Cancel a pending WhatsApp confirmation cleanly without sending."""
@@ -1667,24 +2093,6 @@ class WhatsAppSendManager:
             contact = None
         if contact is not None and contact.get("jid"):
             return str(contact["jid"])
-
-        # Secondary read-only phone contact lookup if not in WhatsApp allowlist
-        try:
-            phone_res = win_tools.search_phone_contacts(raw, limit=5)
-        except Exception:
-            phone_res = {}
-        if isinstance(phone_res, dict) and phone_res.get("ok"):
-            matches = phone_res.get("contacts") or []
-            if len(matches) == 1 and isinstance(matches[0], dict):
-                num = str(matches[0].get("phone") or matches[0].get("number") or "").strip()
-                if not num and isinstance(matches[0].get("phones"), list) and matches[0]["phones"]:
-                    num = str(matches[0]["phones"][0] or "").strip()
-                if num:
-                    try:
-                        _, jid = normalize_phone_to_jid(num)
-                        return jid
-                    except ValueError:
-                        pass
 
         digits = re.sub(r"\D", "", raw)
         if 7 <= len(digits) <= 15:
@@ -1793,7 +2201,7 @@ class WhatsAppSendManager:
         query: str = "",
         from_contact: str = "",
         message_id: str = "",
-        destination: str = "desktop",
+        destination: str = "downloads",
         direction: str = "all",
         media_type: str = "",
         extension: str = "",
@@ -1984,9 +2392,28 @@ def cancel_whatsapp_send(confirm_id: Optional[str] = None) -> dict[str, Any]:
     return get_default_manager().cancel_send(confirm_id=confirm_id)
 
 
-def delete_whatsapp_message(recipient_or_id: str = "", count: int = 1) -> dict[str, Any]:
-    """Delete for Everyone ('unsend') the most recent sent WhatsApp message(s)."""
-    return get_default_manager().delete_message(recipient_or_id=recipient_or_id, count=count)
+def delete_whatsapp_message(
+    recipient_or_id: str = "",
+    count: int = 1,
+    *,
+    message_ids: Optional[list[str]] = None,
+    filenames: Optional[list[str]] = None,
+    batch_id: str = "",
+    action: str = "delete",
+    confirm_id: str = "",
+    turn_id: Any = None,
+) -> dict[str, Any]:
+    """Delete for Everyone ('unsend') recent sent WhatsApp message(s) with immutable confirmation."""
+    return get_default_manager().delete_message(
+        recipient_or_id=recipient_or_id,
+        count=count,
+        message_ids=message_ids,
+        filenames=filenames,
+        batch_id=batch_id,
+        action=action,
+        confirm_id=confirm_id,
+        turn_id=turn_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2032,23 +2459,18 @@ def reset_wa_state() -> None:
 
 
 def _set_wa_last_listed(items: list[dict[str, Any]], meta: dict[str, Any]) -> None:
+    """Store WhatsApp document shortlist strictly in its own isolated cache (never touch phone_pull_win)."""
     with _WA_LIST_LOCK:
         _WA_LAST_LISTED_ITEMS.clear()
         _WA_LAST_LISTED_ITEMS.extend(dict(it) for it in items)
         _WA_LAST_LIST_META.clear()
         _WA_LAST_LIST_META.update(meta)
-    phone_pull_win._set_last_listed(items, meta)
 
 
 def _get_wa_last_listed() -> list[dict[str, Any]]:
-    phone_cached = phone_pull_win.get_last_listed_items()
-    if phone_cached and all(_is_wa_doc_cached_item(it) for it in phone_cached):
-        return phone_cached
-    if phone_cached:
-        # Non-WhatsApp listing overwrote phone_pull_win's list; return isolated WA result set.
-        with _WA_LIST_LOCK:
-            return [dict(it) for it in _WA_LAST_LISTED_ITEMS]
-    return []
+    """Return WhatsApp's isolated shortlist cache (never reads phone_pull_win's cache)."""
+    with _WA_LIST_LOCK:
+        return [dict(it) for it in _WA_LAST_LISTED_ITEMS]
 
 
 def _format_courier_doc_item(
@@ -2571,7 +2993,7 @@ def _wa_doc_candidate_summary(idx: int, item: dict[str, Any]) -> dict[str, Any]:
 
 def pull_incoming_whatsapp_doc(
     query: str = "",
-    destination: str = "desktop",
+    destination: str = "downloads",
     open_after: bool = False,
     *,
     from_contact: str = "",
@@ -2630,20 +3052,9 @@ def pull_incoming_whatsapp_doc(
     cached = _get_wa_last_listed()
     if q_raw and cached:
         ord_query = re.sub(r"^(?:pull|get|open|download|grab|fetch)\s+", "", q_raw, flags=re.IGNORECASE).strip()
-        with phone_pull_win._STATE_LOCK:
-            prev_items = list(phone_pull_win._LAST_LISTED_ITEMS)
-            prev_meta = dict(phone_pull_win._LAST_LIST_META)
-            phone_pull_win._LAST_LISTED_ITEMS.clear()
-            phone_pull_win._LAST_LISTED_ITEMS.extend(cached)
-            try:
-                ord_hit, ord_ambig = phone_pull_win._resolve_cached_item(ord_query)
-            finally:
-                phone_pull_win._LAST_LISTED_ITEMS.clear()
-                phone_pull_win._LAST_LISTED_ITEMS.extend(prev_items)
-                phone_pull_win._LAST_LIST_META.clear()
-                phone_pull_win._LAST_LIST_META.update(prev_meta)
+        ord_hit, ord_ambig = phone_pull_win.resolve_cached_item(cached, ord_query)
 
-        if ord_hit is not None and ord_hit.get("source") == "whatsapp_courier":
+        if ord_hit is not None and (ord_hit.get("source") == "whatsapp_courier" or ord_hit.get("id")):
             ord_id = str(ord_hit.get("id") or "").strip()
             return mgr.pull_doc(
                 message_id=ord_id,
@@ -2658,18 +3069,15 @@ def pull_incoming_whatsapp_doc(
                 downloads_dir=downloads_dir,
                 open_fn=open_fn,
             )
-        if ord_hit is not None or ord_ambig:
-            res = phone_pull_win.pull_from_phone(
-                query=ord_query,
-                destination=destination,
-                kind="files",
-                open_after=open_after,
-                device=device,
-                **extra_kwargs,
-            )
-            if isinstance(res, dict) and ord_hit is not None and ord_hit.get("direction"):
-                res.setdefault("direction", ord_hit.get("direction"))
-            return res
+        if ord_ambig:
+            return {
+                "ok": False,
+                "status": "ambiguous",
+                "error": f"Found {len(ord_ambig)} WhatsApp items matching '{q_raw}'; please choose one by number.",
+                "candidates": ord_ambig,
+                "untrusted_data": True,
+                "untrusted_data_notice": _UNTRUSTED_WA_NOTICE,
+            }
 
     constraints = parse_wa_query_constraints(
         q_raw,
@@ -2727,14 +3135,20 @@ def pull_incoming_whatsapp_doc(
                         "query": q_raw,
                     },
                 )
+            no_exact = bool(courier_res.get("no_exact_match", False))
+            possible = bool(courier_res.get("possible_matches", no_exact))
+            default_err = (
+                f"No exact WhatsApp attachment matched '{q_raw}'. Showing the {len(cands)} most recent attachments — pick one by number."
+                if no_exact
+                else f"Multiple WhatsApp attachments matched '{q_raw}'; please choose one."
+            )
             out_ambig: dict[str, Any] = {
                 "ok": False,
                 "status": "ambiguous",
-                "error": str(
-                    courier_res.get("error")
-                    or f"Multiple WhatsApp attachments matched '{q_raw}'; please choose one."
-                ),
+                "error": str(courier_res.get("error") or default_err),
                 "candidates": cands,
+                "no_exact_match": no_exact,
+                "possible_matches": possible,
                 "untrusted_data": True,
                 "untrusted_data_notice": _UNTRUSTED_WA_NOTICE,
             }
@@ -2846,6 +3260,8 @@ def pull_incoming_whatsapp_doc(
     return {
         "ok": False,
         "status": "ambiguous",
+        "no_exact_match": True,
+        "possible_matches": True,
         "error": (
             f"No exact WhatsApp document matched '{q_raw}'. "
             f"Returning the {len(top_candidates)} most recent WhatsApp documents."

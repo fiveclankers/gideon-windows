@@ -1,14 +1,14 @@
-"""Gemini Decision 1 Tier-1 intent router for GIDEON.
+"""Gemini Decision 2 Tier-1 intent router for GIDEON Windows.
 
-Drop-in replacement for the local BGE-small dispatcher. The ONNX session is
-never created until a Decision 1 call actually fails, so in normal operation
-BGE-small stays completely cold (no model load, no tokenizer load).
+Uses ``gemini-decision-2`` first with ``gemini-decision-1`` as an API fallback
+for redundancy. Missing keys, timeouts, or exhausted keys fall back cleanly to
+``conversation`` without loading any local model.
 
 Wire contract (no training or calibration involved)::
 
     POST https://generativelanguage.googleapis.com/v1beta/decisions
     x-goog-api-key: <key from GEMINI_API_KEY / GEMINI_API_KEYS>
-    {"model": "gemini-decision-1", "input": <text or typed blocks>,
+    {"model": "gemini-decision-2", "input": <text or typed blocks>,
      "questions": {"intent": {"type": "choice", "instructions": "...",
                               "criteria": {<intent_id>: <description>, ...}}}}
 
@@ -32,9 +32,10 @@ import httpx
 logger = logging.getLogger("gideon.decision_router")
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
-DECISION_MODEL = "gemini-decision-1"
+DECISION_MODEL = "gemini-decision-2"
+DECISION_FALLBACK_MODELS: Tuple[str, ...] = ("gemini-decision-1",)
 DEFAULT_TIMEOUT_S = 2.0
-SCHEMA_PATH = Path(__file__).resolve().parent / "intents_schema.json"
+SCHEMA_PATH = Path(__file__).resolve().parent / "intents_schema_win.json"
 _INTENT_INSTRUCTIONS = "Pick the best intent for the voice command."
 
 # Hot-reloadable key pool file (one key per line; ``#`` starts a comment).
@@ -45,15 +46,14 @@ DEFAULT_COOLDOWN_S = 62.0
 RETRY_AFTER_MIN_S = 5.0
 RETRY_AFTER_MAX_S = 3600.0
 _COOLDOWN_ESCALATION_S = (62.0, 180.0, 600.0)
+_MODEL_COOLDOWN_S = 90.0
+_MODEL_NOT_FOUND_COOLDOWN_S = 3600.0
+_MODEL_BAD_REQ_COOLDOWN_S = 300.0
 _MAX_COMPACT_CRITERIA_CHARS = 55
-
-# One shared BGE-small instance across every Decision 1 dispatcher in-process.
-_shared_bge: Any = None
-_shared_bge_lock = threading.Lock()
 
 
 class DecisionAPIError(RuntimeError):
-    """Decision 1 request failed or returned an unusable payload."""
+    """Decision API request failed or returned an unusable payload."""
 
 
 def gemini_keys_file_path() -> Optional[Path]:
@@ -115,80 +115,8 @@ def compact_criteria_enabled() -> bool:
     return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
-# Hand-tuned telegraphic labels. Each keeps the distinction that separates it
-# from its closest sibling (up/down/set, mute/unmute/toggle, prev/next/switch).
-_COMPACT_CRITERIA: Dict[str, str] = {
-    "audio_volume_set": "Volume exact %",
-    "audio_volume_up": "Volume up step",
-    "audio_volume_down": "Volume down step",
-    "audio_mute": "Mute audio",
-    "audio_unmute": "Unmute audio",
-    "audio_mute_toggle": "Toggle mute",
-    "audio_mic_mute": "Mute mic",
-    "audio_mic_unmute": "Unmute mic",
-    "audio_mic_mute_toggle": "Toggle mic mute",
-    "audio_output_headphones": "Headphones out",
-    "audio_output_speakers": "Speakers out",
-    "media_play": "Resume playback",
-    "media_pause": "Pause playback",
-    "media_play_pause": "Play/pause toggle",
-    "media_next": "Next track",
-    "media_previous": "Previous track",
-    "media_stop": "Stop playback",
-    "brightness_up": "Brightness up",
-    "brightness_down": "Brightness down",
-    "brightness_set": "Brightness exact %",
-    "window_close": "Close window",
-    "window_fullscreen_toggle": "Toggle fullscreen",
-    "window_focus_left": "Focus left",
-    "window_focus_right": "Focus right",
-    "window_focus_up": "Focus up",
-    "window_focus_down": "Focus down",
-    "window_floating_toggle": "Toggle floating",
-    "workspace_switch": "Workspace 1-10",
-    "workspace_previous": "Last workspace",
-    "workspace_next": "Next workspace",
-    "workspace_prev": "Prior workspace",
-    "launch_browser": "Launch Chrome",
-    "launch_brave": "Launch Brave",
-    "launch_spotify": "Launch Spotify",
-    "launch_terminal": "Launch Kitty",
-    "launch_obsidian": "Launch Obsidian",
-    "launch_code": "Launch VS Code",
-    "launch_file_manager": "Launch Thunar",
-    "omarchy_theme_list": "List themes",
-    "omarchy_theme_set": "Set theme",
-    "omarchy_theme_next": "Next theme",
-    "omarchy_theme_dark": "Dark mode theme",
-    "omarchy_theme_light": "Light mode theme",
-    "omarchy_wallpaper_next": "Next wallpaper",
-    "omarchy_wallpaper_set": "Wallpaper path",
-    "omarchy_keybindings": "Keybindings",
-    "omarchy_screenshot": "Region screenshot",
-    "omarchy_screenshot_full": "Full screenshot",
-    "omarchy_update": "Update system",
-    "system_status": "CPU, mem, uptime",
-    "system_lock": "Lock session",
-    "system_logout": "Log out",
-    "system_reboot": "Reboot",
-    "system_shutdown": "Shutdown system",
-    "study_queue_view": "Due queue",
-    "study_status_view": "Study burndown",
-    "study_doctor": "Verify ledgers",
-    "study_traps_view": "Chapter traps",
-    "study_sprint_start": "Start study sprint",
-    "flash_note_add": "Note to vault",
-    "engine_switch": "LLM engine",
-    "conversation": "Chat, chit-chat, science",
-    "hard_goal": "Complex coding, scripts",
-    "web_search": "Live news, scores",
-    "browser_use_passthrough": "Click, fill forms",
-}
-
-
-
 def _generic_compact(description: str) -> str:
-    """Fallback shortening for intents without a hand-tuned one-liner."""
+    """Compact an intent description to a short telegraphic phrase."""
     text = re.sub(r"\([^)]*\)", " ", description)
     text = re.sub(r"^\s*pass-?through\s*:\s*", "", text, flags=re.I)
     text = text.split("->")[0]
@@ -198,33 +126,10 @@ def _generic_compact(description: str) -> str:
     return text or description.strip()[:_MAX_COMPACT_CRITERIA_CHARS]
 
 
-def _compact_description(intent_id: str, description: str) -> str:
-    return _COMPACT_CRITERIA.get(intent_id) or _generic_compact(description)
-
-
-
-def select_tier1_mode() -> str:
-    """Resolve ``GIDEON_TIER1_ROUTER`` to ``"bge"`` or ``"decision"``.
-
-    ``auto`` (the default) picks Decision 1 when any API key is configured
-    (environment or the hot-reloadable keys file) and the local BGE-small
-    router otherwise. Unknown values fall back to ``auto``.
-    Explicit ``decision`` without a key is allowed: the dispatcher cold-loads
-    BGE-small on its first prediction.
-    """
-    mode = os.environ.get("GIDEON_TIER1_ROUTER", "auto").strip().lower()
-    if mode not in {"bge", "decision", "auto"}:
-        logger.warning("Unknown GIDEON_TIER1_ROUTER=%r; using 'auto'", mode)
-        mode = "auto"
-    if mode == "auto":
-        return "decision" if gemini_api_keys() else "bge"
-    return mode
-
-
 def load_intent_criteria(
     schema_path: Path | str = SCHEMA_PATH, compact: Optional[bool] = None
 ) -> Dict[str, str]:
-    """Load all intent descriptions from ``intents_schema.json``.
+    """Load all intent descriptions from ``intents_schema_win.json``.
 
     ``compact`` (default from ``GIDEON_DECISION_COMPACT_CRITERIA``) shortens
     every description into a high-signal phrase, cutting the serialized
@@ -239,12 +144,12 @@ def load_intent_criteria(
             continue
         description = str(meta.get("description", "")).strip()
         key = str(intent_id)
-        criteria[key] = _compact_description(key, description) if compact else description
+        criteria[key] = _generic_compact(description) if compact else description
     return criteria
 
 
 class GeminiDecisionDispatcher:
-    """Decision 1 classifier with the BGE-small dispatcher as cold fallback."""
+    """Decision 2 classifier with Decision 1 API fallback and safe conversation fallback."""
 
     def __init__(
         self,
@@ -264,8 +169,10 @@ class GeminiDecisionDispatcher:
         self._key_lock = threading.Lock()
         self._cooldown_until: Dict[str, float] = {}
         self._rate_limit_strikes: Dict[str, int] = {}
+        self._model_key_cooldown_until: Dict[Tuple[str, str], float] = {}
+        self._model_key_strikes: Dict[Tuple[str, str], int] = {}
+        self._model_cooldown_until: Dict[str, float] = {}
         self._keys_file_sig = self._keys_file_signature()
-        self._bge_lock = threading.Lock()
         self.schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
         self.criteria = load_intent_criteria(schema_path, compact=compact_criteria)
         raw_timeout = os.environ.get("GIDEON_DECISION_TIMEOUT_S")
@@ -276,7 +183,7 @@ class GeminiDecisionDispatcher:
         )
         self._owns_client = client is None
         self._last_prediction: Optional[Tuple[str, str, float, float]] = None
-        self._bge: Any = None
+        self.last_model_used: Optional[str] = None
         self.fallback_count = 0
 
     def __repr__(self) -> str:  # never leak keys via logs/reprs
@@ -327,6 +234,12 @@ class GeminiDecisionDispatcher:
             for tracked in list(self._rate_limit_strikes):
                 if tracked not in live:
                     del self._rate_limit_strikes[tracked]
+            for tracked_pair in list(self._model_key_cooldown_until):
+                if tracked_pair[1] not in live:
+                    del self._model_key_cooldown_until[tracked_pair]
+            for tracked_pair in list(self._model_key_strikes):
+                if tracked_pair[1] not in live:
+                    del self._model_key_strikes[tracked_pair]
             self._key_index = self._key_index % len(fresh) if fresh else 0
         logger.info("Reloaded Gemini key pool from disk (%d key(s))", len(fresh))
 
@@ -349,32 +262,39 @@ class GeminiDecisionDispatcher:
             "next_recovery_s": round(max(next_recovery, 0.0), 3),
         }
 
-    def _take_key(self, attempted: set[str]) -> Optional[str]:
-        """Pick the next usable key, skipping cooled-down ones for this request."""
+    def _take_key(self, attempted: set[str], model: Optional[str] = None) -> Optional[str]:
+        """Pick the next usable key, skipping cooled-down ones for this model."""
         with self._key_lock:
             keys = self.api_keys
             if not keys:
                 return None
             now = time.monotonic()
             start = self._key_index % len(keys)
+            check_legacy_key_cd = model is None or model == DECISION_MODEL
             for offset in range(len(keys)):
                 index = (start + offset) % len(keys)
                 key = keys[index]
                 if key in attempted:
                     continue
-                if self._cooldown_until.get(key, 0.0) > now:
+                if check_legacy_key_cd and self._cooldown_until.get(key, 0.0) > now:
+                    continue
+                if model is not None and self._model_key_cooldown_until.get((model, key), 0.0) > now:
                     continue
                 self._key_index = (index + 1) % len(keys)
                 return key
         return None
 
-    def _record_success(self, key: str) -> None:
+    def _record_success(self, key: str, model: Optional[str] = None) -> None:
         with self._key_lock:
-            self._rate_limit_strikes.pop(key, None)
-            self._cooldown_until.pop(key, None)
+            if model is None or model == DECISION_MODEL:
+                self._rate_limit_strikes.pop(key, None)
+                self._cooldown_until.pop(key, None)
+            if model is not None:
+                self._model_key_strikes.pop((model, key), None)
+                self._model_key_cooldown_until.pop((model, key), None)
 
-    def _record_rate_limit(self, key: str, response: Any) -> float:
-        """Cool ``key`` down, honouring ``Retry-After`` and escalating streaks."""
+    def _record_rate_limit(self, key: str, response: Any, model: Optional[str] = None) -> float:
+        """Cool ``key`` down for ``model``, honouring ``Retry-After`` and escalating streaks."""
         header: Any = None
         headers = getattr(response, "headers", None)
         if headers is not None:
@@ -383,8 +303,15 @@ class GeminiDecisionDispatcher:
             except Exception:  # exotic/mocked header objects
                 header = None
         with self._key_lock:
-            strikes = self._rate_limit_strikes.get(key, 0) + 1
-            self._rate_limit_strikes[key] = strikes
+            is_primary = model is None or model == DECISION_MODEL
+            if model is not None:
+                pair = (model, key)
+                strikes = self._model_key_strikes.get(pair, 0) + 1
+                self._model_key_strikes[pair] = strikes
+            else:
+                strikes = self._rate_limit_strikes.get(key, 0) + 1
+            if is_primary:
+                self._rate_limit_strikes[key] = strikes
             retry_after: Optional[float] = None
             if header is not None and str(header).strip():
                 try:
@@ -398,75 +325,108 @@ class GeminiDecisionDispatcher:
             else:
                 step = min(strikes - 1, len(_COOLDOWN_ESCALATION_S) - 1)
                 cooldown = _COOLDOWN_ESCALATION_S[step]
-            self._cooldown_until[key] = time.monotonic() + cooldown
+            until = time.monotonic() + cooldown
+            if model is not None:
+                self._model_key_cooldown_until[(model, key)] = until
+            if is_primary:
+                self._cooldown_until[key] = until
         return cooldown
 
     def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Post with key rotation; cooled-down keys are never re-hit."""
+        """Post with key rotation and model fallback (Decision 2 -> Decision 1)."""
         self._refresh_keys()
-        attempted: set[str] = set()
-        last_error: Optional[BaseException] = None
-        while True:
-            key = self._take_key(attempted)
-            if key is None:
-                break
-            attempted.add(key)
-            try:
-                response = self._client.post(
-                    DECISIONS_URL,
-                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                    json=payload,
-                )
-            except Exception as exc:  # timeouts, DNS/connect failures, mocked errors
-                last_error = exc
-                logger.warning("Decision 1 transport error (%s)", type(exc).__name__)
-                continue
-            status = getattr(response, "status_code", None)
-            if status == 200:
-                self._record_success(key)
-                try:
-                    data = response.json()
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning("Decision 1 returned unreadable JSON: %s", exc)
-                    continue
-                if not isinstance(data, dict):
-                    last_error = DecisionAPIError("Decision 1 response is not an object")
-                    continue
-                return data
-            if status == 429:
-                cooldown = self._record_rate_limit(key, response)
-                last_error = DecisionAPIError("Decision 1 HTTP 429")
-                logger.warning("Decision 1 HTTP 429; key cooling down %.0fs", cooldown)
-                continue
-            if isinstance(status, int) and 500 <= status < 600:
-                last_error = DecisionAPIError(f"Decision 1 HTTP {status}")
-                logger.warning("Decision 1 HTTP %s; rotating key", status)
-                continue
-            raise DecisionAPIError(f"Decision 1 HTTP {status}")
         if not self.api_keys:
             raise DecisionAPIError("no Gemini API key configured")
-        if not attempted:
+
+        primary = str(payload.get("model") or DECISION_MODEL).strip() or DECISION_MODEL
+        candidates = [primary, *(m for m in DECISION_FALLBACK_MODELS if m != primary)]
+        now = time.monotonic()
+        active_models = [m for m in candidates if self._model_cooldown_until.get(m, 0.0) <= now]
+        if not active_models:
+            active_models = candidates
+
+        any_attempted = False
+        last_error: Optional[BaseException] = None
+        for model_idx, model in enumerate(active_models):
+            req_payload = payload if payload.get("model") == model else {**payload, "model": model}
+            attempted: set[str] = set()
+            saw_5xx = False
+            model_switched = False
+            while True:
+                key = self._take_key(attempted, model=model)
+                if key is None:
+                    break
+                attempted.add(key)
+                any_attempted = True
+                try:
+                    response = self._client.post(
+                        DECISIONS_URL,
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=req_payload,
+                    )
+                except Exception as exc:  # timeouts, DNS/connect failures, mocked errors
+                    last_error = exc
+                    logger.warning("Decision (%s) transport error (%s)", model, type(exc).__name__)
+                    continue
+                status = getattr(response, "status_code", None)
+                if status == 200:
+                    self._record_success(key, model=model)
+                    try:
+                        data = response.json()
+                    except Exception as exc:
+                        last_error = exc
+                        logger.warning("Decision (%s) returned unreadable JSON: %s", model, exc)
+                        continue
+                    if not isinstance(data, dict):
+                        last_error = DecisionAPIError(f"Decision ({model}) response is not an object")
+                        continue
+                    self.last_model_used = model
+                    return data
+                if status == 429:
+                    cooldown = self._record_rate_limit(key, response, model=model)
+                    last_error = DecisionAPIError(f"Decision ({model}) HTTP 429")
+                    logger.warning("Decision (%s) HTTP 429; key cooling down %.0fs", model, cooldown)
+                    continue
+                if isinstance(status, int) and 500 <= status < 600:
+                    saw_5xx = True
+                    last_error = DecisionAPIError(f"Decision ({model}) HTTP {status}")
+                    logger.warning("Decision (%s) HTTP %s; rotating key", model, status)
+                    continue
+                last_error = DecisionAPIError(f"Decision ({model}) HTTP {status}")
+                if model_idx + 1 < len(active_models) and status in {400, 404}:
+                    cooldown = _MODEL_NOT_FOUND_COOLDOWN_S if status == 404 else _MODEL_BAD_REQ_COOLDOWN_S
+                    self._model_cooldown_until[model] = time.monotonic() + cooldown
+                    logger.warning(
+                        "Decision (%s) HTTP %s; cooling model %.0fs and falling back to %s",
+                        model,
+                        status,
+                        cooldown,
+                        active_models[model_idx + 1],
+                    )
+                    model_switched = True
+                    break
+                raise last_error
+            if not model_switched and saw_5xx and model_idx + 1 < len(active_models):
+                self._model_cooldown_until[model] = time.monotonic() + _MODEL_COOLDOWN_S
+                logger.warning(
+                    "Decision (%s) exhausted keys on 5xx; falling back to %s",
+                    model,
+                    active_models[model_idx + 1],
+                )
+            elif not model_switched and model_idx + 1 < len(active_models):
+                logger.warning(
+                    "Decision (%s) exhausted keys; falling back to %s",
+                    model,
+                    active_models[model_idx + 1],
+                )
+        if not any_attempted:
             raise DecisionAPIError("all Gemini API keys are in cooldown")
         raise DecisionAPIError("all Gemini API keys failed") from last_error
 
 
     # ------------------------------------------------------------------
-    # Drop-in dispatcher interface
+    # Classification and safe fallback
     # ------------------------------------------------------------------
-    def _get_bge(self) -> Any:
-        """Cold-load BGE-small on first fallback only (shared across instances)."""
-        global _shared_bge
-        with self._bge_lock, _shared_bge_lock:
-            if self._bge is None:
-                if _shared_bge is None:
-                    from gideon_handler import GideonDispatcher
-
-                    _shared_bge = GideonDispatcher()
-                    logger.info("Cold-loaded Tier-1 BGE-small fallback dispatcher")
-                self._bge = _shared_bge
-            return self._bge
-
     @staticmethod
     def _probability(value: Any) -> float:
         probability = float(value)
@@ -485,13 +445,10 @@ class GeminiDecisionDispatcher:
         return probs
 
     def _fallback_predict(self, text: str) -> Tuple[str, float, Dict[str, float]]:
+        """Never load a local model; fail over to a safe conversation result."""
         self.fallback_count += 1
-        bge = self._get_bge()
-        result = bge.predict(text)
-        intent, confidence = str(result[0]), float(result[1])
-        probs = self._as_probability_dict(result[2], getattr(bge, "id2label", None))
-        self._last_prediction = (text, intent, confidence, time.monotonic())
-        return intent, confidence, probs
+        logger.warning("Decision unavailable; falling back cleanly to 'conversation'.")
+        return "conversation", 0.0, {"conversation": 1.0}
 
     @staticmethod
     def _choice_payload(text: str) -> Dict[str, Any]:
@@ -502,13 +459,13 @@ class GeminiDecisionDispatcher:
                 "intent": {
                     "type": "choice",
                     "instructions": _INTENT_INSTRUCTIONS,
-                    "criteria": {},  # filled per instance from intents_schema.json
+                    "criteria": {},  # filled per instance from the intent schema
                 }
             },
         }
 
     def predict(self, text: str) -> Tuple[str, float, Dict[str, float]]:
-        """Return ``(intent_id, confidence, probabilities)`` like BGE-small."""
+        """Return ``(intent_id, confidence, probabilities)``."""
         payload = self._choice_payload(text)
         payload["questions"]["intent"]["criteria"] = dict(self.criteria)
         try:
@@ -522,7 +479,7 @@ class GeminiDecisionDispatcher:
             confidence = self._probability(answer.get("confidence", 0.0))
             probs = self._as_probability_dict(answer.get("probabilities") or {})
         except Exception as exc:
-            logger.warning("Decision 1 prediction failed (%s); using BGE-small fallback", exc)
+            logger.warning("Decision prediction failed (%s); using safe conversation fallback", exc)
             return self._fallback_predict(text)
         self._last_prediction = (text, intent, confidence, time.monotonic())
         return intent, confidence, probs
@@ -536,48 +493,6 @@ class GeminiDecisionDispatcher:
         if cached_text == text and (time.monotonic() - ts) <= max_age_s:
             return intent
         return None
-
-    def _shell(self) -> Any:
-        """Wrap the shared BGE dispatch pipeline with Decision 1 prediction.
-
-        Reuses ``GideonDispatcher.dispatch`` / ``dispatch_confirmed`` verbatim
-        (negation guard, risk gate, slots, handlers) without ever constructing
-        a GideonDispatcher with an ONNX session.
-        """
-        from gideon_handler import GideonDispatcher
-
-        owner = self
-
-        class _DecisionShell(GideonDispatcher):
-            def __init__(self) -> None:
-                self.schema = owner.schema
-                self._last_prediction = None
-
-            def predict(self, text: str) -> Tuple[str, float, Any]:
-                return owner.predict(text)
-
-            def peek_cached_intent(self, text: str, max_age_s: float = 10.0) -> Optional[str]:
-                return owner.peek_cached_intent(text, max_age_s)
-
-        return _DecisionShell()
-
-    async def dispatch(
-        self, utterance: str, dry_run: bool = False, confirmed: bool = False
-    ) -> Any:
-        """BGE-compatible end-to-end dispatch using Decision 1 classification."""
-        return await self._shell().dispatch(utterance, dry_run=dry_run, confirmed=confirmed)
-
-    async def dispatch_confirmed(
-        self,
-        intent_id: str,
-        params: Optional[Dict[str, Any]] = None,
-        utterance: str = "",
-        risk_tier: Optional[str] = None,
-    ) -> Any:
-        """Execute a confirmed intent without re-running classification."""
-        return await self._shell().dispatch_confirmed(
-            intent_id, params=params, utterance=utterance, risk_tier=risk_tier
-        )
 
     # ------------------------------------------------------------------
     # Browser step demonstration: one pass, text + image + three questions
@@ -593,7 +508,7 @@ class GeminiDecisionDispatcher:
 
         Returns a dict with ``candidate_action``, its confidence/probabilities,
         ``has_blocking_modal``, ``goal_complete`` and raw usage. Unlike intent
-        prediction, this has no local BGE equivalent, so API errors propagate.
+        prediction, this has no local model fallback, so API errors propagate.
         """
         if not candidates:
             raise ValueError("candidates must contain at least one action")

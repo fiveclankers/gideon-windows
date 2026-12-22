@@ -405,15 +405,19 @@ def probe_daemon_hud() -> CheckResult:
 
 
 def _gemini_models_to_probe() -> list[str]:
-    primary = os.environ.get("GIDEON_HYDROGEN_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
-    fallback = "gemini-2.5-flash"
+    primary = os.environ.get("GIDEON_HYDROGEN_MODEL", "gemini-helium").strip() or "gemini-helium"
+    fallback = "gemini-4-hydrogen"
     raw_fb = os.environ.get("GIDEON_HYDROGEN_FALLBACK_MODELS", "").strip()
     if raw_fb:
         cands = [m.strip() for m in raw_fb.split(",") if m.strip() and m.strip() != primary]
-        if "gemini-2.5-flash" in cands:
+        if "gemini-4-hydrogen" in cands:
+            fallback = "gemini-4-hydrogen"
+        elif "gemini-2.5-flash" in cands:
             fallback = "gemini-2.5-flash"
         elif cands:
             fallback = cands[0]
+    elif primary == "gemini-4-hydrogen":
+        fallback = "gemini-2.5-flash"
     models = [primary]
     if fallback != primary:
         models.append(fallback)
@@ -425,7 +429,7 @@ def _gemini_rest_payload(model: str) -> dict[str, Any]:
     m_low = model.strip().lower()
     if m_low.startswith("gemini-2.5"):
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-    elif m_low.startswith("gemini-4") or m_low.startswith("gemini-3"):
+    elif m_low.startswith("gemini-4") or m_low.startswith("gemini-3") or m_low.startswith("gemini-helium"):
         gen_cfg["thinkingConfig"] = {"thinkingLevel": "low", "includeThoughts": False}
     return {
         "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
@@ -674,7 +678,7 @@ async def probe_fish_tts(
     quick: bool = False,
 ) -> CheckResult:
     """Lightweight authenticated Fish Audio TTS probe (WS connect/close or REST credit, zero audio)."""
-    fish_model = os.environ.get("FISH_MODEL", "s2.1-pro-free").strip() or "s2.1-pro-free"
+    fish_model = os.environ.get("FISH_MODEL", "s3-pro-free").strip() or "s3-pro-free"
     fish_ws_url = os.environ.get("GIDEON_FISH_WS_URL", FISH_WS_URL_DEFAULT).strip() or FISH_WS_URL_DEFAULT
     ws_flag = os.environ.get("GIDEON_FISH_WS", "1").strip().lower() not in {"0", "false", "no", "off"}
     key = os.environ.get("FISH_API_KEY", "").strip()
@@ -1261,7 +1265,7 @@ async def run_doctor_async(
                 timeout_s=timeout_s + 0.5,
                 fallback_id="fish_tts",
                 fallback_group="Fish Audio TTS",
-                fallback_target="s2.1-pro-free",
+                fallback_target="s3-pro-free",
             )
         )
 

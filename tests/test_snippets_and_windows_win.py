@@ -128,6 +128,7 @@ class TestWindowControlWin32(unittest.TestCase):
             {"hwnd": 104, "title": "T3 Code (Nightly)", "process": "T3 Code (Nightly).exe", "pid": 2004, "minimized": True},
         ]
         u32, k32 = _make_fake_win32(windows, foreground_hwnd=101)
+        u32.SetForegroundWindow.side_effect = lambda h: setattr(u32.GetForegroundWindow, "return_value", h) or 1
 
         with (
             patch.object(win_tools, "_win32", return_value=(u32, k32)),
@@ -137,6 +138,7 @@ class TestWindowControlWin32(unittest.TestCase):
             sw_next = win_tools.window_control("switch")
             self.assertTrue(sw_next["ok"])
             self.assertEqual(sw_next["hwnd"], 103)
+            self.assertTrue(sw_next["verified_foreground"])
             u32.SetForegroundWindow.assert_called_with(103)
 
             # Named minimized target restores before focusing
@@ -152,6 +154,175 @@ class TestWindowControlWin32(unittest.TestCase):
             sw_vsc = win_tools.window_control("switch", target="VS Code")
             self.assertTrue(sw_vsc["ok"])
             self.assertEqual(sw_vsc["hwnd"], 101)
+
+    def test_switch_empty_target_falls_back_to_minimized_and_fails_when_alone(self):
+        windows = [
+            {"hwnd": 101, "title": "Active Win", "process": "Code.exe", "pid": 2001, "minimized": False},
+            {"hwnd": 102, "title": "Minimized Win", "process": "notepad.exe", "pid": 2002, "minimized": True},
+        ]
+        u32, k32 = _make_fake_win32(windows, foreground_hwnd=101)
+        u32.SetForegroundWindow.side_effect = lambda h: setattr(u32.GetForegroundWindow, "return_value", h) or 1
+
+        with (
+            patch.object(win_tools, "_win32", return_value=(u32, k32)),
+            patch.object(win_tools, "_is_window_cloaked", return_value=False),
+        ):
+            sw_min = win_tools.window_control("switch")
+            self.assertTrue(sw_min["ok"])
+            self.assertEqual(sw_min["hwnd"], 102)
+            self.assertTrue(sw_min["verified_foreground"])
+            u32.ShowWindow.assert_called_once_with(102, win_tools._SW_RESTORE)
+            u32.SetForegroundWindow.assert_called_once_with(102)
+
+        # Only the current foreground window exists -> error
+        u32_one, k32_one = _make_fake_win32([windows[0]], foreground_hwnd=101)
+        with (
+            patch.object(win_tools, "_win32", return_value=(u32_one, k32_one)),
+            patch.object(win_tools, "_is_window_cloaked", return_value=False),
+        ):
+            sw_none = win_tools.window_control("switch")
+            self.assertFalse(sw_none["ok"])
+            self.assertIn("No other window", sw_none["error"])
+
+    def test_switch_unverified_foreground_returns_error_with_bounded_retry(self):
+        windows = [
+            {"hwnd": 101, "title": "Active Win", "process": "Code.exe", "pid": 2001, "minimized": False},
+            {"hwnd": 102, "title": "Untitled - Notepad", "process": "notepad.exe", "pid": 2002, "minimized": False},
+        ]
+        u32, k32 = _make_fake_win32(windows, foreground_hwnd=101)
+        # Foreground remains stuck at 101 despite SetForegroundWindow calls
+        u32.SetForegroundWindow.return_value = 0
+
+        with (
+            patch.object(win_tools, "_win32", return_value=(u32, k32)),
+            patch.object(win_tools, "_is_window_cloaked", return_value=False),
+            patch.object(win_tools.time, "sleep") as m_sleep,
+        ):
+            res = win_tools.window_control("switch", target="notepad")
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["silent"])
+        self.assertFalse(res["verified_foreground"])
+        self.assertEqual(res["foreground_hwnd"], 101)
+        self.assertEqual(u32.SetForegroundWindow.call_count, 3)
+        self.assertEqual(u32.BringWindowToTop.call_count, 3)
+        self.assertEqual(m_sleep.call_count, 2)
+        u32.AttachThreadInput.assert_not_called()
+        u32.SendInput.assert_not_called()
+        u32.keybd_event.assert_not_called()
+        # Must NOT un-maximize a non-iconic window during retries
+        u32.ShowWindow.assert_not_called()
+
+    def test_check_process_only_and_close_headless_process_hint(self):
+        fake_procs = [
+            {"pid": 4100, "name": "Spotify.exe"},
+            {"pid": 4200, "name": "mpv.exe"},
+            {"pid": 4300, "name": "chrome.exe"},
+        ]
+        u32, k32 = _make_fake_win32([], foreground_hwnd=0)
+
+        with (
+            patch.object(win_tools, "_win32", return_value=(u32, k32)),
+            patch.object(win_tools, "_is_window_cloaked", return_value=False),
+            patch.object(win_tools, "_iter_running_processes", return_value=fake_procs),
+        ):
+            chk_sp = win_tools.window_control("check", target="spotify")
+            self.assertTrue(chk_sp["ok"])
+            self.assertTrue(chk_sp["running"])
+            self.assertFalse(chk_sp["window_found"])
+            self.assertTrue(chk_sp["process_found"])
+            self.assertFalse(chk_sp["silent"])
+            self.assertEqual(chk_sp["windows"], [])
+            self.assertEqual(chk_sp["processes"], [{"pid": 4100, "name": "Spotify.exe"}])
+            self.assertIn("Spotify.exe", chk_sp["message"])
+
+            chk_br = win_tools.window_control("check", target="browser")
+            self.assertTrue(chk_br["running"])
+            self.assertTrue(chk_br["process_found"])
+            self.assertEqual(chk_br["processes"][0]["name"], "chrome.exe")
+
+            chk_missing = win_tools.window_control("check", target="discord")
+            self.assertTrue(chk_missing["ok"])
+            self.assertFalse(chk_missing["running"])
+            self.assertFalse(chk_missing["window_found"])
+            self.assertFalse(chk_missing["process_found"])
+            self.assertFalse(chk_missing["silent"])
+
+            close_mpv = win_tools.window_control("close", target="mpv")
+            self.assertFalse(close_mpv["ok"])
+            self.assertTrue(close_mpv["running_process"])
+            self.assertEqual(close_mpv["processes"], [{"pid": 4200, "name": "mpv.exe"}])
+            self.assertIn("mpv.exe", close_mpv["error"])
+            u32.PostMessageW.assert_not_called()
+
+            switch_mpv = win_tools.window_control("switch", target="mpv")
+            self.assertFalse(switch_mpv["ok"])
+            self.assertTrue(switch_mpv["running_process"])
+            self.assertIn("mpv.exe", switch_mpv["error"])
+
+    def test_is_process_running_handles_psutil_errors(self):
+        class _FakeNoSuch(Exception):
+            pass
+
+        class _FakeAccessDenied(Exception):
+            pass
+
+        class _FakeZombie(Exception):
+            pass
+
+        good_proc = MagicMock(info={"pid": 901, "name": "notepad.exe"})
+        bad_ns = MagicMock()
+        type(bad_ns).info = property(lambda _self: (_ for _ in ()).throw(_FakeNoSuch()))
+        bad_ad = MagicMock()
+        type(bad_ad).info = property(lambda _self: (_ for _ in ()).throw(_FakeAccessDenied()))
+
+        fake_psutil = MagicMock()
+        fake_psutil.NoSuchProcess = _FakeNoSuch
+        fake_psutil.AccessDenied = _FakeAccessDenied
+        fake_psutil.ZombieProcess = _FakeZombie
+        fake_psutil.process_iter.return_value = [bad_ns, bad_ad, good_proc]
+
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            res = win_tools.is_process_running("notepad")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["running"])
+        self.assertEqual(res["processes"], [{"pid": 901, "name": "notepad.exe"}])
+
+    def test_release_ralt_keyup_emits_only_extended_rmenu_keyup(self):
+        captured: list[tuple[int, int, int, int]] = []
+        u32 = MagicMock()
+        k32 = MagicMock()
+
+        def _fake_send_input(count, ptr, cb_size):
+            arr = ctypes.cast(ptr, ctypes.POINTER(win_tools._INPUT))
+            for idx in range(count):
+                evt = arr[idx]
+                captured.append((evt.type, evt.union.ki.wVk, evt.union.ki.dwFlags, cb_size))
+            return count
+
+        u32.SendInput.side_effect = _fake_send_input
+        with patch.object(win_tools, "_win32", return_value=(u32, k32)):
+            ok = win_tools.release_ralt_keyup()
+        self.assertTrue(ok)
+        self.assertEqual(
+            captured,
+            [(
+                win_tools._INPUT_KEYBOARD,
+                0xA5,
+                win_tools._KEYEVENTF_EXTENDEDKEY | win_tools._KEYEVENTF_KEYUP,
+                ctypes.sizeof(win_tools._INPUT),
+            )],
+        )
+
+        # SendInput returning 0 or raising returns False cleanly
+        u32.SendInput.side_effect = None
+        u32.SendInput.return_value = 0
+        with patch.object(win_tools, "_win32", return_value=(u32, k32)):
+            self.assertFalse(win_tools.release_ralt_keyup())
+
+        u32.SendInput.side_effect = RuntimeError("boom")
+        with patch.object(win_tools, "_win32", return_value=(u32, k32)):
+            self.assertFalse(win_tools.release_ralt_keyup())
 
     def test_close_normal_and_hard_safety_guard_for_protected_windows(self):
         protected_classes = (
@@ -620,7 +791,16 @@ class TestGideonWinWiringIntegration(unittest.TestCase):
         with patch.object(whatsapp_win, "delete_whatsapp_message", return_value={"ok": True, "status": "deleted", "count": 2}) as m_del:
             r_del = asyncio.run(daemon._execute_live_tool("delete_whatsapp_message", {"recipient_or_id": "Dad", "count": 2}))
         self.assertTrue(r_del["ok"])
-        m_del.assert_called_once_with(recipient_or_id="Dad", count=2)
+        m_del.assert_called_once_with(
+            recipient_or_id="Dad",
+            count=2,
+            message_ids=None,
+            filenames=None,
+            batch_id="",
+            action="delete",
+            confirm_id="",
+            turn_id=None,
+        )
 
         # whatsapp_inbox (summarize / list_docs / pull_doc)
         with patch.object(whatsapp_win, "summarize_whatsapp_notifications", return_value={"ok": True, "untrusted_data": True, "count": 1}) as m_sum:

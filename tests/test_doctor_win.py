@@ -406,6 +406,25 @@ class TestIndividualProbesAndCli(unittest.TestCase):
             self.assertNotIn("\033[", text_out)
             self.assertIn("Summary:", text_out)
 
+    def test_gemini_models_to_probe_defaults_to_helium_then_hydrogen(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIDEON_HYDROGEN_MODEL", None)
+            os.environ.pop("GIDEON_HYDROGEN_FALLBACK_MODELS", None)
+            self.assertEqual(
+                doctor_win._gemini_models_to_probe(),
+                ["gemini-helium", "gemini-4-hydrogen"],
+            )
+        with patch.dict(
+            os.environ,
+            {"GIDEON_HYDROGEN_MODEL": "gemini-4-hydrogen"},
+            clear=False,
+        ):
+            os.environ.pop("GIDEON_HYDROGEN_FALLBACK_MODELS", None)
+            self.assertEqual(
+                doctor_win._gemini_models_to_probe(),
+                ["gemini-4-hydrogen", "gemini-2.5-flash"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

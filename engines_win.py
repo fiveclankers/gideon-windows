@@ -50,14 +50,14 @@ DEFAULT_CODEX_EFFORT = os.environ.get("GIDEON_CODEX_EFFORT", "low").strip().lowe
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 HYDROGEN_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 DEFAULT_HYDROGEN_MODEL = (
-    os.environ.get("GIDEON_HYDROGEN_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    os.environ.get("GIDEON_HYDROGEN_MODEL", "gemini-helium").strip() or "gemini-helium"
 )
 if "GIDEON_HYDROGEN_FALLBACK_MODELS" in os.environ:
     DEFAULT_HYDROGEN_FALLBACK_MODELS: tuple[str, ...] = tuple(
         m.strip() for m in os.environ["GIDEON_HYDROGEN_FALLBACK_MODELS"].split(",") if m.strip()
     )
 else:
-    DEFAULT_HYDROGEN_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.5-flash-lite")
+    DEFAULT_HYDROGEN_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite")
 _RAW_HYDROGEN_THINKING = os.environ.get("GIDEON_HYDROGEN_THINKING_LEVEL", "medium").strip().lower()
 DEFAULT_HYDROGEN_THINKING_LEVEL = (
     _RAW_HYDROGEN_THINKING if _RAW_HYDROGEN_THINKING in HYDROGEN_THINKING_LEVELS else "medium"
@@ -237,8 +237,8 @@ def build_codex_win_preamble() -> str:
         f"   - Controls / status: `\"{PY_EXE}\" \"{MUSIC_SCRIPT}\" pause|resume|toggle|next|previous|stop|status|now --json`.\n"
         "6. ANTIGRAVITY STATUS CHECK: When asked what Antigravity is up to, whether it is done, or how long it will take, run:\n"
         f"   `\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" agy-status --json` and report the result naturally.\n"
-        "7. ON-DEMAND SCREENSHOT: When asked to look at the screen or what's visible, run:\n"
-        f"   `\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" screenshot --json` and inspect the returned PNG path.\n"
+        "7. ON-DEMAND SCREENSHOT (EXPLICIT ONLY): Only when the user explicitly asks to look at the screen or what's visible on screen, run:\n"
+        f"   `\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" screenshot --json` and inspect the returned PNG path. Never take screenshots for local file lookups or app-running checks.\n"
         "8. APP LAUNCHER, FILES & CORE AUDIO: Launch Windows apps/games with:\n"
         f"   `\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" launch \"<app>\" --json`, fast-search local files via Everything IPC with "
         f"`\"{PY_EXE}\" \"{TOOLS_SCRIPT}\" everything \"<query>\" --json` (use this instead of slow recursive PowerShell scans), "
@@ -325,9 +325,9 @@ def resolve_agy_bin(agy_bin: str = "agy") -> str:
 def sync_win_agents_md(workspace_dir: Optional[Path] = None) -> Path:
     """Sync ``GIDEON_WIN.md`` into an isolated Codex workspace ``AGENTS.md``.
 
-    Running Codex inside ``%LOCALAPPDATA%\\gideon-win\\workspace`` prevents it
-    from auto-loading the Linux repo's ``AGENTS.md`` (graphify / Instagram rules)
-    and lets the user edit instructions cleanly in ``GIDEON_WIN.md``.
+    Running Codex inside ``%LOCALAPPDATA%\\gideon-win\\workspace`` keeps it
+    isolated from parent/global ``AGENTS.md`` instructions and lets the user
+    edit instructions cleanly in ``GIDEON_WIN.md``.
     """
     ws = Path(workspace_dir or WIN_CODEX_WORKSPACE).expanduser()
     ws.mkdir(parents=True, exist_ok=True)
@@ -1489,7 +1489,7 @@ class WinGeminiAPIEngine:
     ) -> None:
         self.bus = bus
         self.tts = tts
-        self.model = (model or DEFAULT_HYDROGEN_MODEL).strip() or "gemini-4-hydrogen"
+        self.model = (model or DEFAULT_HYDROGEN_MODEL).strip() or "gemini-helium"
         if fallback_models is not None:
             raw_fb: tuple[str, ...] | list[str] = fallback_models
         elif client is None:
@@ -1527,6 +1527,7 @@ class WinGeminiAPIEngine:
         self._model_key_cooldown_until: dict[tuple[str, str], float] = {}
         self._model_key_strikes: dict[tuple[str, str], int] = {}
         self._model_cooldown_until: dict[str, float] = {}
+        self._model_search_cooldown_until: dict[tuple[str, bool], float] = {}
         self._keys_file_sig = self._keys_file_signature()
 
         self._history: list[dict[str, Any]] = []
@@ -1872,7 +1873,7 @@ class WinGeminiAPIEngine:
             pass
         elif m_low.startswith("gemini-2.5"):
             payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
-        elif m_low.startswith("gemini-4") or m_low.startswith("gemini-3"):
+        elif m_low.startswith("gemini-4") or m_low.startswith("gemini-3") or m_low.startswith("gemini-helium"):
             payload["generationConfig"] = {
                 "thinkingConfig": {
                     "thinkingLevel": resolved_level,
@@ -1883,7 +1884,23 @@ class WinGeminiAPIEngine:
             payload["tools"] = [{"google_search": {}}]
         return payload
 
-    def _mark_model_cooldown(self, model_name: str, fail_reason: str, now: float) -> None:
+    def _model_cooldown_expiry(self, model_name: str, *, use_search: bool) -> float:
+        until = self._model_cooldown_until.get(model_name, 0.0)
+        if use_search:
+            until = max(until, self._model_search_cooldown_until.get((model_name, True), 0.0))
+        return until
+
+    def _mark_model_cooldown(
+        self,
+        model_name: str,
+        fail_reason: str,
+        now: float,
+        *,
+        use_search: bool = False,
+    ) -> None:
+        if fail_reason == "HTTP 400" and use_search:
+            self._model_search_cooldown_until[(model_name, True)] = now + _HYDROGEN_MODEL_BAD_REQ_COOLDOWN_S
+            return
         if fail_reason == "HTTP 404":
             cooldown = _HYDROGEN_MODEL_NOT_FOUND_COOLDOWN_S
         elif fail_reason == "HTTP 400":
@@ -1967,9 +1984,13 @@ class WinGeminiAPIEngine:
 
         all_models = [self.model, *self.fallback_models]
         if self.fallback_models:
-            candidate_models = [m for m in all_models if self._model_cooldown_until.get(m, 0.0) <= start_ts]
+            candidate_models = [
+                m for m in all_models if self._model_cooldown_expiry(m, use_search=use_search) <= start_ts
+            ]
             if not candidate_models:
-                candidate_models = sorted(all_models, key=lambda m: self._model_cooldown_until.get(m, 0.0))
+                candidate_models = sorted(
+                    all_models, key=lambda m: self._model_cooldown_expiry(m, use_search=use_search)
+                )
         else:
             candidate_models = all_models
         self._bus_set_thinking(model=candidate_models[0])
@@ -2094,7 +2115,11 @@ class WinGeminiAPIEngine:
                     raise
                 except (httpx.HTTPError, TimeoutError, OSError) as exc:
                     last_reason = type(exc).__name__
-                    self._mark_rate_limited(key, retry_after_s=15.0)
+                    self._mark_rate_limited(
+                        key,
+                        retry_after_s=15.0,
+                        model_name=(target_model if has_fallback_chain else None),
+                    )
                     logger.warning(
                         "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, thinking=%s, search=%s)",
                         target_model,
@@ -2116,6 +2141,8 @@ class WinGeminiAPIEngine:
 
                 if fail_reason is None:
                     self._mark_success(key, model_name=target_model)
+                    if use_search:
+                        self._model_search_cooldown_until.pop((target_model, True), None)
                     self._model_cooldown_until.pop(target_model, None)
                     if not stateless:
                         self._record_history_turn(text, final_reply, attached_image=attached_image)
@@ -2156,6 +2183,8 @@ class WinGeminiAPIEngine:
                     return final_reply
 
                 if has_visible_output or emitted_audio:
+                    if use_search:
+                        self._model_search_cooldown_until.pop((target_model, True), None)
                     self._model_cooldown_until.pop(target_model, None)
                     if not stateless:
                         self._record_history_turn(text, final_reply, attached_image=attached_image)
@@ -2184,7 +2213,11 @@ class WinGeminiAPIEngine:
                 last_reason = fail_reason
                 is_model_fail = has_fallback_chain and self._is_model_failover_reason(fail_reason)
                 if not is_model_fail and not fail_reason.startswith("HTTP "):
-                    self._mark_rate_limited(key, retry_after_s=15.0)
+                    self._mark_rate_limited(
+                        key,
+                        retry_after_s=15.0,
+                        model_name=(target_model if has_fallback_chain else None),
+                    )
                 logger.warning(
                     "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, remaining_init=%.2fs, thinking=%s, search=%s)",
                     target_model,
@@ -2197,12 +2230,12 @@ class WinGeminiAPIEngine:
                     use_search,
                 )
                 if is_model_fail:
-                    self._mark_model_cooldown(target_model, fail_reason, now_done)
+                    self._mark_model_cooldown(target_model, fail_reason, now_done, use_search=bool(use_search))
                     sticky_key = key
                     saw_model_failover = True
                     break
                 if fail_reason == "HTTP 429" and has_next_model and len(attempted) >= total_keys:
-                    self._mark_model_cooldown(target_model, fail_reason, now_done)
+                    self._mark_model_cooldown(target_model, fail_reason, now_done, use_search=bool(use_search))
                     saw_model_failover = True
                     break
                 if fail_reason in {"HTTP 400", "HTTP 404"}:

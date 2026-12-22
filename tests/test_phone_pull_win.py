@@ -244,17 +244,25 @@ class TestPullFromPhone(unittest.TestCase):
                 raise AssertionError(action)
 
             def fake_adb_run(cmd, **kwargs):
-                self.assertEqual(cmd[1], "pull")
-                self.assertEqual(cmd[2], "/sdcard/Download/Fresh.pdf")
-                Path(cmd[3]).write_bytes(b"%PDF-1.7 fresh")
+                if cmd[1] == "devices":
+                    return MagicMock(
+                        returncode=0,
+                        stdout="List of devices attached\nR5CW123456\tdevice\n",
+                        stderr="",
+                    )
+                self.assertEqual(cmd[1:4], ["-s", "R5CW123456", "pull"])
+                self.assertEqual(cmd[4], "/sdcard/Download/Fresh.pdf")
+                Path(cmd[5]).write_bytes(b"%PDF-1.7 fresh")
                 return MagicMock(returncode=0, stdout="1 file pulled.", stderr="")
 
             with (
                 patch.object(win_tools, "nectarlink_do", side_effect=fake_nectar),
                 patch.object(subprocess, "run", side_effect=fake_adb_run),
+                patch.object(pp.time, "sleep", return_value=None),
             ):
                 res = pp.pull_from_phone(
                     "Fresh.pdf",
+                    destination="desktop",
                     desktop_dir=desktop,
                     nectarlink_root=nl_root,
                     adb_bin=str(adb_fake),
@@ -262,8 +270,85 @@ class TestPullFromPhone(unittest.TestCase):
 
             self.assertTrue(res["ok"], msg=res)
             self.assertEqual(res["transport"], "adb_pull")
+            self.assertEqual(res["device_serial"], "R5CW123456")
             self.assertTrue((desktop / "Fresh.pdf").is_file())
             self.assertEqual(pp.get_last_pulled_path(), desktop / "Fresh.pdf")
+
+    def test_pull_default_destination_is_downloads_and_cf_retry_and_adb_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl_dir = root / "Downloads"
+            nl_root = root / "Nectarlink"
+            adb_fake = _write_nonempty(root / "adb.exe", b"exe")
+            cf_file = nl_root / "Gunny's S23 FE" / "Download" / "Syncing.pdf"
+            cf_file.parent.mkdir(parents=True, exist_ok=True)
+            cf_file.write_bytes(b"")  # starts empty while syncing
+            now_ms = int(datetime.now().timestamp() * 1000)
+
+            def fake_nectar(action: str, params=None):
+                if action == "devices.list":
+                    return _fake_devices_ok()
+                if action == "storage.list":
+                    if (params or {}).get("path") == "Download":
+                        return {
+                            "ok": True,
+                            "result": {"entries": [{"folder": False, "modified": now_ms, "name": "Syncing.pdf", "size": 12}]},
+                        }
+                    return {"ok": True, "result": {"entries": []}}
+                raise AssertionError(action)
+
+            def hydrate_on_sleep(_delay: float) -> None:
+                cf_file.write_bytes(b"%PDF-1.4 ok!")
+
+            with (
+                patch.object(win_tools, "nectarlink_do", side_effect=fake_nectar),
+                patch.object(pp.time, "sleep", side_effect=hydrate_on_sleep),
+            ):
+                res = pp.pull_from_phone(
+                    "Syncing.pdf",
+                    downloads_dir=dl_dir,
+                    nectarlink_root=nl_root,
+                    adb_bin=str(adb_fake),
+                )
+            self.assertTrue(res["ok"], msg=res)
+            self.assertEqual(res["destination"], "downloads")
+            self.assertEqual(res["transport"], "cloud_files")
+            self.assertTrue((dl_dir / "Syncing.pdf").is_file())
+
+            # Pure resolve_cached_item does NOT mutate global phone cache
+            pp._set_last_listed([{"index": 1, "raw_name": "phone_only.pdf", "modified_ts": 0.0}], {"kind": "files"})
+            hit, ambig = pp.resolve_cached_item(
+                [{"index": 1, "raw_name": "a.pdf"}, {"index": 2, "raw_name": "b.pdf"}],
+                "the second one",
+            )
+            self.assertEqual(hit["raw_name"], "b.pdf")
+            self.assertEqual(ambig, [])
+            self.assertEqual(pp.get_last_listed_items()[0]["raw_name"], "phone_only.pdf")
+
+            # No authorized ADB device produces actionable error without calling adb pull
+            pp.reset_state()
+            cf_file.unlink()
+            adb_cmds: list[list[str]] = []
+
+            def fake_no_adb(cmd, **kwargs):
+                adb_cmds.append(list(cmd))
+                return MagicMock(returncode=0, stdout="List of devices attached\nR5CW999\tunauthorized\n", stderr="")
+
+            with (
+                patch.object(win_tools, "nectarlink_do", side_effect=fake_nectar),
+                patch.object(subprocess, "run", side_effect=fake_no_adb),
+                patch.object(pp.time, "sleep", return_value=None),
+            ):
+                fail_res = pp.pull_from_phone(
+                    "Syncing.pdf",
+                    downloads_dir=dl_dir,
+                    nectarlink_root=nl_root,
+                    adb_bin=str(adb_fake),
+                )
+            self.assertFalse(fail_res["ok"])
+            self.assertIn("unauthorized", fail_res["error"].lower())
+            self.assertEqual(len(adb_cmds), 1)
+            self.assertEqual(adb_cmds[0][1], "devices")
 
     def test_pull_photo_via_photos_save_and_transfers_list(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

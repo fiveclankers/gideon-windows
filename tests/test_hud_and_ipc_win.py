@@ -319,6 +319,8 @@ class TestHudStateController(unittest.TestCase):
         self.assertEqual(hud_win.format_model_badge("gemini-2.5-flash", "hydrogen"), "2.5 FLASH")
         self.assertEqual(hud_win.format_model_badge("gemini-3.5-flash-lite", "hydrogen"), "3.5 LITE")
         self.assertEqual(hud_win.format_model_badge("gemini-4-hydrogen", "hydrogen"), "HYDROGEN")
+        self.assertEqual(hud_win.format_model_badge("gemini-helium", "hydrogen"), "HELIUM")
+        self.assertEqual(hud_win.format_model_badge("helium", "hydrogen"), "HELIUM")
         self.assertEqual(hud_win.format_model_badge("gpt-6.1-terra", "codex"), "CODEX")
         self.assertEqual(hud_win.format_model_badge("gemini-3.5-flash", ""), "3.5 FLASH")
         self.assertEqual(hud_win.format_model_badge("gemini-3-flash-preview", ""), "3 FLASH")
@@ -1641,7 +1643,7 @@ class TestHudStateController(unittest.TestCase):
             self.assertEqual(m_held_1.slide_y, 0.0)
             self.assertEqual(m_held_1.ignite_t, -1.0)
             self.assertEqual(m_held_1.kick, 0.0)
-            self.assertAlmostEqual(m_held_1.opacity, dt / 0.18, places=3)
+            self.assertAlmostEqual(m_held_1.opacity, dt / hud_win.DICTATION_APPEAR_FADE_S, places=3)
             self.assertEqual(m_held_1.scroll_x, 0.0)
             self.assertEqual(m_held_1.marquee_overflow_px, 0.0)
             # Check phase speed is 40% of normal

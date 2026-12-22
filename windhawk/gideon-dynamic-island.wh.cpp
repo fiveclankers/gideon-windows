@@ -1271,6 +1271,7 @@ std::wstring FormatModelBadge(const std::wstring& modelRaw, const std::wstring& 
     std::wstring e = ToLowerTrimmed(engineRaw);
     if (!m.empty()) {
         if (m == L"gemini-4-hydrogen" || m == L"hydrogen") return L"HYDROGEN";
+        if (m == L"gemini-helium" || m == L"helium") return L"HELIUM";
         if (m == L"gemini-4-live" || m == L"models/gemini-4-live") return L"4 LIVE";
         if (m == L"gemini-3.8-live") return L"3.8 LIVE";
         if (m == L"gemini-transcribe-live-1") return L"LIVE STT";

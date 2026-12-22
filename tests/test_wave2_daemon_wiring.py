@@ -701,6 +701,20 @@ class TestHydrogenFallbackCodexCooldownAndAudioLevel(unittest.TestCase):
                     return _FakeResp(200, lines=[f"data: {chunk}", "data: [DONE]"])
                 raise AssertionError(f"Unexpected mode {self.mode}")
 
+        # 0. Default primary is gemini-helium with gemini-4-hydrogen as fallback #1
+        self.assertEqual(engines_win.DEFAULT_HYDROGEN_MODEL, "gemini-helium")
+        self.assertEqual(
+            engines_win.DEFAULT_HYDROGEN_FALLBACK_MODELS,
+            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+        )
+        helium_payload = engines_win.WinGeminiAPIEngine(
+            _Bus(), _TTS(), api_keys=("k1",), client=_Client("503_then_25")
+        )._build_payload_for_model("gemini-helium", [{"text": "hi"}], resolved_level="medium", use_search=False)
+        self.assertEqual(
+            helium_payload["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "medium", "includeThoughts": False},
+        )
+
         # 1. gemini-4-hydrogen 503 -> immediate fallback to gemini-2.5-flash (same key, thinkingBudget=0, no thinkingLevel)
         eng = engines_win.WinGeminiAPIEngine(
             _Bus(),

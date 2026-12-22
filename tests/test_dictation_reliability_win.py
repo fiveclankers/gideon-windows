@@ -190,6 +190,80 @@ class TestDictationLiveReliability(unittest.TestCase):
                 f"Missing final clause for session {i}",
             )
 
+    def test_verified_end_does_not_wait_for_slow_socket_close(self) -> None:
+        class SlowClose(ScriptedLiveWebSocket):
+            async def close(self):
+                await asyncio.sleep(1)
+                await super().close()
+
+        ws = SlowClose(on_stream_end=lambda _: [
+            {"serverContent": {"inputTranscription": {"text": "The last sentence."}}},
+            {"serverContent": {"generationComplete": True}},
+        ])
+        session = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws, continuous=True,
+        )
+        session.start_preconnect()
+        session.push_pcm(_make_speech_pcm(.5))
+        result = session.finish_result(timeout_s=.5)
+        self.assertTrue(result.verified)
+        self.assertEqual(result.text, "The last sentence.")
+
+    def test_long_monologue_final_only_at_stream_end(self) -> None:
+        sockets = []
+
+        def make_session():
+            index = len(sockets)
+            ws = ScriptedLiveWebSocket(
+                on_audio=lambda _, n, pcm: [
+                    {"serverContent": {"interimInputTranscription": {"text": f"draft {n}"}}}
+                ],
+                on_stream_end=lambda _: [
+                    {"serverContent": {"inputTranscription": {"text": f"Confirmed passage {index}."}}},
+                    {"serverContent": {"generationComplete": True}},
+                ],
+            )
+            sockets.append(ws)
+            return stt_win.GeminiTranscribeLiveSession(
+                api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws, continuous=True,
+            )
+
+        stream = stt_win.ContinuousLiveTranscriber(make_session)
+        stream.start_preconnect()
+        chunk = _make_speech_pcm(.5)
+        health = set()
+        for _ in range(130):
+            stream.push_pcm(chunk)
+            health.add(stream.health)
+            time.sleep(.002)
+        result = stream.resolve(chunk * 130, lambda: self.fail("unexpected recovery"), "groq")
+        self.assertEqual(health, {"healthy"})
+        self.assertEqual(result.text, "Confirmed passage 0. Confirmed passage 1.")
+        self.assertEqual(len(result.sessions), 2)
+        self.assertEqual(result.sessions[0].captured_bytes, 35 * 32000)
+        self.assertTrue(all(s.verified and s.sent_bytes == s.captured_bytes for s in result.sessions))
+
+    def test_completed_but_clipped_final_recovers_entire_recording(self) -> None:
+        draft = "We walked down the hill to see the boats in the harbor and then we went home."
+        ws = ScriptedLiveWebSocket(
+            on_audio=lambda *_: [{"serverContent": {"interimInputTranscription": {"text": draft}}}],
+            on_stream_end=lambda _: [
+                {"serverContent": {"inputTranscription": {"text": "Then we went home."}}},
+                {"serverContent": {"generationComplete": True}},
+            ],
+        )
+        stream = stt_win.ContinuousLiveTranscriber(lambda: stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws, continuous=True,
+        ))
+        stream.start_preconnect()
+        pcm = _make_speech_pcm(6)
+        stream.push_pcm(pcm)
+        result = stream.resolve(pcm, lambda: draft, "groq")
+        self.assertTrue(result.sessions[0].verified)
+        self.assertEqual(result.fallback_reason, "truncated_final")
+        self.assertEqual(result.backend, "groq")
+        self.assertEqual(result.text, draft)
+
     def test_65s_interims_only_after_final_freezes_triggers_recovery(self) -> None:
         """65s recording where interims keep arriving after final text freezes triggers fallback instead of truncating."""
         sockets: list[ScriptedLiveWebSocket] = []
@@ -232,7 +306,8 @@ class TestDictationLiveReliability(unittest.TestCase):
                 saw_live_stalled = True
             time.sleep(0.001)  # allow recv loop to process interim events
 
-        self.assertTrue(saw_live_stalled)
+        # Revisions count as progress, but cannot replace a missing final.
+        self.assertFalse(saw_live_stalled)
         recovering_called = []
         transcriber.on_recovering = lambda: recovering_called.append(True)
 
@@ -241,8 +316,28 @@ class TestDictationLiveReliability(unittest.TestCase):
         self.assertTrue(recovering_called)
         self.assertEqual(result.backend, "groq")
         self.assertEqual(result.text, "Full recovered 65s transcript.")
-        self.assertEqual(result.fallback_reason, "speech_progress_stalled")
-        self.assertTrue(any(s.reason == "speech_progress_stalled" for s in result.sessions))
+        self.assertEqual(result.fallback_reason, "tail_timeout")
+
+    def test_repeated_unchanged_interim_still_triggers_watchdog(self) -> None:
+        def make_session():
+            ws = ScriptedLiveWebSocket(on_audio=lambda _, n, pcm: [
+                {"serverContent": {"interimInputTranscription": {"text": "Same draft!" if n % 2 else "same draft"}}}
+            ])
+            return stt_win.GeminiTranscribeLiveSession(
+                api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws, continuous=True,
+            )
+
+        stream = stt_win.ContinuousLiveTranscriber(make_session)
+        stream.start_preconnect()
+        self.addCleanup(stream.cancel)
+        chunk = _make_speech_pcm(.5)
+        health = set()
+        for _ in range(24):
+            stream.push_pcm(chunk)
+            health.add(stream.health)
+            time.sleep(.002)
+        self.assertIn("Live stalled", health)
+        self.assertEqual(stream.pending[0][1].result(timeout=1).reason, "speech_progress_stalled")
 
     def test_11s_delayed_final_truthful_completion_and_timeout_recovery(self) -> None:
         """11s recording with delayed final either completes cleanly (>2.5s) or recovers cleanly on tail timeout."""
@@ -688,10 +783,12 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             orig_log_dir = gideon_win.LOG_DIR
             orig_runtime = gideon_win.RUNTIME_ROOT
+            orig_pid_file = gideon_win.PID_FILE
             stop_file = Path(tmpdir) / "stop.signal"
             try:
                 gideon_win.LOG_DIR = Path(tmpdir) / "logs"
                 gideon_win.RUNTIME_ROOT = Path(tmpdir) / "runtime"
+                gideon_win.PID_FILE = Path(tmpdir) / "runtime.pid.json"
                 daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
                 daemon.voice_mode = "live"
                 daemon.live.preconnect = AsyncMock(return_value=True)
@@ -784,6 +881,7 @@ class TestDictationDaemonAndHotkeyReliability(unittest.TestCase):
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
                 gideon_win.RUNTIME_ROOT = orig_runtime
+                gideon_win.PID_FILE = orig_pid_file
 
     def test_double_tap_0ms_bounce_held_unlock_and_esc_cancel(self) -> None:
         """Rapid double-tap + 0ms bounce never cancels locked recording; unlock pastes and Esc discards cleanly."""
@@ -1206,6 +1304,225 @@ class TestDictationHudHeartbeatAndRendering(unittest.TestCase):
                 )
         finally:
             renderer.close()
+
+
+class TestDictationLatencyAndTailTimeoutFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._env = patch.dict(os.environ, LOCALAPPDATA=self._tmp.name)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
+    def test_short_trailing_filler_after_sealed_segment_completes_without_groq(self) -> None:
+        """A short trailing sigh/filler (<=1.0s) after a sealed sentence completes cleanly without Groq fallback."""
+        # Case A: Server sends generationComplete after audioStreamEnd with no new final text.
+        def on_audio(_ws, idx, _pcm):
+            if idx == 1:
+                return [
+                    {"serverContent": {"inputTranscription": {"text": "Also maybe you could include."}}},
+                    {"serverContent": {"turnComplete": True}},
+                ]
+            return ()
+
+        ws_a = ScriptedLiveWebSocket(on_audio=on_audio)
+        sess_a = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws_a, continuous=True
+        )
+        t_a = stt_win.ContinuousLiveTranscriber(lambda: sess_a, rate=16000)
+        t_a.start_preconnect()
+        c1 = _make_speech_pcm(1.0)
+        c2 = _make_speech_pcm(0.5)  # trailing sigh/filler after sealed segment
+        t_a.push_pcm(c1)
+        time.sleep(0.05)
+        t_a.push_pcm(c2)
+        res_a = t_a.resolve(c1 + c2, lambda: self.fail("should not fall back to Groq"), "groq")
+        self.assertEqual(res_a.backend, "gemini_transcribe_live")
+        self.assertEqual(res_a.text, "Also maybe you could include.")
+
+        # Case B: Server never sends generationComplete after audioStreamEnd for a <=1.0s filler tail -> sealed_filler_tail.
+        ws_b = ScriptedLiveWebSocket(on_audio=on_audio, hang_on_finish=True)
+        sess_b = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws_b, continuous=True
+        )
+        t_b = stt_win.ContinuousLiveTranscriber(lambda: sess_b, rate=16000)
+        t_b.start_preconnect()
+        t_b.push_pcm(c1)
+        time.sleep(0.05)
+        t_b.push_pcm(c2)
+        t0 = time.monotonic()
+        res_b = t_b.resolve(c1 + c2, lambda: self.fail("should not fall back to Groq on short filler"), "groq")
+        elapsed_b = time.monotonic() - t0
+        self.assertEqual(res_b.backend, "gemini_transcribe_live")
+        self.assertEqual(res_b.text, "Also maybe you could include.")
+        self.assertEqual(res_b.sessions[0].reason, "sealed_filler_tail")
+        self.assertLess(elapsed_b, 2.0)
+
+        # Case C: Long unsealed speech (>1.25s) after sealed segment MUST STILL fall back to Groq!
+        ws_c = ScriptedLiveWebSocket(on_audio=on_audio)
+        sess_c = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws_c, continuous=True
+        )
+        t_c = stt_win.ContinuousLiveTranscriber(lambda: sess_c, rate=16000)
+        t_c.start_preconnect()
+        c_long = _make_speech_pcm(2.5)
+        t_c.push_pcm(c1)
+        time.sleep(0.05)
+        t_c.push_pcm(c_long)
+        res_c = t_c.resolve(c1 + c_long, lambda: "Full recovered sentence.", "groq")
+        self.assertEqual(res_c.backend, "groq")
+        self.assertEqual(res_c.text, "Full recovered sentence.")
+
+    def test_hedged_groq_fallback_cuts_over_on_stalled_tail(self) -> None:
+        """When Gemini hangs past hedge delay, Groq runs in parallel and cuts over well before 3.5s."""
+        ws_hang = ScriptedLiveWebSocket(hang_on_finish=True)
+        sess = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws_hang, continuous=True
+        )
+        t = stt_win.ContinuousLiveTranscriber(lambda: sess, rate=16000)
+        t.start_preconnect()
+        pcm = _make_speech_pcm(2.0)
+        t.push_pcm(pcm)
+        recovering_events: list[bool] = []
+        t.on_recovering = lambda: recovering_events.append(True)
+
+        def fast_groq() -> str:
+            time.sleep(0.05)
+            return "Hedged Groq recovery."
+
+        with patch.dict(os.environ, {"GIDEON_STT_HEDGE_DELAY_S": "0.15", "GIDEON_STT_HEDGE_CUTOVER_S": "0.35"}):
+            t0 = time.monotonic()
+            res = t.resolve(pcm, fast_groq, "groq")
+            elapsed = time.monotonic() - t0
+
+        self.assertEqual(res.backend, "groq")
+        self.assertEqual(res.text, "Hedged Groq recovery.")
+        self.assertEqual(res.fallback_reason, "tail_timeout")
+        self.assertTrue(recovering_events)
+        self.assertLess(elapsed, 1.2)
+
+    def test_dictation_recording_attach_session_replays_frames_in_order(self) -> None:
+        """DictationRecording buffers PCM before STT session attaches and replays frames in exact order."""
+        pushed: list[bytes] = []
+
+        class FakeSession:
+            def push_pcm(self, chunk: bytes) -> None:
+                pushed.append(chunk)
+
+            def cancel(self) -> None:
+                pass
+
+        with patch.object(gideon_win, "RUNTIME_ROOT", Path(self._tmp.name) / "gideon-win"):
+            rec = gideon_win.DictationRecording(epoch=1, rate=16000, session=None)
+            f1 = _make_speech_pcm(0.1)
+            f2 = _make_speech_pcm(0.1, amp=7000)
+            f3 = _make_speech_pcm(0.1, amp=9000)
+            rec.push_pcm(f1)
+            rec.push_pcm(f2)
+            rec.attach_session(FakeSession())
+            rec.push_pcm(f3)
+            rec.purge()
+
+        self.assertEqual(pushed, [f1, f2, f3])
+        self.assertIsNotNone(rec.first_frame_perf)
+
+    def test_short_audible_dictation_not_silently_discarded(self) -> None:
+        """Short loud one-word utterances (0.48s, 0.12s speech burst) must NOT be discarded as misclicks."""
+        pcm = _make_silence_pcm(0.18) + _make_speech_pcm(0.12, amp=3000) + _make_silence_pcm(0.18)
+        dur_s, peak, rms, active_s, is_silent = gideon_win._classify_dictation_audio(pcm, 16000)
+        self.assertGreaterEqual(dur_s, 0.45)
+        self.assertGreater(peak, 0.05)
+        self.assertFalse(is_silent, f"Audible short speech was discarded (active={active_s}, peak={peak}, rms={rms})")
+
+        # Pure silence still discarded
+        _, _, _, _, silent_only = gideon_win._classify_dictation_audio(_make_silence_pcm(0.5), 16000)
+        self.assertTrue(silent_only)
+
+    def test_smart_cumulative_revision_replaces_prior_segment_without_duplicating(self) -> None:
+        """Gemini SMART 1-word edits or dropped pause artifacts in cumulative finals never duplicate paragraphs."""
+        # Case 1: Single-word SMART revision ("I don't not GitHub" -> "I don't mean GitHub")
+        v1 = (
+            "Okay nice, can you now push this to main? If it wasn't already. "
+            "I don't not GitHub, I mean just main. Oh and also, while you're at it, "
+            "I am quite confused as to how the sandbox mode and the normal mode differ. "
+            "And preferably, I would want both of these things to be collapsed."
+        )
+        v2 = v1.replace("I don't not GitHub", "I don't mean GitHub")
+
+        def on_audio_1(_ws, idx, _pcm):
+            if idx == 1:
+                return [
+                    {"serverContent": {"inputTranscription": {"text": v1}}},
+                    {"serverContent": {"turnComplete": True}},
+                ]
+            return ()
+
+        ws1 = ScriptedLiveWebSocket(
+            on_audio=on_audio_1,
+            on_stream_end=lambda _: [
+                {"serverContent": {"inputTranscription": {"text": v2}}},
+                {"serverContent": {"generationComplete": True}},
+            ],
+        )
+        sess1 = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws1, continuous=True
+        )
+        sess1.start_preconnect()
+        sess1.push_pcm(_make_speech_pcm(1.0))
+        time.sleep(0.05)
+        sess1.push_pcm(_make_speech_pcm(0.5))
+        res1 = sess1.finish_result(timeout_s=2.0)
+        self.assertTrue(res1.verified)
+        self.assertEqual(res1.text, v2)
+        self.assertEqual(res1.text.count("Okay nice"), 1)
+
+        # Case 2: Pause artifact ("Over and out.") revised into continuation
+        p1 = "Okay, now that you've done that, is there anything else that you reckon is a good idea to implement as well? Over and out."
+        p2 = "Okay, now that you've done that, is there anything else that you reckon is a good idea to implement as well? In terms of UI and how it looks, for example."
+
+        def on_audio_2(_ws, idx, _pcm):
+            if idx == 1:
+                return [
+                    {"serverContent": {"inputTranscription": {"text": p1}}},
+                    {"serverContent": {"turnComplete": True}},
+                ]
+            return ()
+
+        ws2 = ScriptedLiveWebSocket(
+            on_audio=on_audio_2,
+            on_stream_end=lambda _: [
+                {"serverContent": {"inputTranscription": {"text": p2}}},
+                {"serverContent": {"generationComplete": True}},
+            ],
+        )
+        sess2 = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws2, continuous=True
+        )
+        sess2.start_preconnect()
+        sess2.push_pcm(_make_speech_pcm(1.0))
+        time.sleep(0.05)
+        sess2.push_pcm(_make_speech_pcm(1.0))
+        res2 = sess2.finish_result(timeout_s=2.0)
+        self.assertTrue(res2.verified)
+        self.assertEqual(res2.text, p2)
+        self.assertNotIn("Over and out.", res2.text)
+
+        # Case 3: Forced rollover seam with 2 garbled cut-off words ("code's page" -> "codebase")
+        joined = stt_win._join_overlap(
+            "With a second I go into code, like the entire code's page",
+            "Like the entire codebase is broken.",
+        )
+        self.assertEqual(joined, "With a second I go into code, Like the entire codebase is broken.")
+
+    def test_fish_audio_default_model_and_voice_id(self) -> None:
+        """Default Fish Audio TTS config uses s3-pro-free and the updated voice reference ID."""
+        import tts_win
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FISH_MODEL", None)
+            os.environ.pop("FISH_REF_ID", None)
+            self.assertEqual(tts_win.FISH_MODEL, "s3-pro-free")
+            self.assertEqual(tts_win.FISH_REF_ID, "7e9fe06681074145b0227d3685b3b570")
 
 
 if __name__ == "__main__":

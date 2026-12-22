@@ -98,6 +98,32 @@ class TestFileResolution(unittest.TestCase):
             self.assertEqual(res["resolution"], "new_screenshot")
             self.assertTrue(res["volatile_capture"])
 
+    def test_allow_fresh_capture_false_refuses_new_but_finds_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pic_shots = Path(tmp) / "Pictures" / "Screenshots"
+            existing = _write_nonempty(pic_shots / "Screenshot 2026-12-16 010000.png", b"\x89PNGsaved")
+
+            with patch.object(win_tools, "take_screenshot") as m_shot:
+                refused = pt.resolve_file_for_phone(
+                    "take a screenshot",
+                    allow_fresh_capture=False,
+                    screenshot_dirs=[pic_shots],
+                )
+                m_shot.assert_not_called()
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["status"], "fresh_capture_disabled")
+
+            with patch.object(win_tools, "take_screenshot") as m_shot:
+                found = pt.resolve_file_for_phone(
+                    "latest screenshot",
+                    allow_fresh_capture=False,
+                    screenshot_dirs=[pic_shots],
+                )
+                m_shot.assert_not_called()
+            self.assertTrue(found["ok"])
+            self.assertEqual(Path(found["path"]), existing)
+            self.assertEqual(found["resolution"], "latest_screenshot")
+
     def test_ambiguous_search_returns_candidates_without_guessing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -385,6 +411,7 @@ class TestDaemonAndLiveWiring(unittest.TestCase):
 
     def test_capture_screen_retains_latest_capture_copy_in_captures_dir(self) -> None:
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.live._turn_input_parts = ["What's on my screen right now?"]
         with tempfile.TemporaryDirectory() as tmp:
             cap_dir = Path(tmp) / "captures"
             shot = _write_nonempty(cap_dir / "screen_20261216_091500.png", b"\x89PNG\r\n\x1a\nraw")

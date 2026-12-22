@@ -1,22 +1,27 @@
-# Gideon runtime dependencies.
-# Versions are intentionally unpinned; the daemon tracks current releases.
-# Python 3.10+ is required.
+# Gideon for Windows runtime dependencies.
+# Python 3.10+ is required. Versions intentionally float.
 
-# Core runtime
-numpy
-scipy
+# HTTP / WebSocket clients (Gemini, Fish Audio, Groq, WhatsApp courier)
 httpx
-onnxruntime
-# Fast BGE tokenizer runtime (≈0.1s import). The full `transformers` package
-# (≈10s import chain incl. torch) is only needed for the network fallback
-# tokenizer when models/bge_classifier/tokenizer.json is absent.
-tokenizers
+websockets
 
-# Speech input (loaded lazily by the listener)
-faster-whisper
+# Audio capture and playback
 sounddevice
 
-# Optional: CUDA execution for faster-whisper / ONNX
-# torch
+# Windows desktop automation & audio control
+comtypes
+pycaw
+pynput
 
-# Wake-word detection (audio/wake.py — uses Silero VAD ONNX + faster-whisper above)
+# Music library tagging, streaming, and lyrics
+mutagen
+yt-dlp
+
+# HUD, screenshots, tray, and process helpers
+pillow
+mss
+pystray
+psutil
+
+# Fish Audio / WebSocket binary frames
+msgpack

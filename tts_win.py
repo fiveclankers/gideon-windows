@@ -33,8 +33,8 @@ ACKS_DIR = SOUNDS_DIR / "acks"
 
 FISH_TTS_URL = "https://api.fish.audio/v1/tts"
 FISH_WS_URL = os.environ.get("GIDEON_FISH_WS_URL", "wss://api.fish.audio/v1/tts/live")
-FISH_REF_ID = os.environ.get("FISH_REF_ID", "98655a12fa944e26b274c535e5e03842")
-FISH_MODEL = os.environ.get("FISH_MODEL", "s2.1-pro-free")
+FISH_REF_ID = os.environ.get("FISH_REF_ID", "7e9fe06681074145b0227d3685b3b570")
+FISH_MODEL = os.environ.get("FISH_MODEL", "s3-pro-free")
 WARM_WS_TTL_S = 25.0
 TTS_GAIN = float(os.environ.get("GIDEON_TTS_GAIN", "2.6"))
 

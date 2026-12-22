@@ -110,6 +110,12 @@ class TestLocalFilesDiscovery(unittest.TestCase):
                 missing = lf.resolve_local_file("latest SRJ quotation", folder="downloads", downloads_dir=dl, screenshot_dirs=[])
                 self.assertFalse(missing["ok"])
                 self.assertEqual(missing["status"], "not_found")
+                self.assertIsNone(missing["selected"])
+                self.assertEqual(missing["results"], [])
+                # Recent scoped files are returned separately under candidates/recent_fallback, NEVER auto-selected
+                self.assertEqual(len(missing["recent_fallback"]), 2)
+                self.assertEqual(len(missing["candidates"]), 2)
+                self.assertFalse(lf.resolve_file_reference("it")["ok"])
 
                 # When asked for PDF, a newer PNG cannot win over an older PDF
                 pdf_file = _write_file(dl / "SRJ_Quotation.pdf", b"%PDF-srj", age_s=120)
@@ -117,6 +123,51 @@ class TestLocalFilesDiscovery(unittest.TestCase):
                 pdf_res = lf.resolve_local_file("SRJ quotation pdf", downloads_dir=dl, screenshot_dirs=[])
                 self.assertTrue(pdf_res["ok"])
                 self.assertEqual(Path(pdf_res["path"]), pdf_file.resolve())
+
+    def test_business_aliases_vendor_punctuation_and_exact_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            dl = home / "Downloads"
+            dl.mkdir(parents=True)
+
+            bill39 = _write_file(dl / "bill no. 39.pdf", b"%PDF-bill39", age_s=20)
+            updated_drg = _write_file(dl / "FORGING DRG 2482 & 2479 COVER PTO - Updated.pdf", b"%PDF-drg", age_s=15)
+            po_doc = _write_file(dl / "PO_8280_Vendor.pdf", b"%PDF-po", age_s=10)
+            unrelated = _write_file(dl / "newest_unrelated.pdf", b"%PDF-other", age_s=1)
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.object(win_tools, "everything_search", return_value={"ok": True, "results": []}),
+            ):
+                r_bill = lf.find_local_files("bill number 39", downloads_dir=dl, screenshot_dirs=[])
+                self.assertTrue(r_bill["ok"], msg=r_bill)
+                self.assertEqual(Path(r_bill["results"][0]["path"]), bill39)
+
+                # Numeric identifiers stay strictly exact: "bill number 40" MUST miss
+                lf.reset_session_context()
+                r_bill40 = lf.find_local_files("bill number 40", downloads_dir=dl, screenshot_dirs=[])
+                self.assertFalse(r_bill40["ok"])
+                self.assertEqual(r_bill40["results"], [])
+                self.assertIsNone(r_bill40["selected"])
+                self.assertTrue(len(r_bill40["recent_fallback"]) >= 1)
+                self.assertFalse(lf.resolve_file_reference("it")["ok"])
+
+                r_drg = lf.find_local_files("updated drawing", downloads_dir=dl, screenshot_dirs=[])
+                self.assertTrue(r_drg["ok"], msg=r_drg)
+                self.assertEqual(Path(r_drg["results"][0]["path"]), updated_drg)
+
+                r_po = lf.find_local_files("purchase order 8280", downloads_dir=dl, screenshot_dirs=[])
+                self.assertTrue(r_po["ok"], msg=r_po)
+                self.assertEqual(Path(r_po["results"][0]["path"]), po_doc)
+                self.assertNotEqual(Path(r_po["results"][0]["path"]), unrelated)
+
+                # "drawing 2483" must NOT fuzzy-match 2482
+                lf.reset_session_context()
+                r_bad_num = lf.find_local_files("drawing 2483", downloads_dir=dl, screenshot_dirs=[])
+                self.assertFalse(r_bad_num["ok"])
+                self.assertIsNone(r_bad_num["selected"])
+                self.assertFalse(lf.resolve_file_reference("it")["ok"])
 
     def test_recent_downloads_defaults_to_three_and_all_today_returns_full_day(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

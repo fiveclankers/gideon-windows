@@ -490,6 +490,7 @@ class TestWinSTTLiveIntegration(unittest.TestCase):
                 "First part. Second part.",
             ],
         )
+        session._thread.join(timeout=2)
         self.assertTrue(ws.closed)
 
     def test_continuous_dictation_mid_stream_drop_and_truncation_fallback_to_groq(self) -> None:
@@ -714,6 +715,7 @@ class TestWinSTTLiveIntegration(unittest.TestCase):
         for preview in interims:
             self.assertLessEqual(preview.count("Could you also"), 1, msg=f"Duplicated interim: {preview!r}")
             self.assertLessEqual(preview.count("But if I double-click"), 1, msg=f"Duplicated interim: {preview!r}")
+        session._thread.join(timeout=2)
         self.assertTrue(ws.closed)
 
 

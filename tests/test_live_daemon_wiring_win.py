@@ -196,6 +196,8 @@ class TestLiveToolExecutorAndAsyncRelay(unittest.TestCase):
         self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs["stateless"])
 
         # 2. capture_screen returns _image_png_bytes + active_window and cleans temp PNG
+        #    ONLY when user's current utterance explicitly requests screen inspection
+        daemon.live._turn_input_parts = ["What's on my screen right now?"]
         with tempfile.TemporaryDirectory() as tmp:
             png_path = Path(tmp) / "screen_test.png"
             png_bytes = b"\x89PNG\r\n\x1a\nfake_png_payload"
@@ -210,6 +212,7 @@ class TestLiveToolExecutorAndAsyncRelay(unittest.TestCase):
             self.assertEqual(scr_res["_image_png_bytes"], png_bytes)
             self.assertEqual(scr_res["active_window"], win_info)
             self.assertFalse(png_path.exists())
+        daemon.live._turn_input_parts = []
 
         # 3. search_files, check_notifications, ring_phone, set_volume, switch_voice_or_mode
         import local_files_win as _lf_mod
@@ -1956,8 +1959,12 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                         return False
 
                 daemon.tts = _StubTTS()
-                daemon.codex.send_prompt = AsyncMock(
+                daemon.hydrogen.api_keys = ("test-key",)
+                daemon.hydrogen.send_prompt = AsyncMock(
                     return_value="Gideon here. BGE uses RetroMAE pretraining with contrastive fine-tuning, while E5 trains on weakly supervised CCPairs."
+                )
+                daemon.codex.send_prompt = AsyncMock(
+                    side_effect=AssertionError("Ask Gideon must prefer Helium/Hydrogen when keys exist, not silently punt to Codex")
                 )
 
                 res = asyncio.run(daemon._execute_live_tool("ask_gideon", {}))
@@ -1968,12 +1975,15 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 self.assertEqual(res["delivery"], "delivered")
                 self.assertEqual(res["turn_id"], 1)
                 daemon.live.enter_delegated_silence.assert_called_once()
-                daemon.codex.send_prompt.assert_awaited_once()
-                self.assertTrue(daemon.codex.send_prompt.await_args.kwargs["speak"])
-                codex_prompt = daemon.codex.send_prompt.await_args.args[0]
-                self.assertIn("Compare BGE and E5 embeddings.", codex_prompt)
-                self.assertIn("They are both embedding models.", codex_prompt)
-                self.assertIn("You are Gideon joining an ongoing conversation", codex_prompt)
+                daemon.hydrogen.send_prompt.assert_awaited_once()
+                daemon.codex.send_prompt.assert_not_awaited()
+                self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs["speak"])
+                h_ctx_prefix = str(daemon.hydrogen.send_prompt.await_args.kwargs.get("context_prefix") or "")
+                h_body = str(daemon.hydrogen.send_prompt.await_args.args[0])
+                combined_prompt = f"{h_ctx_prefix}\n{h_body}"
+                self.assertIn("Compare BGE and E5 embeddings.", combined_prompt)
+                self.assertIn("They are both embedding models.", combined_prompt)
+                self.assertIn("You are Gideon joining an ongoing conversation", combined_prompt)
 
                 # Verify conversation.json recorded Gideon's response on Turn 1
                 saved = json.loads(conv_path.read_text(encoding="utf-8"))
@@ -1981,7 +1991,7 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 speakers = [r["speaker"] for r in saved["turns"][0]["responses"]]
                 self.assertEqual(speakers, ["jori", "gideon"])
                 gideon_resp = saved["turns"][0]["responses"][1]
-                self.assertEqual(gideon_resp["engine"], "codex")
+                self.assertEqual(gideon_resp["engine"], "hydrogen")
                 self.assertEqual(gideon_resp["delivery"], "delivered")
                 self.assertEqual(gideon_resp["played_through_sentence"], 2)
 
@@ -2005,8 +2015,12 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 daemon.voice_mode = "live"
                 daemon.live.abort_audio_now = MagicMock()
                 daemon.tts.wait_until_done = AsyncMock()
-                daemon.codex.send_prompt = AsyncMock(
+                daemon.hydrogen.api_keys = ("test-key",)
+                daemon.hydrogen.send_prompt = AsyncMock(
                     return_value="Gideon here. Embedding models map text into dense vectors for cosine retrieval."
+                )
+                daemon.codex.send_prompt = AsyncMock(
+                    side_effect=AssertionError("Ask Gideon safety-net must hit Helium/Hydrogen, not Codex")
                 )
 
                 # 1. Seed prior Jori turn
@@ -2037,12 +2051,13 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 self.assertIsNotNone(comp["safety_net"])
                 self.assertEqual(comp["safety_net"]["kind"], "ask_gideon")
                 self.assertTrue(comp["safety_net"]["ok"])
-                daemon.codex.send_prompt.assert_awaited_once()
-                self.assertTrue(daemon.codex.send_prompt.await_args.kwargs["speak"])
+                daemon.hydrogen.send_prompt.assert_awaited_once()
+                daemon.codex.send_prompt.assert_not_awaited()
+                self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs["speak"])
                 self.assertTrue(daemon.is_gideon_warm())
 
                 # 3. Conversational mention ("Did you ask Gideon yesterday?") must NOT trigger safety net
-                daemon.codex.send_prompt.reset_mock()
+                daemon.hydrogen.send_prompt.reset_mock()
                 comp_non = asyncio.run(
                     daemon.handle_live_voice_turn(
                         {
@@ -2055,7 +2070,7 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                     )
                 )
                 self.assertIsNone(comp_non["safety_net"])
-                daemon.codex.send_prompt.assert_not_awaited()
+                daemon.hydrogen.send_prompt.assert_not_awaited()
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
 
@@ -2073,7 +2088,7 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 )
                 daemon.voice_mode = "live"
                 daemon._gideon_warm_until = time.monotonic() + 45.0
-                daemon._gideon_warm_backend = "codex"
+                daemon._gideon_warm_backend = "hydrogen"
 
                 daemon.live.preconnect = AsyncMock(return_value=True)
                 daemon.live.begin_voice_turn = AsyncMock(
@@ -2085,7 +2100,11 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 daemon.live.interrupt = AsyncMock()
                 daemon.live.abort_audio_now = MagicMock()
                 daemon.codex.start = AsyncMock()
-                daemon.codex.send_prompt = AsyncMock(return_value="The other bit is asymmetric query/passage prefixes.")
+                daemon.hydrogen.api_keys = ("test-key",)
+                daemon.hydrogen.send_prompt = AsyncMock(return_value="The other bit is asymmetric query/passage prefixes.")
+                daemon.codex.send_prompt = AsyncMock(
+                    side_effect=AssertionError("Warm Gideon follow-up must use Helium/Hydrogen when keys exist")
+                )
                 daemon.tts.wait_until_done = AsyncMock()
                 daemon.tts.interrupt = AsyncMock()
                 daemon.tts.abort_active_speech = MagicMock()
@@ -2185,8 +2204,8 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 daemon.live.begin_voice_turn.assert_not_awaited()
                 daemon.live.finish_voice_turn.assert_not_awaited()
-                daemon.codex.send_prompt.assert_awaited_once()
-                self.assertIn("No, the other bit", daemon.codex.send_prompt.await_args.args[0])
+                daemon.hydrogen.send_prompt.assert_awaited_once()
+                self.assertIn("No, the other bit", daemon.hydrogen.send_prompt.await_args.args[0])
                 m_ctrl.assert_called_once_with("pause")
                 self.assertTrue(observations["warm_after_turn1"])
                 self.assertTrue(observations["warm_renewed"])
@@ -2614,7 +2633,7 @@ class TestAskGideonAndWarmFollowup(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertIn(("listening", "Gideon", "warm_gideon"), bus_trace)
                 self.assertIn(("listening", "Gideon (Locked)", "warm_gideon"), bus_trace)
-                self.assertIn(("thinking", "Asking Gideon...", "codex"), bus_trace)
+                self.assertIn(("thinking", "Asking Gideon...", "hydrogen"), bus_trace)
                 # Every listening event during warm Gideon turn must carry warm_gideon + Gideon detail
                 listening_events = [(d, e) for (st, d, e) in bus_trace if st == "listening"]
                 self.assertTrue(listening_events)
@@ -3114,7 +3133,7 @@ class TestPhase2LiveStabilityAndPolicy(unittest.TestCase):
         self.assertTrue(r3["ok"])
         self.assertEqual(m_local.call_count, 3)
         for call in m_local.call_args_list:
-            self.assertEqual(call.kwargs, {"shuffle": True, "limit": 1})
+            self.assertEqual(call.kwargs, {"shuffle": True, "limit": music_win.DEFAULT_SHUFFLE_LIMIT})
         m_online.assert_not_called()
 
     def test_play_music_deduplicates_identical_calls_within_same_turn(self) -> None:
@@ -3276,6 +3295,241 @@ class TestPhase2LiveStabilityAndPolicy(unittest.TestCase):
                 m_copy.assert_not_called()
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
+
+
+class TestAilmentsIncidentRegressions(unittest.TestCase):
+    def test_capture_screen_runtime_authorization_guardrail(self) -> None:
+        daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+
+        with patch.object(win_tools, "take_screenshot", side_effect=AssertionError("must not take screenshot")):
+            # 1. File lookup disguised by Live's hallucinated question arg
+            daemon.live._turn_input_parts = ["I downloaded the quotation in Downloads, can you see it?"]
+            r1 = asyncio.run(
+                daemon._execute_live_tool(
+                    "capture_screen",
+                    {"question": "Is the quotation file visible in the open Downloads folder?"},
+                )
+            )
+            self.assertFalse(r1["ok"])
+            self.assertEqual(r1["status"], "screen_capture_blocked")
+
+            # 2. Running-app check ("Is Spotify running?")
+            daemon.live._turn_input_parts = ["Is Spotify running?"]
+            r2 = asyncio.run(daemon._execute_live_tool("capture_screen", {"question": "Is Spotify running?"}))
+            self.assertFalse(r2["ok"])
+            self.assertEqual(r2["status"], "screen_capture_blocked")
+
+            # 3. Missing transcription fails closed (never authorizes via tool question arg)
+            daemon.live._turn_input_parts = []
+            r3 = asyncio.run(daemon._execute_live_tool("capture_screen", {"question": "What's on my screen?"}))
+            self.assertFalse(r3["ok"])
+            self.assertEqual(r3["status"], "screen_capture_needs_explicit_request")
+
+        # 4. Explicit screen request IS authorized
+        daemon.live._turn_input_parts = ["Look at my screen and read this error."]
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "ok.png"
+            png_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            with (
+                patch.object(win_tools, "take_screenshot", return_value={"ok": True, "path": str(png_path)}),
+                patch.object(win_tools, "get_active_window_info", return_value={"ok": True, "process": "Code.exe"}),
+            ):
+                r4 = asyncio.run(daemon._execute_live_tool("capture_screen", {"question": "Read the error"}))
+            self.assertTrue(r4["ok"])
+
+        # 5. Classic screen_context rejects non-screen utterances without taking a screenshot
+        self.assertFalse(gideon_win.is_explicit_screen_intent("Send my latest screenshot from Downloads"))
+        self.assertFalse(gideon_win.is_explicit_screen_intent("Find the saved screenshot in Pictures"))
+        self.assertTrue(gideon_win.is_explicit_screen_intent("Take a screenshot and send it to my phone"))
+
+        daemon.decision.classify = MagicMock(return_value=("screen_context", 0.95, {}))
+        with (
+            patch.object(win_tools, "take_screenshot", side_effect=AssertionError("Classic must not screenshot")),
+            patch.object(
+                win_tools,
+                "window_control",
+                return_value={"ok": True, "action": "check", "target": "Spotify", "running": True, "message": "Spotify is running in the background."},
+            ) as m_wc,
+        ):
+            res_classic = asyncio.run(daemon.handle_utterance("Is Spotify running?"))
+        self.assertEqual(res_classic["intent"], "window_control")
+        m_wc.assert_called_once_with("check", "Spotify")
+
+    def test_stuck_alt_key_ownership_injected_unpaired_esc_and_recovery(self) -> None:
+        # 1. Repeat KEYDOWN on passed-through RAlt during dictation chord MUST NOT flip ownership
+        listener = gideon_win.WinHotkeyListener(
+            "alt+space",
+            lambda: None,
+            lambda _h: None,
+            on_dictation_press=lambda: None,
+            on_dictation_release=lambda _h: None,
+        )
+        self.assertIsNone(listener._handle_key_event(0xA5, True, False, flags=0x21))
+        self.assertEqual(listener._handle_key_event(0xA1, True, False, flags=0x20), 1)
+        # Repeat RAlt while chord is active must STILL pass through (None), not enter swallowed set
+        self.assertIsNone(listener._handle_key_event(0xA5, True, False, flags=0x21))
+        # Releasing RAlt MUST pass through so Windows never sticks Alt down
+        self.assertIsNone(listener._handle_key_event(0xA5, False, True, flags=0x81))
+        self.assertEqual(listener._handle_key_event(0xA1, False, True, flags=0x80), 1)
+
+        # 2. Unpaired RAlt KEYUP (no prior swallowed KEYDOWN) MUST pass through on ralt PTT
+        listener_ralt = gideon_win.WinHotkeyListener(
+            "ralt",
+            lambda: None,
+            lambda _h: None,
+            on_dictation_press=lambda: None,
+            on_dictation_release=lambda _h: None,
+            on_ptt_lock=lambda: None,
+            on_lock_cancel=lambda _m: None,
+        )
+        self.assertIsNone(listener_ralt._handle_key_event(0xA5, False, True, flags=0x81))
+
+        # 3. Synthetic LLKHF_INJECTED (0x10) RAlt KEYUP passes straight through without mutating state
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, True, False, flags=0x21), 1)
+        self.assertIsNone(listener_ralt._handle_key_event(0xA5, False, True, flags=0x91))  # 0x81 | 0x10
+        self.assertTrue(listener_ralt._active)
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, False, True, flags=0x81), 1)
+        self.assertFalse(listener_ralt._active)
+
+        # 4. Esc cancel while locked preserves physical ownership for held RAlt
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, True, False, flags=0x21), 1)
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, False, True, flags=0x81), 1)
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, True, False, flags=0x21), 1)
+        self.assertTrue(listener_ralt.ptt_locked)
+        # Esc while RAlt is still physically held
+        self.assertEqual(listener_ralt._handle_key_event(0x1B, True, False, flags=0x00), 1)
+        self.assertEqual(listener_ralt._handle_key_event(0x1B, False, True, flags=0x80), 1)
+        self.assertFalse(listener_ralt.ptt_locked)
+        # Releasing the held RAlt still releases symmetrically (was swallowed on down -> 1)
+        self.assertEqual(listener_ralt._handle_key_event(0xA5, False, True, flags=0x81), 1)
+
+        # 5. Delayed RAlt recovery fires only when generation matches & key not physically held
+        released_calls: list[int] = []
+        gen = listener_ralt._phys_ralt_gen
+        ok_rec = listener_ralt._check_ralt_stuck_now(
+            gen,
+            is_async_down=lambda _vk: True,
+            release_fn=lambda: (released_calls.append(1) or True),
+        )
+        self.assertTrue(ok_rec)
+        self.assertEqual(len(released_calls), 1)
+        # Stale generation is ignored (newer physical press arrived)
+        ok_stale = listener_ralt._check_ralt_stuck_now(
+            gen - 1,
+            is_async_down=lambda _vk: True,
+            release_fn=lambda: (released_calls.append(1) or True),
+        )
+        self.assertFalse(ok_stale)
+        self.assertEqual(len(released_calls), 1)
+
+        # 6. Queue overflow must NEVER drop a critical release event or evict an earlier critical release
+        while not listener_ralt._cb_queue.empty():
+            listener_ralt._cb_queue.get_nowait()
+        listener_ralt._cb_queue.put_nowait(("release", 0.42))
+        while not listener_ralt._cb_queue.full():
+            listener_ralt._cb_queue.put_nowait(("press", None))
+        listener_ralt._enqueue_event("release", 1.25)
+        items = []
+        while not listener_ralt._cb_queue.empty():
+            items.append(listener_ralt._cb_queue.get_nowait())
+        self.assertEqual(items[0], ("release", 0.42))
+        self.assertEqual(items[-1], ("release", 1.25))
+
+        # 7. Injected media key passes through without triggering media callback
+        media_hits: list[str] = []
+        listener_media = gideon_win.WinHotkeyListener(
+            "ralt",
+            lambda: None,
+            lambda _h: None,
+            on_media_key=lambda act: media_hits.append(act),
+            should_intercept_media=lambda: True,
+        )
+        self.assertIsNone(listener_media._handle_key_event(0xB3, True, False, flags=0x10))
+        self.assertTrue(listener_media._cb_queue.empty())
+        # Physical media key still intercepts symmetrically
+        self.assertEqual(listener_media._handle_key_event(0xB3, True, False, flags=0x00), 1)
+        self.assertEqual(listener_media._handle_key_event(0xB3, False, True, flags=0x80), 1)
+        self.assertEqual(listener_media._cb_queue.get_nowait(), ("media", "play_pause"))
+
+    def test_helium_escalation_intercepts_codex_and_never_silently_punts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_log_dir = gideon_win.LOG_DIR
+            try:
+                gideon_win.LOG_DIR = Path(tmpdir)
+                daemon = gideon_win.GideonWindows(
+                    speak_enabled=False,
+                    track_pids=False,
+                    conversation_path=Path(tmpdir) / "conv.json",
+                )
+                daemon.voice_mode = "live"
+                daemon.tts.wait_until_done = AsyncMock()
+                daemon.hydrogen.api_keys = ("test-key",)
+                daemon.hydrogen.send_prompt = AsyncMock(return_value="Nick Diaz is 43.")
+                daemon.codex.send_prompt = AsyncMock(
+                    side_effect=AssertionError("Must not punt explicit Helium escalation to Codex")
+                )
+
+                # Live mistakenly calls ask_codex when user explicitly asked for Helium -> intercepted!
+                daemon.live._turn_input_parts = ["Ask Helium how old Nick Diaz is."]
+                res = asyncio.run(daemon._execute_live_tool("ask_codex", {"prompt": "How old is Nick Diaz?"}))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["engine"], "hydrogen")
+                daemon.hydrogen.send_prompt.assert_awaited_once()
+                daemon.codex.send_prompt.assert_not_awaited()
+
+                # When Gemini chain fails, run_gideon_handoff reports failure honestly (no silent Codex punt)
+                daemon.hydrogen.send_prompt = AsyncMock(side_effect=gideon_win.HydrogenUnavailableError("All Gemini models down"))
+                res_fail = asyncio.run(daemon.run_gideon_handoff(question="Explain quantum tunneling"))
+                self.assertFalse(res_fail["ok"])
+                daemon.codex.send_prompt.assert_not_awaited()
+
+                # "Ask Gideon to launch Spotify" launches deterministically
+                with patch.object(win_tools, "launch_app", return_value={"ok": True, "target": "Spotify"}) as m_launch:
+                    res_sp = asyncio.run(daemon.run_gideon_handoff(question="launch Spotify"))
+                self.assertTrue(res_sp["ok"])
+                m_launch.assert_called_once_with("Spotify")
+            finally:
+                gideon_win.LOG_DIR = orig_log_dir
+
+    def test_sticky_gideon_switch_vs_window_switch_mpv_close_and_trash_guard(self) -> None:
+        daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.voice_mode = "live"
+        daemon._gideon_warm_until = time.monotonic() + 60.0
+
+        # 1. "switch to browser" / "switch to notepad" parse as window switches, NOT Jori exit
+        self.assertEqual(gideon_win._parse_fast_window_control("switch to browser"), {"action": "switch", "target": "browser"})
+        self.assertEqual(gideon_win._parse_fast_window_control("switch to notepad"), {"action": "switch", "target": "notepad"})
+        for reserved in ("switch to jori", "switch to gideon", "switch to helium", "switch to live", "switch to classic"):
+            self.assertIsNone(gideon_win._parse_fast_window_control(reserved), msg=reserved)
+
+        with patch.object(win_tools, "window_control", return_value={"ok": True, "action": "switch", "process": "chrome.exe", "silent": True}) as m_wc:
+            res_win = asyncio.run(daemon.handle_warm_gideon_transcript("switch to browser"))
+        self.assertEqual(res_win["intent"], "window_control")
+        self.assertTrue(daemon.is_gideon_warm())
+        m_wc.assert_called_once_with("switch", "browser")
+
+        # 2. Bare "switch" in sticky Gideon exits cleanly back to Jori
+        res_exit = asyncio.run(daemon.handle_warm_gideon_transcript("switch"))
+        self.assertEqual(res_exit["handled_by"], "warm_gideon_exit")
+        self.assertFalse(daemon.is_gideon_warm())
+
+        # 3. window_control(close, mpv) routes to native quit_mpv
+        with patch.object(
+            gideon_win,
+            "_exec_music_control_inprocess",
+            return_value={"ok": True, "action": "quit_mpv", "reply": "Closed mpv."},
+        ) as m_quit:
+            res_mpv = asyncio.run(daemon._execute_live_tool("window_control", {"action": "close", "target": "mpv"}))
+        self.assertTrue(res_mpv["ok"])
+        m_quit.assert_called_once_with("quit_mpv")
+
+        # 4. Local trash parser ignores WhatsApp sent-delete phrasing
+        self.assertIsNone(gideon_win._parse_trash_local_file("delete the two PDFs you sent"))
+        self.assertIsNone(gideon_win._parse_trash_local_file("delete that for everyone"))
+
+        # 5. Retention constants bumped
+        self.assertGreaterEqual(gideon_win.MAX_RECENT_TURNS, 500)
+        self.assertGreaterEqual(gideon_win.MAX_DIAGNOSTIC_EVENTS, 2000)
 
 
 if __name__ == "__main__":

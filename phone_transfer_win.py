@@ -268,6 +268,7 @@ def resolve_file_for_phone(
     limit: int = 5,
     screenshot_dirs: Optional[list[Path]] = None,
     downloads_dir: Optional[Path] = None,
+    allow_fresh_capture: bool = True,
 ) -> dict[str, Any]:
     """Resolve a user file query or smart shortcut to a validated local file."""
     q_raw = str(query or "").strip().strip('"').strip("'")
@@ -280,6 +281,15 @@ def resolve_file_for_phone(
 
     # 1. Fresh screenshot request
     if kind_norm == "new_screenshot" or (kind_norm == "auto" and q_raw and _NEW_SCREENSHOT_RE.search(q_raw)):
+        if not allow_fresh_capture:
+            return {
+                "ok": False,
+                "status": "fresh_capture_disabled",
+                "error": (
+                    "Fresh screenshot capture is disabled for this request. "
+                    "Ask explicitly to take a new screenshot, or specify an existing saved screenshot."
+                ),
+            }
         shot = win_tools.take_screenshot()
         if not shot.get("ok"):
             return {
@@ -651,6 +661,7 @@ class PhoneTransferManager:
         downloads_dir: Optional[Path] = None,
         on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
         background: bool = True,
+        allow_fresh_capture: bool = True,
     ) -> dict[str, Any]:
         """Resolve a file and send it to the paired phone via NectarLink."""
         resolved = resolve_file_for_phone(
@@ -658,6 +669,7 @@ class PhoneTransferManager:
             kind=kind,
             screenshot_dirs=screenshot_dirs,
             downloads_dir=downloads_dir,
+            allow_fresh_capture=allow_fresh_capture,
         )
         if not resolved.get("ok"):
             out: dict[str, Any] = {
@@ -863,6 +875,7 @@ def send_file_to_phone(
     force: bool = False,
     on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
     background: bool = True,
+    allow_fresh_capture: bool = True,
 ) -> dict[str, Any]:
     """Send a resolved local file to the user's phone via NectarLink."""
     return _DEFAULT_MANAGER.send_file(
@@ -872,6 +885,7 @@ def send_file_to_phone(
         force=force,
         on_complete=on_complete,
         background=background,
+        allow_fresh_capture=allow_fresh_capture,
     )
 
 

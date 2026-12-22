@@ -3,17 +3,14 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# C extensions
-*.so
-
 # Backups & patches
 *.bak
-*.pre_patch_bak
+*_bak
+*_pre_patch_bak
 *.patch
 
-# Logs and databases
+# Logs
 *.log
-data/*.log
 
 # Environment & Secrets
 .env
@@ -28,32 +25,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Large Model weights (>100MB exceeds standard GitHub limits)
-models/backup-*/
-models/*.onnx.data
-models/**/*.safetensors
-models/backup-*/
-
-# Local cache
-graphify-out/
-codemap.md
-**/codemap.md
+# Local test/tool caches
 .pytest_cache/
-.slim/
 
-# Runtime signal bus written by the daemon
-signals/.voice_state
-signals/.voice_waveform
-signals/.voice_loading_pid
-signals/.voice_alert
-
-# Editor/tool backups
-*_bak
-
-# Windows port local runtime & binaries
+# Windows runtime & local binaries
 .venv/
 bin/
 sounds/acks/
-music_linux_ref.py
 wa_courier/node_modules/
-

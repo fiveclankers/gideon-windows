@@ -12,9 +12,25 @@ import re
 from typing import Any, Optional
 
 _TRAIL_PUNCT_RE = re.compile(r"[.!?,\s]+$")
-_WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis)\s*[,:]?\s*", re.I)
+_WAKE_PREFIX_RE = re.compile(r"^(?:hey\s+)?(?:gideon|jarvis|jori)\s*[,:]?\s*", re.I)
 # Speech recognition can prepend Gideon's listening cue to the command.
 _SHUFFLE_ACK_PREFIX_RE = re.compile(r"^(?:yes|ready|yeah(?:\s*,\s*go)?)(?:\s*[?!.,:]+\s*|\s+)", re.I)
+_SHUFFLE_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+|just\s+|go\s+ahead\s+and\s+)*",
+    re.I,
+)
+_SHUFFLE_TRAIL_MOD_RE = re.compile(
+    r"(?:\s+(?:locally|on\s+local|on\s+shuffle|from\s+(?:my\s+|the\s+)?(?:local\s+)?library|please|for\s+me|right\s+now|now))+$",
+    re.I,
+)
+_LOCAL_SHUFFLE_CORE_RE = re.compile(
+    r"^(?:"
+    r"shuffle(?:\s+(?:(?:some|any|a|the|my|all)\s+)*(?:(?:random|local)\s+)*(?:music|songs?|tracks?|tunes|library|everything))?"
+    r"|(?:play|put\s+on|throw\s+on|spin)\s+(?:me\s+|us\s+)?(?:(?:some|any|a|the|my|all)\s+)*(?:(?:random|local)\s+)*(?:music|something|anything|whatever|songs?|tracks?|tunes|library|from\s+(?:my\s+|the\s+)?(?:local\s+)?library)"
+    r"|put\s+(?:me\s+|us\s+)?(?:(?:some|any|a|the|my|all)\s+)*(?:(?:random|local)\s+)*(?:music|something|anything|whatever|songs?|tracks?|tunes)\s+on"
+    r")$",
+    re.I,
+)
 
 _DISMISSAL_LITERALS = frozenset({
     "bye",
@@ -33,14 +49,24 @@ _LOCAL_PLAY_LITERALS = frozenset({
     "play some music",
     "put on some music",
     "put on something",
+    "put something on",
+    "put some music on",
     "play music",
     "play something locally",
     "play local music",
     "play my music",
+    "play a song",
+    "play a random song",
+    "play a track",
+    "play a random track",
+    "play random music",
+    "play anything",
+    "play whatever",
+    "shuffle",
     "shuffle music",
     "shuffle my library",
     "shuffle local music",
-    "play random music",
+    "shuffle library",
 })
 
 _TRANSPORT_LITERALS: dict[str, dict[str, str]] = {
@@ -126,6 +152,23 @@ def is_dismissal(text: str) -> bool:
     return normalize_literal(text) in _DISMISSAL_LITERALS
 
 
+def parse_fast_local_shuffle(text: str) -> Optional[dict[str, Any]]:
+    """Deterministically match generic local-library shuffle requests without false positives."""
+    norm = normalize_literal(text)
+    if not norm:
+        return None
+    cleaned = normalize_literal(_SHUFFLE_ACK_PREFIX_RE.sub("", norm, count=1))
+    if not cleaned:
+        return None
+    cleaned = _SHUFFLE_POLITE_PREFIX_RE.sub("", cleaned).strip()
+    cleaned = _SHUFFLE_TRAIL_MOD_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return None
+    if cleaned in _LOCAL_PLAY_LITERALS or _LOCAL_SHUFFLE_CORE_RE.match(cleaned):
+        return {"intent": "music_play_local_shuffle", "summary": "playing local library"}
+    return None
+
+
 def parse_tier0(text: str) -> Optional[dict[str, Any]]:
     """Return a Tier-0 action dict ONLY for exact whitelisted commands."""
     norm = normalize_literal(text)
@@ -133,9 +176,9 @@ def parse_tier0(text: str) -> Optional[dict[str, Any]]:
         return None
     if norm in _DISMISSAL_LITERALS:
         return {"intent": "dismiss", "summary": "dismissed"}
-    shuffle_text = normalize_literal(_SHUFFLE_ACK_PREFIX_RE.sub("", norm, count=1))
-    if shuffle_text in _LOCAL_PLAY_LITERALS:
-        return {"intent": "music_play_local_shuffle", "summary": "playing local library"}
+    shuffle_match = parse_fast_local_shuffle(text)
+    if shuffle_match is not None:
+        return shuffle_match
     if norm in _TRANSPORT_LITERALS:
         return dict(_TRANSPORT_LITERALS[norm])
     return None

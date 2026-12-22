@@ -43,6 +43,9 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew
+# Task Scheduler defaults Priority to 7 (Below Normal), which starves real-time
+# hotkey/audio/HUD threads under CPU load. Priority 4 maps to Normal.
+$settings.Priority = 4
 
 Register-ScheduledTask `
     -TaskName $TaskName `

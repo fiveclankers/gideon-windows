@@ -189,7 +189,7 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
         )
         self.assertEqual(
             by_name["window_control"]["parameters"]["properties"]["action"]["enum"],
-            ["minimize", "maximize", "restore", "close", "switch", "list"],
+            ["minimize", "maximize", "restore", "close", "switch", "list", "check"],
         )
         self.assertIn("ask_codex", by_name["window_control"]["description"])
         self.assertEqual(by_name["search_phone_contacts"]["parameters"]["required"], ["query"])
@@ -2497,6 +2497,266 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             await eng.shutdown()
 
         asyncio.run(run())
+
+    def test_helium_primary_and_scoped_cooldown_isolation(self):
+        import httpx
+        import engines_win
+
+        self.assertEqual(engines_win.DEFAULT_HYDROGEN_MODEL, "gemini-helium")
+        self.assertEqual(
+            engines_win.DEFAULT_HYDROGEN_FALLBACK_MODELS,
+            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+        )
+        codex_preamble = engines_win.build_codex_win_preamble().lower()
+        self.assertIn("never take screenshots for local file lookups", codex_preamble)
+
+        # 1. Search-grounding HTTP 400 on gemini-helium cools down (gemini-helium, True) only
+        calls: list[tuple[str, bool]] = []
+
+        class _FakeStreamCtx:
+            def __init__(self, status: int, text: str = ""):
+                self._status = status
+                self._text = text
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            @property
+            def status_code(self):
+                return self._status
+
+            @property
+            def headers(self):
+                return {}
+
+            async def aread(self):
+                return self._text.encode("utf-8")
+
+            async def aiter_lines(self):
+                for line in self._text.splitlines():
+                    yield line
+
+        class _SearchClient:
+            def stream(self, method, url, headers=None, json=None, timeout=None):
+                model = url.split("/models/")[1].split(":")[0]
+                use_search = bool(json and json.get("tools"))
+                calls.append((model, use_search))
+                if model == "gemini-helium" and use_search:
+                    return _FakeStreamCtx(400, "google_search unsupported")
+                sse = 'data: {"candidates":[{"content":{"parts":[{"text":"Answer ok."}]}}]}\n\n'
+                return _FakeStreamCtx(200, sse)
+
+        async def run_search() -> None:
+            eng = engines_win.WinGeminiAPIEngine(
+                bus=None,
+                tts=None,
+                model="gemini-helium",
+                fallback_models=("gemini-4-hydrogen", "gemini-2.5-flash"),
+                api_keys=("k1",),
+                client=_SearchClient(),  # type: ignore[arg-type]
+            )
+            r1 = await eng.send_prompt("latest news", speak=False, use_search=True, stateless=True)
+            self.assertEqual(r1, "Answer ok.")
+            self.assertEqual(calls, [("gemini-helium", True), ("gemini-4-hydrogen", True)])
+            self.assertGreater(eng._model_search_cooldown_until.get(("gemini-helium", True), 0.0), time.monotonic())
+            self.assertEqual(eng._model_cooldown_until.get("gemini-helium", 0.0), 0.0)
+
+            # Regular non-search turn still uses gemini-helium directly!
+            r2 = await eng.send_prompt("explain recursion", speak=False, use_search=False, stateless=True)
+            self.assertEqual(r2, "Answer ok.")
+            self.assertEqual(calls[-1], ("gemini-helium", False))
+
+            # Another search turn skips cooled-down gemini-helium and goes straight to gemini-4-hydrogen
+            r3 = await eng.send_prompt("weather today", speak=False, use_search=True, stateless=True)
+            self.assertEqual(r3, "Answer ok.")
+            self.assertEqual(calls[-1], ("gemini-4-hydrogen", True))
+
+        asyncio.run(run_search())
+
+        # 2. Transport error on gemini-helium with fallback chain does NOT globally cool down key for gemini-4-hydrogen
+        class _TransportFailClient:
+            def stream(self, method, url, headers=None, json=None, timeout=None):
+                raise httpx.ConnectError("network blip")
+
+        async def run_transport() -> None:
+            eng = engines_win.WinGeminiAPIEngine(
+                bus=None,
+                tts=None,
+                model="gemini-helium",
+                fallback_models=("gemini-4-hydrogen",),
+                api_keys=("k1",),
+                client=_TransportFailClient(),  # type: ignore[arg-type]
+            )
+            with self.assertRaises(engines_win.HydrogenUnavailableError):
+                await eng.send_prompt("hello", speak=False, stateless=True)
+            self.assertEqual(eng._cooldown_until.get("k1", 0.0), 0.0)
+            self.assertGreater(eng._model_key_cooldown_until.get(("gemini-helium", "k1"), 0.0), time.monotonic())
+            self.assertEqual(eng._take_key(set(), model_name="gemini-4-hydrogen"), "k1")
+
+        asyncio.run(run_transport())
+
+    def test_prompt_declarations_source_lock_and_ledger_keys(self):
+        decls = {d["name"]: d for d in le.build_live_tool_declarations()}
+        instr = le.build_live_system_instruction()
+        instr_low = instr.lower()
+
+        # capture_screen strictly explicit screen-only
+        cap_desc = decls["capture_screen"]["description"].lower()
+        self.assertIn("only for explicit screen-content", cap_desc)
+        self.assertIn("search_files", cap_desc)
+        self.assertIn("window_control", cap_desc)
+        self.assertIn("is spotify running", instr_low)
+        self.assertIn("i downloaded x in downloads, can you see it?", instr_low)
+        self.assertIn("strictly forbidden", instr_low)
+
+        # search_files explicitly claims download/looking questions
+        sf_desc = decls["search_files"]["description"].lower()
+        self.assertIn("i downloaded x, can you see it?", sf_desc)
+        self.assertIn("looking for <file>", sf_desc)
+
+        # Source-Lock & cryptic vendor PDF rules
+        self.assertIn("source-lock rule", instr_low)
+        self.assertIn("on whatsapp", instr_low)
+        self.assertIn("on my phone", instr_low)
+        self.assertIn("cryptic vendor pdfs", instr_low)
+        self.assertIn("message_id", instr_low)
+
+        # Unhindered ask_gideon / Helium escalation & narrow ask_codex
+        self.assertIn("use helium", instr_low)
+        self.assertIn("switch to gideon", instr_low)
+        self.assertIn("escalate to gideon", instr_low)
+        self.assertIn("zero pushback", instr_low)
+        self.assertIn("use helium", decls["ask_gideon"]["description"].lower())
+        self.assertIn("never route 'ask gideon'", decls["ask_codex"]["description"].lower())
+
+        # window_control check action (read-only lookup, not silent mutation)
+        self.assertIn("check", decls["window_control"]["parameters"]["properties"]["action"]["enum"])
+        self.assertIn("spotify", decls["window_control"]["description"].lower())
+        self.assertTrue(le._is_internal_lookup_call("window_control", {"action": "check", "target": "Spotify"}))
+        self.assertIsNone(le.normalize_side_effect_key("t1", "window_control", {"action": "check", "target": "Spotify"}))
+
+        # delete_whatsapp_message transaction args & default destinations
+        del_decl = decls["delete_whatsapp_message"]
+        del_props = del_decl["parameters"]["properties"]
+        self.assertEqual(del_props["action"]["enum"], ["list_recent", "delete", "confirm"])
+        for field in ("message_ids", "filenames", "batch_id", "confirm_id", "recipient_or_id", "count"):
+            self.assertIn(field, del_props)
+        self.assertIn("never blindly delete by count", del_decl["description"].lower())
+        self.assertIn("default 'downloads'", decls["pull_from_phone"]["parameters"]["properties"]["destination"]["description"].lower())
+        self.assertIn("default 'downloads'", decls["whatsapp_inbox"]["parameters"]["properties"]["destination"]["description"].lower())
+
+        # TurnExecutionLedger dedupe keys: delete_whatsapp_message
+        k_del_a = le.normalize_side_effect_key(
+            "t1",
+            "delete_whatsapp_message",
+            {
+                "action": "delete",
+                "recipient_or_id": "Dad",
+                "count": 2,
+                "filenames": ["B.pdf", "a.pdf"],
+                "message_ids": ["IDb", "IDa"],
+                "batch_id": "Batch1",
+                "confirm_id": "CfM1",
+            },
+        )
+        k_del_b = le.normalize_side_effect_key(
+            "t1",
+            "delete_whatsapp_message",
+            {
+                "action": "delete",
+                "recipient_or_id": "dad",
+                "count": 2,
+                "filenames": ["A.PDF", "b.pdf"],
+                "message_ids": ["IDa", "IDb"],
+                "batch_id": "Batch1",
+                "confirm_id": "CfM1",
+            },
+        )
+        k_del_case_mid = le.normalize_side_effect_key(
+            "t1",
+            "delete_whatsapp_message",
+            {
+                "action": "delete",
+                "recipient_or_id": "dad",
+                "count": 2,
+                "filenames": ["a.pdf", "b.pdf"],
+                "message_ids": ["ida", "idb"],
+                "batch_id": "Batch1",
+                "confirm_id": "CfM1",
+            },
+        )
+        k_del_case_cid = le.normalize_side_effect_key(
+            "t1",
+            "delete_whatsapp_message",
+            {
+                "action": "delete",
+                "recipient_or_id": "dad",
+                "count": 2,
+                "filenames": ["a.pdf", "b.pdf"],
+                "message_ids": ["IDa", "IDb"],
+                "batch_id": "Batch1",
+                "confirm_id": "cfm1",
+            },
+        )
+        k_del_confirm = le.normalize_side_effect_key(
+            "t1",
+            "delete_whatsapp_message",
+            {"action": "confirm", "confirm_id": "CfM1"},
+        )
+        self.assertEqual(k_del_a, k_del_b)
+        self.assertNotEqual(k_del_a, k_del_case_mid)
+        self.assertNotEqual(k_del_a, k_del_case_cid)
+        self.assertNotEqual(k_del_a, k_del_confirm)
+        self.assertNotEqual(
+            le.normalize_side_effect_key("t1", "delete_whatsapp_message", {"action": "delete", "recipient_or_id": "3EB0AbC"}),
+            le.normalize_side_effect_key("t1", "delete_whatsapp_message", {"action": "delete", "recipient_or_id": "3EB0abc"}),
+        )
+
+        # TurnExecutionLedger dedupe keys: whatsapp_inbox(pull_doc) preserves message_id case
+        self.assertIsNone(le.normalize_side_effect_key("t1", "whatsapp_inbox", {"action": "summarize"}))
+        self.assertIsNone(le.normalize_side_effect_key("t1", "whatsapp_inbox", {"action": "list_docs"}))
+        k_pull_1 = le.normalize_side_effect_key(
+            "t1", "whatsapp_inbox", {"action": "pull_doc", "message_id": "3EB0AbC", "destination": "downloads"}
+        )
+        k_pull_default = le.normalize_side_effect_key(
+            "t1", "whatsapp_inbox", {"action": "pull_doc", "message_id": "3EB0AbC"}
+        )
+        k_pull_lower = le.normalize_side_effect_key(
+            "t1", "whatsapp_inbox", {"action": "pull_doc", "message_id": "3EB0abc", "destination": "downloads"}
+        )
+        k_pull_desktop = le.normalize_side_effect_key(
+            "t1", "whatsapp_inbox", {"action": "pull_doc", "message_id": "3EB0AbC", "destination": "desktop"}
+        )
+        self.assertEqual(k_pull_1, k_pull_default)
+        self.assertNotEqual(k_pull_1, k_pull_lower)
+        self.assertNotEqual(k_pull_1, k_pull_desktop)
+
+        # Verify async TurnExecutionLedger deduplicates identical parallel pull_doc calls
+        async def run_ledger() -> None:
+            ledger = le.TurnExecutionLedger()
+            ran = []
+
+            async def do_pull(tag: str) -> dict[str, Any]:
+                await asyncio.sleep(0.01)
+                ran.append(tag)
+                return {"ok": True, "tag": tag}
+
+            r_a, r_b, r_c = await asyncio.gather(
+                ledger.execute_once(k_pull_1, lambda: do_pull("upper-1")),
+                ledger.execute_once(k_pull_default, lambda: do_pull("upper-2")),
+                ledger.execute_once(k_pull_lower, lambda: do_pull("lower-1")),
+            )
+            self.assertEqual(r_a["ok"], True)
+            self.assertEqual(r_b["ok"], True)
+            self.assertEqual(r_c["ok"], True)
+            self.assertTrue(r_a.get("deduplicated") or r_b.get("deduplicated"))
+            self.assertFalse(r_c.get("deduplicated", False))
+            self.assertEqual(len(ran), 2)
+
+        asyncio.run(run_ledger())
 
 
 if __name__ == "__main__":

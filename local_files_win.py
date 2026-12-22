@@ -311,8 +311,10 @@ _SOFT_DOC_NOUNS = frozenset(
         "quotations",
         "quote",
         "quotes",
+        "quot",
         "invoice",
         "invoices",
+        "inv",
         "bill",
         "bills",
         "receipt",
@@ -322,6 +324,43 @@ _SOFT_DOC_NOUNS = frozenset(
         "proforma",
     }
 )
+
+_BUSINESS_ALIASES: dict[str, str] = {
+    "number": "no",
+    "num": "no",
+    "no": "no",
+    "drawing": "drg",
+    "dwg": "drg",
+    "drg": "drg",
+    "quotation": "quote",
+    "quot": "quote",
+    "quote": "quote",
+    "invoice": "inv",
+    "inv": "inv",
+    "revision": "rev",
+    "rev": "rev",
+    "letterhead": "lh",
+    "lh": "lh",
+    "po": "po",
+    "updated": "updated",
+    "upd": "updated",
+}
+
+
+def _canonicalize_business_tokens(tokens: list[str]) -> list[str]:
+    """Collapse multi-word business terms (e.g. 'purchase order' -> 'po') and apply aliases."""
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "purchase" and i + 1 < n and tokens[i + 1] in {"order", "orders"}:
+            out.append("po")
+            i += 2
+            continue
+        out.append(_BUSINESS_ALIASES.get(tok, tok))
+        i += 1
+    return out
 
 _ORDINAL_MAP: dict[str, int] = {
     "first": 0,
@@ -1062,10 +1101,12 @@ class _FileRepresentation:
         self.name_cf = _fold_unicode(path.name)
         self.stem_cf = _fold_unicode(path.stem)
         self.ext = path.suffix.lower()
-        base_tokens = [t for t in re.split(r"[^a-z0-9]+", self.stem_cf) if t]
+        base_tokens = _canonicalize_business_tokens(
+            [t for t in re.split(r"[^a-z0-9]+", self.stem_cf) if t]
+        )
         self.tokens = base_tokens
-        self.subtokens = _split_alnum_subtokens(base_tokens)
-        self.stems = [_singularize(t) for t in self.subtokens]
+        self.subtokens = _canonicalize_business_tokens(_split_alnum_subtokens(base_tokens))
+        self.stems = [_BUSINESS_ALIASES.get(_singularize(t), _singularize(t)) for t in self.subtokens]
         self.merged_initials = _collapse_initials(base_tokens)
         self.adjacent_pairs = [
             base_tokens[i] + base_tokens[i + 1] for i in range(len(base_tokens) - 1)
@@ -1175,6 +1216,9 @@ def _parse_query_constraints(
         mapped = _SPOKEN_NUMBERS.get(tok) or _SPOKEN_UNITS.get(tok) or tok
         normalized_tokens.append(mapped)
 
+    # Apply business/document alias canonicalization (e.g. "number"->"no", "drawing"->"drg", "purchase order"->"po")
+    normalized_tokens = _canonicalize_business_tokens(normalized_tokens)
+
     # Collapse spaced single-letter acronyms (e.g. "S R J" -> "srj")
     collapsed_tokens: list[str] = []
     letter_run: list[str] = []
@@ -1220,7 +1264,13 @@ def _parse_query_constraints(
 
 def _score_single_token(qt: str, cand: _FileRepresentation, *, total_core_tokens: int) -> float:
     """Score one query token against a candidate file's multi-representations."""
-    qt_stem = _singularize(qt)
+    # Keep numeric identifiers (e.g. 39, 2482, 8280) strictly exact — never fuzzy/prefix match numbers.
+    if qt.isdigit():
+        if qt in cand.tokens or qt in cand.subtokens:
+            return 1.0
+        return 0.0
+
+    qt_stem = _BUSINESS_ALIASES.get(_singularize(qt), _singularize(qt))
     qt_phon = _filename_phonetic_key(qt)
 
     if qt in cand.tokens or qt in cand.subtokens:
@@ -1598,12 +1648,22 @@ def find_local_files(
         err = f"No matching local file found for '{q_raw}'."
         if ev_error and not candidates_meta:
             err = f"No matching local file found for '{q_raw}' ({ev_error})."
+        # Provide up to 5 recent scoped files as non-selected fallback candidates.
+        # CRITICAL SAFETY: NEVER auto-select these into session working memory!
+        recent_fallback = sorted(
+            candidates_meta.values(),
+            key=lambda m: float(m.get("recency_ts") or 0.0),
+            reverse=True,
+        )[:5]
         return {
             "ok": False,
             "status": "not_found",
             "query": q_raw,
             "count": 0,
             "results": [],
+            "selected": None,
+            "candidates": recent_fallback,
+            "recent_fallback": recent_fallback,
             "error": err,
         }
 
@@ -1688,11 +1748,18 @@ def resolve_local_file(
         ctx=context,
     )
     if not search_res.get("ok"):
-        return {
+        out_miss: dict[str, Any] = {
             "ok": False,
             "status": search_res.get("status", "not_found"),
+            "selected": None,
+            "results": [],
             "error": search_res.get("error") or f"No matching file found for '{q_raw}'.",
         }
+        if search_res.get("candidates"):
+            out_miss["candidates"] = search_res["candidates"]
+        if search_res.get("recent_fallback"):
+            out_miss["recent_fallback"] = search_res["recent_fallback"]
+        return out_miss
 
     results = search_res.get("results") or []
     if len(results) == 1:

@@ -109,6 +109,12 @@ class TestConfirmationStateMachine(unittest.TestCase):
         tmp_path = Path(tmp)
         contacts_file = tmp_path / "whatsapp_contacts.json"
         session_dir = tmp_path / "whatsapp_session"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        if linked:
+            (session_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15550000001:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
         dl_dir = tmp_path / "Downloads"
         dl_dir.mkdir(parents=True, exist_ok=True)
         calls: list[list[str]] = []
@@ -205,22 +211,22 @@ class TestConfirmationStateMachine(unittest.TestCase):
             self.assertIn("Dad", prep["spoken_prompt"])
             self.assertIn("***4567", prep["spoken_prompt"])
 
-            # Only status was checked; zero send calls yet!
-            self.assertEqual([c[2] for c in calls], ["status"])
+            # Zero Node subprocesses yet (0ms Python preflight, no send until confirm)!
+            self.assertEqual(calls, [])
             self.assertIsNotNone(mgr.get_pending_confirmation())
 
             sent = mgr.confirm_send(prep["confirm_id"])
             self.assertTrue(sent["ok"])
             self.assertEqual(sent["status"], "sent")
             self.assertEqual(sent["message_id"], "BAE5FAKE123456")
-            self.assertEqual([c[2] for c in calls], ["status", "send"])
+            self.assertEqual([c[2] for c in calls], ["send"])
             self.assertIsNone(mgr.get_pending_confirmation())
 
             # Double-confirm guard must refuse without calling courier send again
             again = mgr.confirm_send(prep["confirm_id"])
             self.assertFalse(again["ok"])
             self.assertEqual(again["status"], "already_confirmed")
-            self.assertEqual([c[2] for c in calls], ["status", "send"])
+            self.assertEqual([c[2] for c in calls], ["send"])
 
     def test_confirm_without_id_and_cancel_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -240,7 +246,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             after_cancel = mgr.confirm_send(prep["confirm_id"])
             self.assertFalse(after_cancel["ok"])
             self.assertEqual(after_cancel["status"], "cancelled")
-            self.assertEqual([c[2] for c in calls], ["status"])
+            self.assertEqual(calls, [])
 
             # Confirm without confirm_id uses latest pending
             prep2 = mgr.prepare_send("mother", "latest pdf", downloads_dir=dl_dir)
@@ -248,7 +254,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             sent = mgr.confirm_send()
             self.assertTrue(sent["ok"])
             self.assertEqual(sent["status"], "sent")
-            self.assertEqual([c[2] for c in calls], ["status", "status", "send"])
+            self.assertEqual([c[2] for c in calls], ["send"])
 
     def test_expiry_guard_and_safety_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,7 +269,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             expired = mgr.confirm_send(prep["confirm_id"])
             self.assertFalse(expired["ok"])
             self.assertEqual(expired["status"], "expired")
-            self.assertEqual([c[2] for c in calls], ["status"])
+            self.assertEqual(calls, [])
 
             # Unknown recipient blocked strictly
             unknown = mgr.prepare_send("random stranger", str(pdf))
@@ -293,7 +299,8 @@ class TestConfirmationStateMachine(unittest.TestCase):
             self.assertFalse(st["linked"])
             self.assertEqual(st["contact_count"], 1)
             self.assertIn("login.ps1", st["login_command"])
-            self.assertEqual([c[2] for c in calls], ["status", "status"])
+            # 0ms Python creds.json preflight must NOT spawn Node subprocesses
+            self.assertEqual(calls, [])
 
     def test_trusted_auto_send_vs_untrusted_confirmation_and_batch_send(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -313,7 +320,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             self.assertTrue(sent_trusted["ok"])
             self.assertEqual(sent_trusted["status"], "sent")
             self.assertTrue(sent_trusted["trusted"])
-            self.assertEqual([c[2] for c in calls], ["status", "send"])
+            self.assertEqual([c[2] for c in calls], ["send"])
 
             # 2. Trusted batch send sends both PDFs in ONE socket call
             batch = mgr.send_documents("father", [str(pdf1), str(pdf2)], caption="Both PDFs")
@@ -322,7 +329,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             self.assertTrue(batch["trusted"])
             self.assertEqual(batch["count"], 2)
             self.assertEqual(batch["message_ids"], ["BAE5FAKE000001", "BAE5FAKE000002"])
-            self.assertEqual([c[2] for c in calls], ["status", "send", "status", "send"])
+            self.assertEqual([c[2] for c in calls], ["send", "send"])
             last_send_cmd = calls[-1]
             sent_files = [last_send_cmd[i + 1] for i, tok in enumerate(last_send_cmd) if tok == "--file"]
             self.assertEqual(sent_files, [str(pdf1), str(pdf2)])
@@ -333,7 +340,7 @@ class TestConfirmationStateMachine(unittest.TestCase):
             self.assertEqual(untrusted["status"], "needs_confirmation")
             self.assertFalse(untrusted["trusted"])
             self.assertEqual(untrusted["count"], 2)
-            self.assertEqual([c[2] for c in calls], ["status", "send", "status", "send", "status"])
+            self.assertEqual([c[2] for c in calls], ["send", "send"])
 
             confirmed = mgr.confirm_send(untrusted["confirm_id"])
             self.assertTrue(confirmed["ok"])
@@ -370,22 +377,35 @@ class TestConfirmationStateMachine(unittest.TestCase):
             sent_mom = mgr.send_document("Mom", str(pdf))
             self.assertTrue(sent_mom["ok"])
 
-            # Delete last sent to Dad specifically (skips Mom's newer message)
-            del_dad = mgr.delete_message("Dad", count=2)
+            # Delete last 2 sent to Dad specifically -> stages immutable confirmation token
+            del_stage = mgr.delete_message("Dad", count=2, turn_id="t1")
+            self.assertTrue(del_stage["ok"])
+            self.assertEqual(del_stage["status"], "needs_confirmation")
+            self.assertEqual(del_stage["count"], 2)
+            self.assertEqual([t["message_id"] for t in del_stage["targets"]], ["MSG_24", "MSG_23"])
+            self.assertEqual([c[2] for c in calls if c[2] == "delete"], [])
+
+            del_dad = mgr.delete_message(action="confirm", confirm_id=del_stage["confirm_id"], turn_id="t2")
             self.assertTrue(del_dad["ok"])
             self.assertEqual(del_dad["status"], "deleted")
             self.assertEqual(del_dad["count"], 2)
-            self.assertEqual(del_dad["message_ids"], ["MSG_24", "MSG_23"])
+            self.assertEqual(del_dad["deleted_count"], 2)
+            self.assertEqual(del_dad["deleted_ids"], ["MSG_24", "MSG_23"])
+            self.assertEqual(del_dad["failed_ids"], [])
             del_cmd = calls[-1]
             self.assertEqual(del_cmd[2], "delete")
             self.assertEqual(del_cmd[del_cmd.index("--to") + 1], "15551112222@s.whatsapp.net")
 
-            # Mom's message is still the newest remaining -> delete_message("") unsends it
-            del_last = mgr.delete_message("")
+            # Mom's message is still the newest remaining -> blind delete_message("") stages confirmation
+            blind_stage = mgr.delete_message("", turn_id="t3")
+            self.assertTrue(blind_stage["ok"])
+            self.assertEqual(blind_stage["status"], "needs_confirmation")
+            self.assertEqual([t["message_id"] for t in blind_stage["targets"]], [sent_mom["message_id"]])
+            del_last = mgr.delete_message(action="confirm", confirm_id=blind_stage["confirm_id"], turn_id="t4")
             self.assertTrue(del_last["ok"])
             self.assertEqual(del_last["message_ids"], [sent_mom["message_id"]])
 
-            # Deleting by explicit message ID works too
+            # Deleting by explicit single message ID executes directly
             del_id = mgr.delete_message("MSG_20")
             self.assertTrue(del_id["ok"])
             self.assertEqual(del_id["message_ids"], ["MSG_20"])
@@ -1232,6 +1252,11 @@ class TestWave1BHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             sess_dir = tmp_path / "wa_sess"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15550000001:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
             contacts_file = tmp_path / "whatsapp_contacts.json"
             recent_file = tmp_path / "whatsapp_recent_sent.json"
             dl_dir = tmp_path / "Downloads"
@@ -1347,10 +1372,15 @@ class TestWave1BHardening(unittest.TestCase):
             self.assertEqual(len(ambig_del["candidates"]), 2)
             self.assertEqual(len(delete_calls), 0)
 
-            # Same-chat count=2 when recipient_or_id="" succeeds (send another to Mom -> last 2 both Mom)
+            # Same-chat count=2 when recipient_or_id="" stages confirmation before deleting
             sent_mom2 = mgr.send_document("Mom", str(f3))
             self.assertTrue(sent_mom2["ok"])
-            ok_del = mgr.delete_message("", count=2)
+            staged_del = mgr.delete_message("", count=2, turn_id="turn_a")
+            self.assertTrue(staged_del["ok"])
+            self.assertEqual(staged_del["status"], "needs_confirmation")
+            self.assertEqual(staged_del["count"], 2)
+            self.assertEqual(len(delete_calls), 0)
+            ok_del = mgr.delete_message(action="confirm", confirm_id=staged_del["confirm_id"], turn_id="turn_b")
             self.assertTrue(ok_del["ok"])
             self.assertEqual(ok_del["status"], "deleted")
             self.assertEqual(ok_del["count"], 2)
@@ -1499,6 +1529,382 @@ class TestWave1BHardening(unittest.TestCase):
             self.assertEqual(obj_img["candidate"]["id"], "IMG_DAD")
             self.assertEqual(obj_img["candidate"]["mediaType"], "image")
             self.assertEqual(obj_img["candidate"]["fileName"], "wa_photo_20261216_120018.jpg")
+
+
+class TestWave2HardeningRegressions(unittest.TestCase):
+    def test_interleaved_phone_and_wa_shortlists_stay_isolated_and_no_phone_fallback(self) -> None:
+        wa.phone_pull_win.reset_state()
+        wa.reset_wa_state()
+        wa.phone_pull_win._set_last_listed(
+            [{"index": 1, "raw_name": "phone_doc.pdf", "source": "phone"}],
+            {"kind": "files"},
+        )
+        wa._set_wa_last_listed(
+            [
+                {
+                    "index": 1,
+                    "source": "whatsapp_courier",
+                    "id": "WA_1",
+                    "name": "wa_first.pdf",
+                    "raw_name": "wa_first.pdf",
+                    "fileName": "wa_first.pdf",
+                    "remoteJid": "919990609333@s.whatsapp.net",
+                    "direction": "received",
+                    "mediaType": "document",
+                },
+                {
+                    "index": 2,
+                    "source": "whatsapp_courier",
+                    "id": "WA_2",
+                    "name": "wa_second.pdf",
+                    "raw_name": "wa_second.pdf",
+                    "fileName": "wa_second.pdf",
+                    "remoteJid": "919990609333@s.whatsapp.net",
+                    "direction": "received",
+                    "mediaType": "document",
+                },
+            ],
+            {"kind": "files", "source": "whatsapp_courier"},
+        )
+        # Writing WA shortlist MUST NOT touch phone_pull_win's cache
+        self.assertEqual([it["raw_name"] for it in wa.phone_pull_win.get_last_listed_items()], ["phone_doc.pdf"])
+        self.assertEqual([it["id"] for it in wa._get_wa_last_listed()], ["WA_1", "WA_2"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_dir = tmp_path / "wa_sess"
+            sess_dir.mkdir()
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15550000001:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            dl_dir = tmp_path / "Downloads"
+            dl_dir.mkdir()
+            pulled_file = _write_nonempty(dl_dir / "wa_second.pdf", b"%PDF-1.4\nwa2\n")
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                seen_cmds.append(list(cmd))
+                return 0, json.dumps({
+                    "ok": True,
+                    "status": "pulled",
+                    "path": str(pulled_file),
+                    "filename": pulled_file.name,
+                    "size_bytes": pulled_file.stat().st_size,
+                    "message_id": "WA_2",
+                }), ""
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=tmp_path / "whatsapp_contacts.json",
+                cache_path=tmp_path / "wa_cache.json",
+                runner=fake_runner,
+            )
+            with (
+                patch.object(wa, "get_default_manager", return_value=mgr),
+                patch.object(wa.phone_pull_win, "pull_from_phone", side_effect=AssertionError("must never fall back to pull_from_phone")),
+            ):
+                res = wa.pull_incoming_whatsapp_doc(query="the second one", downloads_dir=dl_dir)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["destination"], "downloads")
+            self.assertEqual(res["message_id"], "WA_2")
+            self.assertEqual(wa.phone_pull_win.get_last_listed_items()[0]["raw_name"], "phone_doc.pdf")
+            self.assertIn("--message-id", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--message-id") + 1], "WA_2")
+
+    def test_cryptic_vendor_pdf_no_exact_match_and_aliases_in_node_courier(self) -> None:
+        node = wa.find_node_executable()
+        assert node is not None
+        script = wa.DEFAULT_COURIER_SCRIPT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_unlinked = tmp_path / "sess_unlinked"
+            cache_file = tmp_path / "vendor_cache.json"
+            vendor_jid = "919876543210@s.whatsapp.net"
+            cache_payload = {
+                "version": 1,
+                "history_received": True,
+                "last_sync_ts": 1797426050,
+                "messages": [
+                    {
+                        "id": "V1",
+                        "remoteJid": vendor_jid,
+                        "isGroup": False,
+                        "fromMe": False,
+                        "senderName": "YashVendor",
+                        "pushName": "YashVendor",
+                        "timestamp": 1797426020,
+                        "text": "attached file",
+                        "hasDocument": True,
+                        "mediaType": "document",
+                        "fileName": "YI/92/992019580_9213890.pdf",
+                        "mimetype": "application/pdf",
+                        "fileLength": 4096,
+                        "rawMessage": {"key": {"id": "V1", "remoteJid": vendor_jid, "fromMe": False}},
+                    },
+                    {
+                        "id": "V2",
+                        "remoteJid": vendor_jid,
+                        "isGroup": False,
+                        "fromMe": False,
+                        "senderName": "YashVendor",
+                        "pushName": "YashVendor",
+                        "timestamp": 1797426015,
+                        "text": "",
+                        "hasDocument": True,
+                        "mediaType": "document",
+                        "fileName": "bill no. 39.pdf",
+                        "mimetype": "application/pdf",
+                        "fileLength": 2048,
+                        "rawMessage": {"key": {"id": "V2", "remoteJid": vendor_jid, "fromMe": False}},
+                    },
+                    {
+                        "id": "V3",
+                        "remoteJid": vendor_jid,
+                        "isGroup": False,
+                        "fromMe": False,
+                        "senderName": "YashVendor",
+                        "pushName": "YashVendor",
+                        "timestamp": 1797426010,
+                        "text": "",
+                        "hasDocument": True,
+                        "mediaType": "document",
+                        "fileName": "FORGING DRG 2482 & 2479 COVER PTO - Updated.pdf",
+                        "mimetype": "application/pdf",
+                        "fileLength": 8192,
+                        "rawMessage": {"key": {"id": "V3", "remoteJid": vendor_jid, "fromMe": False}},
+                    },
+                ],
+            }
+            cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+
+            # Alias match: "bill number 39" -> V2
+            r_bill = subprocess.run(
+                [node, str(script), "pull-doc", "--dry-run", "--from", vendor_jid, "--query", "bill number 39", "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked)],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            obj_bill = json.loads(r_bill.stdout.strip())
+            self.assertTrue(obj_bill["ok"], msg=obj_bill)
+            self.assertEqual(obj_bill["candidate"]["id"], "V2")
+
+            # Alias match: "updated drawing" -> V3
+            r_drg = subprocess.run(
+                [node, str(script), "pull-doc", "--dry-run", "--from", vendor_jid, "--query", "updated drawing", "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked)],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            obj_drg = json.loads(r_drg.stdout.strip())
+            self.assertTrue(obj_drg["ok"], msg=obj_drg)
+            self.assertEqual(obj_drg["candidate"]["id"], "V3")
+
+            # Subject miss returns recent PDFs with no_exact_match=True & possible_matches=True
+            r_miss = subprocess.run(
+                [node, str(script), "pull-doc", "--dry-run", "--from", vendor_jid, "--ext", "pdf", "--query", "compressor quote", "--cache-path", str(cache_file), "--session-dir", str(sess_unlinked)],
+                capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            obj_miss = json.loads(r_miss.stdout.strip())
+            self.assertFalse(obj_miss["ok"])
+            self.assertEqual(obj_miss["status"], "ambiguous")
+            self.assertTrue(obj_miss["no_exact_match"])
+            self.assertTrue(obj_miss["possible_matches"])
+            self.assertEqual([c["id"] for c in obj_miss["candidates"]], ["V1", "V2", "V3"])
+
+            # Python wrapper forwards no_exact_match & possible_matches and supports ordinal pull
+            wa.reset_wa_state()
+            sess_linked = tmp_path / "sess_linked"
+            sess_linked.mkdir()
+            (sess_linked / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15550000001:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            contacts_path = tmp_path / "whatsapp_contacts.json"
+            wa.save_contact("YashVendor", "9876543210", trusted=True, path=contacts_path)
+            dl_dir = tmp_path / "Downloads"
+            dl_dir.mkdir()
+            pulled_v2 = _write_nonempty(dl_dir / "bill no. 39.pdf", b"%PDF-1.4\nbill39\n")
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                if "--message-id" in cmd:
+                    mid = cmd[cmd.index("--message-id") + 1]
+                    return 0, json.dumps({
+                        "ok": True,
+                        "status": "pulled",
+                        "path": str(pulled_v2),
+                        "filename": pulled_v2.name,
+                        "size_bytes": pulled_v2.stat().st_size,
+                        "message_id": mid,
+                    }), ""
+                return 0, json.dumps(obj_miss), ""
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_linked,
+                contacts_path=contacts_path,
+                cache_path=cache_file,
+                runner=fake_runner,
+            )
+            with patch.object(wa, "get_default_manager", return_value=mgr):
+                py_miss = wa.pull_incoming_whatsapp_doc(query="compressor quote", from_contact="YashVendor", downloads_dir=dl_dir)
+                self.assertFalse(py_miss["ok"])
+                self.assertTrue(py_miss["no_exact_match"])
+                self.assertTrue(py_miss["possible_matches"])
+                self.assertEqual(py_miss["candidates"][0]["id"], "V1")
+
+                py_ord = wa.pull_incoming_whatsapp_doc(query="the second one", downloads_dir=dl_dir)
+                self.assertTrue(py_ord["ok"])
+                self.assertEqual(py_ord["message_id"], "V2")
+
+    def test_immutable_bulk_delete_confirmation_and_partial_failure_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess_dir = tmp_path / "wa_sess"
+            sess_dir.mkdir()
+            (sess_dir / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "15550000001:1@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            contacts_file = tmp_path / "whatsapp_contacts.json"
+            recent_file = tmp_path / "whatsapp_recent_sent.json"
+            wa.save_contact("Dad", "+15551112222", trusted=True, path=contacts_file)
+            wa._append_recent_sent(
+                [
+                    {"message_id": f"D{i}", "jid": "15551112222@s.whatsapp.net", "contact_name": "Dad", "filename": f"f{i}.pdf", "batch_id": "B1", "ts": float(100 + i)}
+                    for i in range(1, 6)
+                ],
+                path=recent_file,
+            )
+            delete_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                delete_cmds.append(list(cmd))
+                id_args = [cmd[i + 1] for i, t in enumerate(cmd) if t == "--id"]
+                return 0, json.dumps({
+                    "ok": True,
+                    "status": "deleted",
+                    "count": len(id_args),
+                    "message_ids": id_args,
+                    "deleted_ids": id_args,
+                    "failed_ids": [],
+                }), ""
+
+            mgr = wa.WhatsAppSendManager(
+                node_exe="node",
+                session_dir=sess_dir,
+                contacts_path=contacts_file,
+                recent_sent_path=recent_file,
+                runner=fake_runner,
+            )
+
+            # list_recent works read-only
+            listed = mgr.delete_message("Dad", action="list_recent")
+            self.assertTrue(listed["ok"])
+            self.assertEqual(listed["count"], 5)
+
+            # 1. Bulk delete(count=5) stages needs_confirmation, does NOT execute
+            staged = mgr.delete_message(count=5, turn_id="turn_1")
+            self.assertTrue(staged["ok"])
+            self.assertEqual(staged["status"], "needs_confirmation")
+            self.assertEqual(staged["count"], 5)
+            self.assertEqual(len(delete_cmds), 0)
+
+            # 2. Same-turn confirm is BLOCKED
+            same_turn = mgr.delete_message(action="confirm", confirm_id=staged["confirm_id"], turn_id="turn_1")
+            self.assertFalse(same_turn["ok"])
+            self.assertEqual(same_turn["status"], "same_turn_confirm_blocked")
+            self.assertEqual(len(delete_cmds), 0)
+
+            # 3. A newer 6th PDF arrives BEFORE user confirms!
+            wa._append_recent_sent(
+                [{"message_id": "D6", "jid": "15551112222@s.whatsapp.net", "contact_name": "Dad", "filename": "f6_new.pdf", "ts": 999.0}],
+                path=recent_file,
+            )
+
+            # 4. Next-turn confirm deletes ONLY the exact 5 staged IDs (D5..D1), NEVER D6!
+            confirmed = mgr.delete_message(action="confirm", confirm_id=staged["confirm_id"], turn_id="turn_2")
+            self.assertTrue(confirmed["ok"], msg=confirmed)
+            self.assertEqual(confirmed["deleted_count"], 5)
+            self.assertEqual(set(confirmed["deleted_ids"]), {"D1", "D2", "D3", "D4", "D5"})
+            self.assertEqual(confirmed["failed_ids"], [])
+            self.assertEqual(len(delete_cmds), 1)
+            remaining = [m["message_id"] for m in wa.load_recent_sent(recent_file)]
+            self.assertEqual(remaining, ["D6"])
+
+            # 5. Re-confirming consumed token is rejected
+            replay = mgr.delete_message(action="confirm", confirm_id=staged["confirm_id"], turn_id="turn_3")
+            self.assertFalse(replay["ok"])
+            self.assertEqual(replay["status"], "already_consumed")
+
+            # 6. Partial delete failure reconciles ONLY succeeded IDs out of recent_sent
+            wa._append_recent_sent(
+                [
+                    {"message_id": "P1", "jid": "15551112222@s.whatsapp.net", "contact_name": "Dad", "filename": "p1.pdf", "batch_id": "BP", "ts": 1001.0},
+                    {"message_id": "P2", "jid": "15551112222@s.whatsapp.net", "contact_name": "Dad", "filename": "p2.pdf", "batch_id": "BP", "ts": 1002.0},
+                    {"message_id": "P3", "jid": "15551112222@s.whatsapp.net", "contact_name": "Dad", "filename": "p3.pdf", "batch_id": "BP", "ts": 1003.0},
+                ],
+                path=recent_file,
+            )
+
+            def partial_runner(cmd, *, timeout_s, cwd=None):
+                return 1, json.dumps({
+                    "ok": False,
+                    "status": "partial",
+                    "count": 2,
+                    "deleted_ids": ["P1", "P2"],
+                    "failed_ids": ["P3"],
+                    "error": "P3: socket reset",
+                }), ""
+
+            mgr._runner = partial_runner
+            p_stage = mgr.delete_message("Dad", batch_id="BP", turn_id="t10")
+            self.assertEqual(p_stage["status"], "needs_confirmation")
+            # Confirm without explicit confirm_id MUST be rejected (never silently pick latest)
+            missing_cid = mgr.delete_message(action="confirm", confirm_id="", turn_id="t11")
+            self.assertFalse(missing_cid["ok"])
+            self.assertEqual(missing_cid["status"], "missing_confirm_id")
+            # Passing confirm_id with action="delete" must NOT accidentally confirm
+            wrong_act = mgr.delete_message("Dad", batch_id="BP", action="delete", confirm_id=p_stage["confirm_id"], turn_id="t11")
+            self.assertEqual(wrong_act["status"], "needs_confirmation")
+            # Cancel action cancels cleanly without deleting
+            cancelled = mgr.delete_message(action="cancel", confirm_id=wrong_act["confirm_id"])
+            self.assertTrue(cancelled["ok"])
+            self.assertEqual(cancelled["status"], "cancelled")
+            # Original p_stage confirm with explicit action="confirm" + confirm_id executes
+            p_res = mgr.delete_message(action="confirm", confirm_id=p_stage["confirm_id"], turn_id="t11")
+            self.assertFalse(p_res["ok"])
+            self.assertEqual(p_res["status"], "partial")
+            self.assertEqual(p_res["deleted_count"], 2)
+            self.assertEqual(set(p_res["deleted_ids"]), {"P1", "P2"})
+            self.assertEqual(p_res["failed_ids"], ["P3"])
+            self.assertEqual(set(m["message_id"] for m in wa.load_recent_sent(recent_file)), {"D6", "P3"})
+
+    def test_courier_preflight_zero_subprocess_and_verify_calls_node(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sess = tmp_path / "sess"
+            sess.mkdir()
+            (sess / "creds.json").write_text(
+                json.dumps({"registered": True, "me": {"id": "919990609333:2@s.whatsapp.net"}}),
+                encoding="utf-8",
+            )
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, *, timeout_s, cwd=None):
+                calls.append(list(cmd))
+                return 0, json.dumps({"ok": True, "linked": True, "verified": True, "me": "****9333"}), ""
+
+            mgr = wa.WhatsAppSendManager(node_exe="node", session_dir=sess, runner=fake_runner)
+            fast = mgr.get_courier_status(verify=False)
+            self.assertTrue(fast["ok"])
+            self.assertTrue(fast["linked"])
+            self.assertEqual(fast["me"], "****9333")
+            self.assertEqual(calls, [])
+
+            verified = mgr.get_courier_status(verify=True)
+            self.assertTrue(verified["ok"])
+            self.assertTrue(verified["verified"])
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--verify", calls[0])
 
 
 if __name__ == "__main__":

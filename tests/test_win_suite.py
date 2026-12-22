@@ -599,12 +599,15 @@ class TestLatencyAndRoutingOptimizations(unittest.TestCase):
         self.assertIn("505", res_open["reply"])
         daemon.codex.send_prompt.assert_not_awaited()
 
-        # 3. Generic background process check misclassified as screen_context -> desktop_task on Codex, no screenshot
-        with patch.object(win_tools, "take_screenshot", side_effect=AssertionError("must not take screenshot")):
+        # A successful native process check needs neither a screenshot nor Codex.
+        with (
+            patch.object(win_tools, "take_screenshot", side_effect=AssertionError("must not take screenshot")),
+            patch.object(win_tools, "window_control", return_value={"ok": True, "action": "check", "running": False}) as check,
+        ):
             res_proc = asyncio.run(daemon.handle_utterance("Is Discord still running?"))
-        self.assertEqual(res_proc["intent"], "desktop_task")
-        self.assertEqual(res_proc["engine"], "codex")
-        daemon.codex.send_prompt.assert_awaited_once()
+        check.assert_called_once_with("check", "Discord")
+        self.assertEqual(res_proc["intent"], "window_control")
+        daemon.codex.send_prompt.assert_not_awaited()
 
     def test_direct_music_control_inprocess_handlers(self):
         import asyncio
@@ -636,6 +639,7 @@ class TestLatencyAndRoutingOptimizations(unittest.TestCase):
         # 2. "Close mpv" -> calls quit_mpv directly in-process, speaks "Music is off.", no Codex
         with (
             patch.object(music_win, "quit_mpv", return_value=True) as mock_quit,
+            patch.object(gideon_win, "_has_mpv_process", return_value=False),
             patch.object(music_win, "_bump_playback_gen"),
             patch.object(music_win, "_cleanup_online_cache"),
         ):

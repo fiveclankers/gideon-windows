@@ -413,5 +413,206 @@ class TestMusicWinJsonAndExceptions(unittest.TestCase):
             self.assertIn("Playing 1 track", lines[1])
 
 
+class TestPlaySomethingInstantShuffleAllModes(unittest.TestCase):
+    def test_reflex_matches_all_generic_shuffle_phrases_and_rejects_specific_ones(self):
+        hits = [
+            "play something",
+            "Play something.",
+            "play something locally",
+            "play some music",
+            "put on some music",
+            "put something on",
+            "put some music on",
+            "play music",
+            "shuffle",
+            "shuffle music",
+            "shuffle my library",
+            "shuffle local music",
+            "play local music",
+            "play random music",
+            "play a song",
+            "play a random song",
+            "play a track",
+            "play a random track",
+            "play something for me",
+            "play something please",
+            "play something now",
+            "play something locally please",
+            "Can you play something?",
+            "Could you put on some music please?",
+            "Just play something.",
+            "Hey Gideon, play something",
+            "Gideon, play something",
+            "Hey Jori, play something",
+            "Jori, shuffle my library please",
+            "Yes? Play something.",
+            "Yeah, go. Play something.",
+        ]
+        for phrase in hits:
+            with self.subTest(phrase=phrase):
+                expected = {"intent": "music_play_local_shuffle", "summary": "playing local library"}
+                self.assertEqual(reflex_win.parse_fast_local_shuffle(phrase), expected)
+                self.assertEqual(reflex_win.parse_tier0(phrase), expected)
+
+        non_hits = [
+            "play something by Radiohead",
+            "play something by Daft Punk",
+            "play something by the beatles",
+            "play something chill",
+            "play something upbeat",
+            "play something moody and late night",
+            "play chill music",
+            "play some jazz",
+            "play arctic monkeys",
+            "play Stranger",
+            "Ready. Play Something In The Way.",
+            "Not ready. Play something.",
+            "shuffle the queue",
+            "play the next song",
+            "What did you play?",
+        ]
+        for phrase in non_hits:
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(reflex_win.parse_fast_local_shuffle(phrase))
+                self.assertIsNone(reflex_win.parse_tier0(phrase))
+
+    def test_shuffle_limit_is_50_to_100_and_caps_at_library_size(self):
+        self.assertGreaterEqual(music_win.DEFAULT_SHUFFLE_LIMIT, 50)
+        self.assertLessEqual(music_win.DEFAULT_SHUFFLE_LIMIT, 100)
+
+        fake_tracks_120 = [
+            {"id": i, "artist": f"Artist {i}", "title": f"Track {i}", "path": f"C:/Music/t{i}.flac"}
+            for i in range(120)
+        ]
+        ns = music_win.argparse.Namespace(
+            path=None, search=None, artist=None, genre=None, mood=None,
+            playlist=None, track=None, album=None, shuffle=True, limit=None,
+        )
+        with patch.object(music_win, "load_library", return_value=({"tracks": fake_tracks_120}, fake_tracks_120)):
+            selected, meta = music_win.select_tracks(ns)
+        self.assertTrue(meta["shuffle"])
+        self.assertEqual(len(selected), music_win.DEFAULT_SHUFFLE_LIMIT)
+
+        fake_tracks_30 = fake_tracks_120[:30]
+        with patch.object(music_win, "load_library", return_value=({"tracks": fake_tracks_30}, fake_tracks_30)):
+            selected_small, _ = music_win.select_tracks(ns)
+        self.assertEqual(len(selected_small), 30)
+
+    def test_normalize_play_music_request_handles_generic_and_preserves_specific(self):
+        for query, mode, utt in (
+            ("a song", "auto", "Play a song."),
+            ("a random song", "auto", "Play a random song."),
+            ("put something on", "auto", "Put something on."),
+            ("some tunes", "auto", "Play some tunes."),
+            ("something to listen to", "auto", "Play something to listen to."),
+            ("popular music", "online", "Play something."),
+            ("", "shuffle", "Play something."),
+        ):
+            with self.subTest(query=query, mode=mode):
+                self.assertEqual(
+                    music_win.normalize_play_music_request(query, mode, user_utterance=utt),
+                    ("shuffle", ""),
+                )
+
+        self.assertEqual(
+            music_win.normalize_play_music_request("something by Daft Punk", "auto", user_utterance="Play something by Daft Punk."),
+            ("auto", "something by Daft Punk"),
+        )
+        self.assertEqual(
+            music_win.normalize_play_music_request("chill", "auto", user_utterance="Play something chill."),
+            ("auto", "chill"),
+        )
+        self.assertEqual(
+            music_win.normalize_play_music_request("anything", "online", user_utterance="Play anything"),
+            ("online", "anything"),
+        )
+
+    def test_live_tool_and_zero_tool_safety_net_shuffle_50_to_100_without_online(self):
+        daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        fake_res = {
+            "ok": True,
+            "queue_count": music_win.DEFAULT_SHUFFLE_LIMIT,
+            "active_track": {"title": "Track A", "artist": "Artist A"},
+        }
+        try:
+            with (
+                patch.object(music_win, "play_local_inprocess", return_value=fake_res) as m_local,
+                patch.object(music_win, "_play_online", side_effect=AssertionError("Must never search online")) as m_online,
+            ):
+                daemon.live._turn_input_parts = ["Play a random song."]
+                res_tool = asyncio.run(daemon._execute_live_tool("play_music", {"mode": "auto", "query": "a random song", "count": 1}))
+                self.assertTrue(res_tool["ok"])
+                self.assertEqual(res_tool["source"], "local")
+                self.assertEqual(res_tool["queue_count"], music_win.DEFAULT_SHUFFLE_LIMIT)
+                m_local.assert_called_with(shuffle=True, limit=music_win.DEFAULT_SHUFFLE_LIMIT)
+
+                # 0-tool Live turn safety net catches generic shuffle
+                m_local.reset_mock()
+                res_turn = asyncio.run(
+                    daemon.handle_live_voice_turn(
+                        {"outcome": "ok", "transcript": "Hey Jori, play something.", "reply": "", "tool_calls": []}
+                    )
+                )
+                self.assertIsNotNone(res_turn["safety_net"])
+                self.assertEqual(res_turn["safety_net"]["kind"], "music_shuffle")
+                self.assertTrue(res_turn["safety_net"]["ok"])
+                self.assertTrue(res_turn["refresh_mpv"])
+                m_local.assert_called_once_with(shuffle=True, limit=music_win.DEFAULT_SHUFFLE_LIMIT)
+
+                # 0-tool Live turn safety net must NOT trigger on specific artist request
+                m_local.reset_mock()
+                res_specific = asyncio.run(
+                    daemon.handle_live_voice_turn(
+                        {"outcome": "ok", "transcript": "Play something by Radiohead.", "reply": "", "tool_calls": []}
+                    )
+                )
+                self.assertIsNone(res_specific["safety_net"])
+                m_local.assert_not_called()
+                m_online.assert_not_called()
+        finally:
+            asyncio.run(daemon.close())
+
+    def test_warm_gideon_and_classic_mode_instant_shuffle_bypass_codex_and_subprocess(self):
+        daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        fake_res = {
+            "ok": True,
+            "queue_count": music_win.DEFAULT_SHUFFLE_LIMIT,
+            "active_track": {"title": "Track B", "artist": "Artist B"},
+        }
+        try:
+            with (
+                patch.object(music_win, "play_local_inprocess", return_value=fake_res) as m_local,
+                patch.object(music_win, "_play_online", side_effect=AssertionError("Must never search online")),
+                patch.object(daemon, "run_gideon_handoff", new=AsyncMock(side_effect=AssertionError("Must bypass Codex/Hydrogen"))) as m_handoff,
+                patch.object(daemon.decision, "classify", side_effect=AssertionError("Must bypass Decision 1")),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=AssertionError("Must run in-process without subprocess")),
+                patch.object(daemon, "_record_turn_diag"),
+            ):
+                # Warm Gideon follow-up hits warm_gideon_reflex immediately
+                for phrase in ("play something", "Hey Gideon, shuffle my library please", "play a random song"):
+                    res_warm = asyncio.run(daemon._handle_warm_gideon_transcript_impl(phrase))
+                    self.assertEqual(res_warm["handled_by"], "warm_gideon_reflex")
+                    self.assertEqual(res_warm["intent"], "music_play_local_shuffle")
+                    self.assertTrue(res_warm["refresh_mpv"])
+                    self.assertEqual(res_warm["reply"], f"Shuffling {music_win.DEFAULT_SHUFFLE_LIMIT} local tracks.")
+
+                # Classic Tier-0 hits in-process shuffle directly
+                res_classic = asyncio.run(daemon.handle_utterance("Jori, play something locally please", source="voice"))
+                self.assertEqual(res_classic["handled_by"], "tier0")
+                self.assertEqual(res_classic["intent"], "music_play_local_shuffle")
+                self.assertEqual(res_classic["reply"], f"Shuffling {music_win.DEFAULT_SHUFFLE_LIMIT} local tracks.")
+
+                self.assertEqual(m_local.call_count, 4)
+                for c in m_local.call_args_list:
+                    self.assertTrue(c.kwargs["shuffle"])
+                    self.assertEqual(c.kwargs["limit"], music_win.DEFAULT_SHUFFLE_LIMIT)
+                    for filter_key in ("path", "search", "artist", "genre", "mood", "playlist"):
+                        self.assertIsNone(c.kwargs.get(filter_key))
+                    self.assertFalse(c.kwargs.get("append", False))
+                m_handoff.assert_not_awaited()
+        finally:
+            asyncio.run(daemon.close())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

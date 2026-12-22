@@ -1,8 +1,9 @@
-"""Windows Gemini Decision 1 Tier-1 Intent Router.
+"""Windows Gemini Decision Tier-1 Intent Router.
 
 Wraps ``decision_router.GeminiDecisionDispatcher`` against
-``intents_schema_win.json`` with BGE-small fallback completely disabled so
-``onnxruntime`` and ``tokenizers`` are never imported on Windows.
+``intents_schema_win.json`` and applies Windows-specific compact criteria and
+local music library context. Missing keys or API failures fall back cleanly
+to ``conversation``; no local model is ever loaded.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ _WIN_COMPACT_CRITERIA: Dict[str, str] = {
 
 
 class WinDecisionRouter(GeminiDecisionDispatcher):
-    """Zero-BGE Decision 1 router for Windows Gideon."""
+    """Decision 2 router for Windows Gideon with compact criteria."""
 
     def __init__(self, schema_path: Path | str = WIN_SCHEMA_PATH, timeout_s: float = 2.5) -> None:
         os.environ.setdefault("GIDEON_TIER1_ROUTER", "decision")
@@ -105,9 +106,9 @@ class WinDecisionRouter(GeminiDecisionDispatcher):
         return super()._choice_payload(enriched)
 
     def _fallback_predict(self, text: str) -> Tuple[str, float, Dict[str, float]]:
-        """Never load BGE/ONNX on Windows; fall back safely to conversation."""
+        """Fall back safely to conversation without loading any local model."""
         self.fallback_count += 1
-        logger.warning("Decision 1 unavailable; falling back cleanly to 'conversation' (no BGE).")
+        logger.warning("Decision router unavailable; falling back cleanly to 'conversation'.")
         return "conversation", 0.0, {"conversation": 1.0}
 
     def classify(self, text: str) -> Tuple[str, float, Dict[str, float]]:

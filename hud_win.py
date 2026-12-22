@@ -56,8 +56,8 @@ DEFAULT_Y_OFFSET_WITH_ISLAND = 58
 DEFAULT_Y_OFFSET_STANDALONE = 14
 DEFAULT_IDLE_HOLD_S = 2.2
 DEFAULT_FADE_S = 0.26
-DEFAULT_APPEAR_FADE_S = 0.14
-DICTATION_APPEAR_FADE_S = 0.18
+DEFAULT_APPEAR_FADE_S = 0.08
+DICTATION_APPEAR_FADE_S = 0.06
 DICTATION_PASTED_HOLD_S = 0.85
 DICTATION_COPIED_HOLD_S = 1.4
 DICTATION_FADE_S = 0.22
@@ -125,6 +125,8 @@ ENGINE_LABELS: dict[str, str] = {
 MODEL_BADGE_MAP: dict[str, str] = {
     "gemini-4-hydrogen": "HYDROGEN",
     "hydrogen": "HYDROGEN",
+    "gemini-helium": "HELIUM",
+    "helium": "HELIUM",
     "gemini-4-live": "4 LIVE",
     "models/gemini-4-live": "4 LIVE",
     "gemini-3.8-live": "3.8 LIVE",
@@ -3728,6 +3730,22 @@ def run_hud_loop(
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
     try:
+        # Task Scheduler launches scheduled logon tasks at Below Normal (priority 7),
+        # starving the HUD under load. Normalize to NORMAL_PRIORITY_CLASS (0x20).
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.GetCurrentProcess.argtypes = []
+        _k32.GetCurrentProcess.restype = wintypes.HANDLE
+        _k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+        _k32.GetPriorityClass.restype = wintypes.DWORD
+        _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        _k32.SetPriorityClass.restype = wintypes.BOOL
+        _hproc = _k32.GetCurrentProcess()
+        _prio = int(_k32.GetPriorityClass(_hproc) or 0)
+        if _prio in {0, 0x00000040, 0x00004000}:  # IDLE or BELOW_NORMAL
+            _k32.SetPriorityClass(_hproc, 0x00000020)
+    except Exception:
+        pass
+    try:
         # Per-monitor DPI aware v2 (-4) if supported
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
@@ -3743,9 +3761,16 @@ def run_hud_loop(
     )
     watcher = StateFileWatcher(state_file or default_state_file())
     stop_event = threading.Event()
+    wake_event = threading.Event()
+    last_pipe_rx_mono = [0.0]
     pipe_thread: Optional[PipeUiListener] = None
     if pipe_name:
-        pipe_thread = PipeUiListener(pipe_name, controller.ingest_payload, stop_event)
+        def _on_pipe_payload(payload: dict[str, Any]) -> None:
+            last_pipe_rx_mono[0] = time.monotonic()
+            controller.ingest_payload(payload)
+            wake_event.set()
+
+        pipe_thread = PipeUiListener(pipe_name, _on_pipe_payload, stop_event)
         pipe_thread.start()
 
     WNDPROC = ctypes.WINFUNCTYPE(
@@ -3902,9 +3927,10 @@ def run_hud_loop(
             if controller.should_exit_for_parent():
                 break
 
-            payload = watcher.poll()
-            if payload is not None:
-                controller.ingest_payload(payload)
+            if (time.monotonic() - last_pipe_rx_mono[0]) >= 1.0:
+                payload = watcher.poll()
+                if payload is not None:
+                    controller.ingest_payload(payload)
 
             now_perf = time.perf_counter()
             dt = max(0.001, min(0.10, now_perf - prev_perf))
@@ -3970,7 +3996,9 @@ def run_hud_loop(
                 next_tick = after_perf + interval
             sleep_s = next_tick - after_perf
             if sleep_s > 0.0005:
-                time.sleep(sleep_s)
+                if wake_event.wait(sleep_s):
+                    wake_event.clear()
+                    next_tick = time.perf_counter()
     except KeyboardInterrupt:
         pass
     finally:

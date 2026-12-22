@@ -1242,6 +1242,9 @@ async function handleDelete(sessionDir, flags) {
 
   const cachePath = defaultCachePath(sessionDir, flags);
   const cacheContext = { cachePath, cache: loadWaCache(cachePath), isDirty: null };
+  const deletedIds = [];
+  const failedIds = [];
+  const deleteErrors = [];
 
   try {
     await executeOnOpenSocket(sessionDir, timeoutMs, 'delete', async (sock) => {
@@ -1250,31 +1253,83 @@ async function handleDelete(sessionDir, flags) {
         if (i > 0) {
           await sleep(BATCH_ITEM_SPACING_MS);
         }
-        await sock.sendMessage(jid, {
-          delete: {
-            remoteJid: jid,
-            fromMe: true,
-            id: ids[i],
-          },
-        });
+        try {
+          await sock.sendMessage(jid, {
+            delete: {
+              remoteJid: jid,
+              fromMe: true,
+              id: ids[i],
+            },
+          });
+          deletedIds.push(ids[i]);
+        } catch (itemErr) {
+          failedIds.push(ids[i]);
+          deleteErrors.push(`${ids[i]}: ${itemErr?.message || String(itemErr)}`);
+        }
       }
       await sleep(POST_ACTION_FLUSH_MS);
     }, cacheContext);
 
-    emitJson({
-      ok: true,
-      status: 'deleted',
-      count: ids.length,
+    if (failedIds.length === 0) {
+      emitJson({
+        ok: true,
+        status: 'deleted',
+        count: deletedIds.length,
+        to: jid,
+        message_id: deletedIds[0],
+        message_ids: deletedIds,
+        deleted_ids: deletedIds,
+        failed_ids: [],
+      });
+      process.exit(0);
+    }
+
+    if (deletedIds.length > 0) {
+      emitJson({
+        ok: false,
+        status: 'partial',
+        count: deletedIds.length,
+        total_requested: ids.length,
+        to: jid,
+        message_id: deletedIds[0],
+        message_ids: deletedIds,
+        deleted_ids: deletedIds,
+        failed_ids: failedIds,
+        error: deleteErrors.join('; ') || 'Partial delete failure.',
+      });
+      process.exit(1);
+    }
+
+    fail('delete_failed', deleteErrors.join('; ') || 'WhatsApp delete failed.', {
       to: jid,
       message_id: ids[0],
       message_ids: ids,
+      deleted_ids: [],
+      failed_ids: failedIds,
     });
-    process.exit(0);
   } catch (err) {
+    const remainingFailed = ids.filter((id) => !deletedIds.includes(id));
+    if (deletedIds.length > 0) {
+      emitJson({
+        ok: false,
+        status: 'partial',
+        count: deletedIds.length,
+        total_requested: ids.length,
+        to: jid,
+        message_id: deletedIds[0],
+        message_ids: deletedIds,
+        deleted_ids: deletedIds,
+        failed_ids: remainingFailed,
+        error: err?.message || String(err),
+      });
+      process.exit(1);
+    }
     fail('delete_failed', err?.message || String(err), {
       to: jid,
       message_id: ids[0],
       message_ids: ids,
+      deleted_ids: deletedIds,
+      failed_ids: remainingFailed,
     });
   }
 }
@@ -1382,6 +1437,56 @@ function publicMessageSummary(m) {
   };
 }
 
+const WA_SEARCH_ALIASES = new Map([
+  ['number', 'no'],
+  ['num', 'no'],
+  ['no', 'no'],
+  ['drawing', 'drg'],
+  ['dwg', 'drg'],
+  ['drg', 'drg'],
+  ['quotation', 'quote'],
+  ['quot', 'quote'],
+  ['quote', 'quote'],
+  ['invoice', 'inv'],
+  ['inv', 'inv'],
+  ['revision', 'rev'],
+  ['rev', 'rev'],
+  ['letterhead', 'lh'],
+  ['lh', 'lh'],
+  ['updated', 'updated'],
+  ['upd', 'updated'],
+]);
+
+function tokenizeAndCanonicalize(text) {
+  const raw = String(text || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === 'purchase' && (raw[i + 1] === 'order' || raw[i + 1] === 'orders')) {
+      out.push('po');
+      i += 1;
+      continue;
+    }
+    out.push(WA_SEARCH_ALIASES.get(raw[i]) || raw[i]);
+  }
+  return out;
+}
+
+function matchesQueryTokens(msg, queryRaw) {
+  const qTokens = tokenizeAndCanonicalize(queryRaw);
+  if (qTokens.length === 0) return true;
+  const hayRaw = `${msg.fileName || ''} ${msg.text || ''} ${msg.senderName || ''} ${msg.pushName || ''}`;
+  const hayTokens = new Set(tokenizeAndCanonicalize(hayRaw));
+  const hayLow = hayRaw.toLowerCase();
+  return qTokens.every((qt) => {
+    if (/^\d+$/.test(qt)) {
+      return hayTokens.has(qt);
+    }
+    if (hayTokens.has(qt)) return true;
+    if (qt.length >= 3 && hayLow.includes(qt)) return true;
+    return false;
+  });
+}
+
 function filterCachedMessages(cache, flags, { docsOnly = false } = {}) {
   const rawFromFlag = flags.from !== undefined && flags.from !== true
     ? String(flags.from)
@@ -1394,9 +1499,9 @@ function filterCachedMessages(cache, flags, { docsOnly = false } = {}) {
   const beforeTs = Number(flags.before || 0);
   const order = String(flags.order || 'newest').trim().toLowerCase();
   const queryRaw = flags.query !== undefined && flags.query !== true ? String(flags.query).trim() : '';
-  const qTokens = queryRaw && !['latest', 'newest', 'most recent', 'oldest'].includes(queryRaw.toLowerCase())
-    ? queryRaw.toLowerCase().split(/\s+/).filter(Boolean)
-    : [];
+  const hasSubjectQuery = Boolean(
+    queryRaw && !['latest', 'newest', 'most recent', 'oldest'].includes(queryRaw.toLowerCase())
+  );
 
   const sorted = [...(cache.messages || [])].sort((a, b) => {
     const diff = Number(b.timestamp || 0) - Number(a.timestamp || 0);
@@ -1419,10 +1524,7 @@ function filterCachedMessages(cache, flags, { docsOnly = false } = {}) {
     if (direction === 'received' && m.fromMe) return false;
     if (direction === 'sent' && !m.fromMe) return false;
     if (!matchesFromFilter(m, rawFromFlag, { chatScope })) return false;
-    if (qTokens.length > 0) {
-      const hay = `${m.fileName || ''} ${m.text || ''} ${m.senderName || ''} ${m.pushName || ''}`.toLowerCase();
-      if (!qTokens.every((t) => hay.includes(t))) return false;
-    }
+    if (hasSubjectQuery && !matchesQueryTokens(m, queryRaw)) return false;
     return true;
   });
 }
@@ -1559,11 +1661,7 @@ function selectDocCandidate(cache, flags) {
     return { status: 'ambiguous', selected: null, candidates: exactHits.slice(0, 5) };
   }
 
-  const qTokens = qLower.split(/\s+/).filter(Boolean);
-  const matched = baseDocs.filter((m) => {
-    const hay = `${m.fileName || ''} ${m.text || ''}`.toLowerCase();
-    return qTokens.every((t) => hay.includes(t));
-  });
+  const matched = baseDocs.filter((m) => matchesQueryTokens(m, queryRaw));
 
   if (matched.length === 1) {
     return { status: 'selected', selected: matched[0], candidates: matched };
@@ -1574,7 +1672,13 @@ function selectDocCandidate(cache, flags) {
     }
     return { status: 'ambiguous', selected: null, candidates: matched.slice(0, 5) };
   }
-  return { status: 'ambiguous', selected: null, candidates: baseDocs.slice(0, 5), no_exact_match: true };
+  return {
+    status: 'ambiguous',
+    selected: null,
+    candidates: baseDocs.slice(0, 5),
+    no_exact_match: true,
+    possible_matches: true,
+  };
 }
 
 function saveDownloadedMedia(buf, destDir, selected) {
@@ -1638,7 +1742,7 @@ async function handlePullDoc(sessionDir, flags) {
   const dryRun = Boolean(flags['dry-run']);
   const destDir = flags.dest
     ? path.resolve(String(flags.dest))
-    : path.join(os.homedir(), 'Desktop');
+    : path.join(os.homedir(), 'Downloads');
   const cachePath = defaultCachePath(sessionDir, flags);
   const syncMsRaw = Number(flags['sync-ms'] ?? DEFAULT_INBOX_SYNC_MS);
   const syncMs = noSync ? 0 : Math.max(200, Math.min(15000, Number.isFinite(syncMsRaw) ? syncMsRaw : DEFAULT_INBOX_SYNC_MS));
@@ -1652,14 +1756,19 @@ async function handlePullDoc(sessionDir, flags) {
       process.exit(0);
     }
     if (pick.status === 'ambiguous') {
+      const noExact = Boolean(pick.no_exact_match);
       emitJson({
         ok: false,
         dry_run: true,
         status: 'ambiguous',
         count: pick.candidates.length,
         candidates: pick.candidates.map(publicMessageSummary),
+        no_exact_match: noExact,
+        possible_matches: Boolean(pick.possible_matches || noExact),
         coverage,
-        error: 'Multiple matching WhatsApp attachments found; please specify which one.',
+        error: noExact
+          ? 'No exact attachment matched; returning recent attachments matching your filters.'
+          : 'Multiple matching WhatsApp attachments found; please specify which one.',
       });
       process.exit(0);
     }
@@ -1693,13 +1802,18 @@ async function handlePullDoc(sessionDir, flags) {
       process.exit(0);
     }
     if (pick.status === 'ambiguous') {
+      const noExact = Boolean(pick.no_exact_match);
       emitJson({
         ok: false,
         status: 'ambiguous',
         count: pick.candidates.length,
         candidates: pick.candidates.map(publicMessageSummary),
+        no_exact_match: noExact,
+        possible_matches: Boolean(pick.possible_matches || noExact),
         coverage,
-        error: 'Multiple matching WhatsApp attachments found; please specify which one.',
+        error: noExact
+          ? 'No exact attachment matched; returning recent attachments matching your filters.'
+          : 'Multiple matching WhatsApp attachments found; please specify which one.',
       });
       process.exit(0);
     }
@@ -1732,13 +1846,18 @@ async function handlePullDoc(sessionDir, flags) {
           return buildPullNotFoundResponse(refreshed, { synced: true, cachePath, reason: pick.reason || '' });
         }
         if (pick.status === 'ambiguous') {
+          const noExact = Boolean(pick.no_exact_match);
           return {
             ok: false,
             status: 'ambiguous',
             count: pick.candidates.length,
             candidates: pick.candidates.map(publicMessageSummary),
+            no_exact_match: noExact,
+            possible_matches: Boolean(pick.possible_matches || noExact),
             coverage,
-            error: 'Multiple matching WhatsApp attachments found; please specify which one.',
+            error: noExact
+              ? 'No exact attachment matched; returning recent attachments matching your filters.'
+              : 'Multiple matching WhatsApp attachments found; please specify which one.',
           };
         }
         const selected = pick.selected;

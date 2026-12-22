@@ -3910,6 +3910,65 @@ def _is_headless_test_env() -> bool:
     )
 
 
+DEFAULT_CIRCLE_QUESTION = "What does this mean here?"
+
+
+def _finalize_circle_spoken_question(
+    capture: Any,
+    stt: Any,
+    release_evt: threading.Event,
+    cancel_ev: threading.Event,
+    *,
+    grace_s: float = 1.5,
+) -> str:
+    """Wait briefly for chord release, stop Circle audio capture, and transcribe speech.
+
+    Returns the trimmed transcript string, or ``""`` if cancelled, silent, or empty.
+    Never runs transcript cleanup or pastes text.
+    """
+    if cancel_ev.is_set():
+        try:
+            capture.cancel_ptt()
+        except Exception as exc:
+            logger.debug("[CircleAsk] cancel_ptt error on pre-cancel: %s", exc)
+        return ""
+    if not release_evt.is_set() and grace_s > 0:
+        release_evt.wait(timeout=float(grace_s))
+    if cancel_ev.is_set():
+        try:
+            capture.cancel_ptt()
+        except Exception as exc:
+            logger.debug("[CircleAsk] cancel_ptt error on cancel during grace: %s", exc)
+        return ""
+    try:
+        captured = capture.end_ptt()
+    except Exception as exc:
+        logger.warning("[CircleAsk] end_ptt failed: %s", exc)
+        return ""
+    if not captured or isinstance(captured, DictationRecording):
+        return ""
+    try:
+        pcm = capture.get_utterance(timeout_s=0.0)
+    except Exception as exc:
+        logger.warning("[CircleAsk] get_utterance failed: %s", exc)
+        return ""
+    if not pcm or cancel_ev.is_set():
+        return ""
+    peak, rms = pcm16_peak_and_rms(pcm)
+    if peak < SILENCE_PEAK_THRESHOLD or rms < SILENCE_RMS_THRESHOLD:
+        logger.info("[CircleAsk] Ignored silent spoken question (peak=%.4f, rms=%.4f)", peak, rms)
+        return ""
+    try:
+        sample_rate = int(getattr(capture, "sample_rate", 16000) or 16000)
+        raw_text = stt.transcribe_pcm(pcm, sample_rate=sample_rate, channels=1)
+    except Exception as exc:
+        logger.warning("[CircleAsk] Spoken question transcription failed: %s", exc)
+        return ""
+    if cancel_ev.is_set():
+        return ""
+    return str(raw_text or "").strip()
+
+
 def _normalize_extension_filter(raw_ext: Any) -> Optional[frozenset[str]]:
     if not raw_ext:
         return None
@@ -5828,11 +5887,12 @@ class GideonWindows:
                         "expires_at": float(pin_info.get("expires_at") or res_sf.get("expires_at") or 0.0),
                     }
                 answer_payload = local_files_win.build_file_list_answer_payload(res_sf, question=query)
+                answer_written = False
                 answer_displayed = False
                 try:
                     answer_view_win.write_answer_state(answer_payload)
-                    answer_displayed = True
-                    self._launch_answer_view_if_enabled()
+                    answer_written = True
+                    answer_displayed = bool(self._launch_answer_view_if_enabled())
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist search_files state: %s", exc)
                 res_sf = {
@@ -5847,6 +5907,7 @@ class GideonWindows:
                         or local_files_win.DOWNLOAD_TIMESTAMP_CAVEAT
                     ),
                     "list_id": str(answer_payload.get("list_id") or res_sf.get("list_id") or ""),
+                    "answer_written": answer_written,
                     "answer_displayed": answer_displayed,
                 }
             return res_sf
@@ -5953,16 +6014,18 @@ class GideonWindows:
                         "provider": "local_files",
                         "status": str(res_rd.get("status") or "error"),
                     }
+                answer_written = False
                 answer_displayed = False
                 try:
                     answer_view_win.write_answer_state(answer_doc)
-                    answer_displayed = True
-                    self._launch_answer_view_if_enabled()
+                    answer_written = True
+                    answer_displayed = bool(self._launch_answer_view_if_enabled())
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist read_local_document state: %s", exc)
                 res_rd = {
                     **res_rd,
                     "speech_summary": spoken,
+                    "answer_written": answer_written,
                     "answer_displayed": answer_displayed,
                     "answer_payload": answer_doc,
                 }
@@ -7292,17 +7355,17 @@ class GideonWindows:
         if should_speak:
             self.tts.queue_sentence(clean)
 
-    def _launch_answer_view_if_enabled(self) -> Optional[subprocess.Popen[Any]]:
-        if not self._effective_answer_view_enabled():
-            return None
+    def _launch_answer_view_if_enabled(self, *, force: bool = False) -> bool:
         if _is_headless_test_env():
-            return None
+            return False
+        if not force and not self._effective_answer_view_enabled():
+            return False
         existing = getattr(self, "_answer_view_proc", None)
         if existing is not None and existing.poll() is None:
-            return existing
+            return True
         script = ROOT / "answer_view_win.py"
         if not script.is_file():
-            return None
+            return False
         pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
         py = ROOT / ".venv" / "Scripts" / "python.exe"
         exe = str(pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable)))
@@ -7318,10 +7381,10 @@ class GideonWindows:
             )
             self._answer_view_proc = proc
             logger.info("[AnswerView] Launched answer_view_win.py (pid=%s)", proc.pid)
-            return proc
+            return True
         except Exception as exc:
             logger.warning("[AnswerView] Could not launch answer_view_win.py: %s", exc)
-            return None
+            return False
 
     def _ensure_circle_vision_engine(self) -> WinGeminiAPIEngine:
         """Return a dedicated Gemini vision engine isolated from main self.hydrogen."""
@@ -7387,7 +7450,7 @@ class GideonWindows:
                     att_copy["label"] = f"{label} · {provider}"
                 payload["attachment"] = att_copy
             answer_view_win.write_answer_state(payload)
-            self._launch_answer_view_if_enabled()
+            self._launch_answer_view_if_enabled(force=True)
             return True
         except Exception as exc:
             logger.warning("[CircleAsk] Failed to publish Answer View state: %s", exc)
@@ -10627,7 +10690,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             else:
                 cleanup_mode = env_cleanup_cfg.mode
             if cleanup_mode != "off":
-                is_cloud_cleanup = cleanup_mode == "cloud"
+                _cleanup_route, is_cloud_cleanup = transcript_cleanup_win.resolve_cleanup_destination(
+                    cleanup_mode,
+                    backend=getattr(daemon, "_cleanup_backend", None),
+                )
                 if rec.epoch == ptt_epoch_ref[0]:
                     daemon.bus.set_state(
                         "transcribing",
@@ -11217,10 +11283,109 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         else:
             on_ptt_release(0.0)
 
-    circle_job_q: queue.Queue[Optional[tuple[str, int]]] = queue.Queue(maxsize=16)
+    circle_job_q: queue.Queue[
+        Optional[tuple[str, int, threading.Event, threading.Event, bool]]
+    ] = queue.Queue(maxsize=16)
     circle_state_lock = threading.Lock()
     circle_cancel_evt_ref: list[threading.Event] = [threading.Event()]
+    circle_release_evt_ref: list[threading.Event] = [threading.Event()]
+    circle_owns_capture_ref: list[bool] = [False]
     circle_active_gen_ref = [0]
+
+    def _run_circle_job(
+        gen: int,
+        cancel_ev: threading.Event,
+        release_ev: threading.Event,
+        owns_capture: bool,
+    ) -> None:
+        capture_released = not owns_capture
+        clean_frame: Any = None
+        overlay: Any = None
+        try:
+            with circle_state_lock:
+                if gen != circle_active_gen_ref[0]:
+                    return
+            if cancel_ev.is_set():
+                return
+            if _is_headless_test_env():
+                logger.info("[CircleAsk] Headless env detected; skipping Tk overlay.")
+                return
+            circle_ask_win.enable_per_monitor_dpi_awareness()
+            monitors = circle_ask_win.enumerate_monitors()
+            if not monitors:
+                logger.warning("[CircleAsk] No monitors enumerated.")
+                return
+            cx, cy = 0.0, 0.0
+            if os.name == "nt":
+                try:
+                    pt = wintypes.POINT()
+                    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                        cx, cy = float(pt.x), float(pt.y)
+                except Exception:
+                    pass
+            monitor = circle_ask_win.monitor_for_point(cx, cy, monitors)
+            if monitor is None:
+                return
+            initial_hwnd = circle_ask_win.get_foreground_hwnd()
+            clean_frame = circle_ask_win.capture_monitor_image(monitor)
+            if cancel_ev.is_set():
+                clean_frame = None
+                return
+            daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
+            overlay = circle_ask_win.CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
+            gesture = overlay.run(cancel_event=cancel_ev)
+            overlay = None
+            if cancel_ev.is_set() or gesture.get("cancelled"):
+                clean_frame = None
+                daemon.cancel_circle_ask()
+                return
+            pts = list(gesture.get("points") or [])
+            spoken_question = ""
+            if owns_capture:
+                capture_released = True
+                spoken_question = _finalize_circle_spoken_question(
+                    capture,
+                    daemon.stt,
+                    release_ev,
+                    cancel_ev,
+                    grace_s=1.5,
+                )
+                with circle_state_lock:
+                    if gen == circle_active_gen_ref[0]:
+                        circle_owns_capture_ref[0] = False
+            if cancel_ev.is_set():
+                clean_frame = None
+                daemon.cancel_circle_ask()
+                return
+            question = spoken_question or DEFAULT_CIRCLE_QUESTION
+            res = daemon.submit_circle_question(
+                pts,
+                question=question,
+                monitor=monitor,
+                clean_frame=clean_frame,
+                initial_hwnd=initial_hwnd,
+                cancel_event=cancel_ev,
+                loop=loop,
+            )
+            clean_frame = None
+            speech = str(res.get("speech_summary") or "").strip()
+            if speech and res.get("status") in {"ok", "fallback_text"} and daemon.speak_enabled:
+                daemon.tts.queue_sentence(speech)
+        except Exception as exc:
+            logger.warning("[CircleAsk] Worker failed: %s", exc)
+        finally:
+            overlay = None
+            clean_frame = None
+            if not capture_released:
+                with circle_state_lock:
+                    should_cancel = (gen == circle_active_gen_ref[0]) and circle_owns_capture_ref[0]
+                    if should_cancel:
+                        circle_owns_capture_ref[0] = False
+                if should_cancel:
+                    try:
+                        capture.cancel_ptt()
+                    except Exception:
+                        pass
 
     def _run_circle_worker() -> None:
         while not stop_event.is_set():
@@ -11230,60 +11395,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 continue
             if job is None:
                 break
-            kind, gen = job
+            kind, gen, cancel_ev, release_ev, owns_capture = job
             if kind != "start":
                 continue
-            with circle_state_lock:
-                if gen != circle_active_gen_ref[0]:
-                    continue
-                cancel_ev = circle_cancel_evt_ref[0]
-            if cancel_ev.is_set():
-                continue
-            if _is_headless_test_env():
-                logger.info("[CircleAsk] Headless env detected; skipping Tk overlay.")
-                continue
-            try:
-                circle_ask_win.enable_per_monitor_dpi_awareness()
-                monitors = circle_ask_win.enumerate_monitors()
-                if not monitors:
-                    logger.warning("[CircleAsk] No monitors enumerated.")
-                    continue
-                cx, cy = 0.0, 0.0
-                if os.name == "nt":
-                    try:
-                        pt = wintypes.POINT()
-                        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-                            cx, cy = float(pt.x), float(pt.y)
-                    except Exception:
-                        pass
-                monitor = circle_ask_win.monitor_for_point(cx, cy, monitors)
-                if monitor is None:
-                    continue
-                initial_hwnd = circle_ask_win.get_foreground_hwnd()
-                clean_frame = circle_ask_win.capture_monitor_image(monitor)
-                if cancel_ev.is_set():
-                    continue
-                daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
-                overlay = circle_ask_win.CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
-                gesture = overlay.run()
-                if cancel_ev.is_set() or gesture.get("cancelled"):
-                    daemon.cancel_circle_ask()
-                    continue
-                pts = list(gesture.get("points") or [])
-                res = daemon.submit_circle_question(
-                    pts,
-                    question="",
-                    monitor=monitor,
-                    clean_frame=clean_frame,
-                    initial_hwnd=initial_hwnd,
-                    cancel_event=cancel_ev,
-                    loop=loop,
-                )
-                speech = str(res.get("speech_summary") or "").strip()
-                if speech and res.get("status") in {"ok", "fallback_text"} and daemon.speak_enabled:
-                    daemon.tts.queue_sentence(speech)
-            except Exception as exc:
-                logger.warning("[CircleAsk] Worker failed: %s", exc)
+            _run_circle_job(gen, cancel_ev, release_ev, owns_capture)
 
     circle_worker_thread = threading.Thread(
         target=_run_circle_worker,
@@ -11293,22 +11408,50 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     circle_worker_thread.start()
 
     def on_circle_press() -> None:
+        release_evt = threading.Event()
+        cancel_evt = threading.Event()
+        owns_capture = False
+        if not capture._ptt_active.is_set():
+            capture.begin_ptt()
+            owns_capture = True
         with circle_state_lock:
             circle_active_gen_ref[0] += 1
             gen = circle_active_gen_ref[0]
-            circle_cancel_evt_ref[0] = threading.Event()
+            circle_cancel_evt_ref[0] = cancel_evt
+            circle_release_evt_ref[0] = release_evt
+            circle_owns_capture_ref[0] = owns_capture
         try:
-            circle_job_q.put_nowait(("start", gen))
+            circle_job_q.put_nowait(("start", gen, cancel_evt, release_evt, owns_capture))
         except queue.Full:
+            if owns_capture:
+                with circle_state_lock:
+                    if circle_active_gen_ref[0] == gen:
+                        circle_owns_capture_ref[0] = False
+                try:
+                    capture.cancel_ptt()
+                except Exception:
+                    pass
             logger.warning("[CircleAsk] Job queue full; dropping press event.")
 
     def on_circle_release(_held_s: float = 0.0) -> None:
-        return
+        with circle_state_lock:
+            rel = circle_release_evt_ref[0]
+        rel.set()
 
     def on_circle_cancel(reason: str = "escape") -> None:
         with circle_state_lock:
             circle_active_gen_ref[0] += 1
-            circle_cancel_evt_ref[0].set()
+            cancel_ev = circle_cancel_evt_ref[0]
+            release_ev = circle_release_evt_ref[0]
+            owns = circle_owns_capture_ref[0]
+            circle_owns_capture_ref[0] = False
+        cancel_ev.set()
+        release_ev.set()
+        if owns:
+            try:
+                capture.cancel_ptt()
+            except Exception:
+                pass
         daemon.cancel_circle_ask()
         logger.debug("[CircleAsk] Cancelled via hotkey (%s)", reason)
 
@@ -11444,7 +11587,11 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             capture.set_hot_mic(hot_mic_now)
             capture.set_tts_playing(_is_tts_or_refractory_active())
 
-            pcm = None if dictation_turn_active_ref[0] else capture.get_utterance(timeout_s=0.0)
+            pcm = (
+                None
+                if (dictation_turn_active_ref[0] or circle_owns_capture_ref[0])
+                else capture.get_utterance(timeout_s=0.0)
+            )
             if pcm is not None:
                 turn_active = True
                 turn_active_ref[0] = True

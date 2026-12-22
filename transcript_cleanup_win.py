@@ -809,6 +809,38 @@ def _resolve_route(
     return None, "fallback_raw", model_override, False, "no_backend_configured"
 
 
+def resolve_cleanup_destination(
+    config_or_mode: Optional[Union[CleanupConfig, str]] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    backend: Optional[CleanupBackend] = None,
+    local_backend: Optional[CleanupBackend] = None,
+    cloud_backend: Optional[CleanupBackend] = None,
+) -> Tuple[str, bool]:
+    """Return ``(resolved_route, will_use_cloud)`` before publishing HUD state or invoking cleanup."""
+    env = os.environ if environ is None else environ
+    if isinstance(config_or_mode, CleanupConfig):
+        resolved_mode = _normalize_mode(config_or_mode.mode)
+        model_override = config_or_mode.model.strip()
+    elif isinstance(config_or_mode, str):
+        resolved_mode = _normalize_mode(config_or_mode)
+        model_override = (env.get("GIDEON_DICTATION_CLEANUP_MODEL") or "").strip()
+    else:
+        cfg = load_cleanup_config(env)
+        resolved_mode = cfg.mode
+        model_override = cfg.model
+
+    if resolved_mode == "off":
+        return ("off", False)
+
+    chosen_fn, target_mode, _route_model, default_cloud, _route_err = _resolve_route(
+        resolved_mode, model_override, backend, local_backend, cloud_backend, env
+    )
+    if chosen_fn is None:
+        return (target_mode, False)
+    return (target_mode, bool(default_cloud))
+
+
 def cleanup_transcript(
     raw_text: str,
     *,

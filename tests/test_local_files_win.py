@@ -636,6 +636,45 @@ class TestPdfWalkthroughAndPinnedReferences(unittest.TestCase):
             self.assertEqual(scan_res["status"], "unreadable_pdf")
             self.assertEqual(scan_res["reason"], "empty_or_scanned")
 
+    def test_internal_filename_resolution_does_not_overwrite_pinned_pdf_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dl = home / "Downloads"
+            dl.mkdir(parents=True)
+
+            p1 = _write_file(dl / "Alpha_Report.pdf", b"%PDF-1")
+            p2 = _write_file(dl / "Beta_Invoice.pdf", b"%PDF-2")
+            p3 = _write_file(dl / "Gamma_Notes.pdf", b"%PDF-3")
+            p4 = _write_file(dl / "Delta_Paper.pdf", b"%PDF-4")
+            other = _write_file(dl / "Unrelated_Spreadsheet.xlsx", b"PK\x03\x04other")
+
+            ctx = lf.get_session_context()
+            pin = ctx.pin_displayed_file_results([p1, p2, p3, p4], source="search_files", query="pdfs", ts=5000.0, ttl_s=1800.0)
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.object(win_tools, "everything_search", return_value={"ok": True, "results": []}),
+            ):
+                resolved_other = lf.resolve_local_file(
+                    "Unrelated Spreadsheet",
+                    downloads_dir=dl,
+                    screenshot_dirs=[],
+                    ctx=ctx,
+                )
+                self.assertTrue(resolved_other["ok"])
+                self.assertEqual(Path(resolved_other["path"]), other.resolve())
+
+                # Pinned 4-PDF list must remain intact and row 2 must still resolve to Beta_Invoice.pdf.
+                displayed, expired, meta = ctx.get_displayed_file_results(now_ts=5050.0)
+                self.assertFalse(expired)
+                self.assertEqual(meta["list_id"], pin["list_id"])
+                self.assertEqual([Path(it["path"]) for it in displayed], [p.resolve() for p in (p1, p2, p3, p4)])
+
+                second = lf.resolve_file_reference("the second one", ctx=ctx, strict_unchanged=True, now_ts=5050.0)
+                self.assertTrue(second["ok"])
+                self.assertEqual(second["index"], 2)
+                self.assertEqual(Path(second["path"]), p2.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

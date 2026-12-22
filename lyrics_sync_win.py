@@ -275,6 +275,46 @@ def _tag_value_to_str(val: Any) -> str:
     return str(val).replace("\x00", "").strip()
 
 
+def _format_lrc_timestamp(ms: int) -> str:
+    total_ms = max(0, int(ms))
+    mins, rem = divmod(total_ms, 60000)
+    secs, frac_ms = divmod(rem, 1000)
+    if frac_ms % 10 == 0:
+        return f"[{mins:02d}:{secs:02d}.{frac_ms // 10:02d}]"
+    return f"[{mins:02d}:{secs:02d}.{frac_ms:03d}]"
+
+
+def _extract_sylt_frame_lrc(frame: Any) -> str:
+    """Convert a mutagen ID3 SYLT frame (format==2 milliseconds) into LRC text."""
+    if frame is None or getattr(frame, "format", None) != 2:
+        return ""
+    entries = getattr(frame, "text", None)
+    if not isinstance(entries, (list, tuple)):
+        return ""
+    lrc_lines: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        raw_text, raw_ts = entry[0], entry[1]
+        if isinstance(raw_ts, bool):
+            continue
+        try:
+            ts_val = float(raw_ts)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ts_val) or ts_val < 0:
+            continue
+        if isinstance(raw_text, (bytes, bytearray)):
+            text = bytes(raw_text).decode("utf-8", errors="replace")
+        else:
+            text = str(raw_text) if raw_text is not None else ""
+        cleaned = _single_line(text.replace("\x00", "")).strip()
+        if not cleaned:
+            continue
+        lrc_lines.append(f"{_format_lrc_timestamp(int(round(ts_val)))} {cleaned}")
+    return "\n".join(lrc_lines)
+
+
 def _extract_embedded_lyrics_candidates(mf: Any) -> list[str]:
     tags = getattr(mf, "tags", None)
     if not tags or not hasattr(tags, "items"):
@@ -283,6 +323,11 @@ def _extract_embedded_lyrics_candidates(mf: Any) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
 
+    def _add_text(txt: str) -> None:
+        if txt and txt not in seen:
+            seen.add(txt)
+            out.append(txt)
+
     def _add_val(val: Any) -> None:
         if val is None:
             return
@@ -290,10 +335,16 @@ def _extract_embedded_lyrics_candidates(mf: Any) -> list[str]:
             for item in val:
                 _add_val(item)
             return
-        txt = _tag_value_to_str(val)
-        if txt and txt not in seen:
-            seen.add(txt)
-            out.append(txt)
+        _add_text(_tag_value_to_str(val))
+
+    def _add_sylt(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple)):
+            for item in val:
+                _add_sylt(item)
+            return
+        _add_text(_extract_sylt_frame_lrc(val))
 
     lowered: dict[str, list[Any]] = {}
     for k, v in tags.items():
@@ -306,7 +357,9 @@ def _extract_embedded_lyrics_candidates(mf: Any) -> list[str]:
     # ID3 USLT/SYLT frames (e.g. MP3 files) and variant lyrics tags.
     for k, v in tags.items():
         kl = str(k).casefold()
-        if kl.startswith(("uslt", "lyrics")):
+        if kl.startswith("sylt"):
+            _add_sylt(v)
+        elif kl.startswith(("uslt", "lyrics")):
             _add_val(v)
     return out
 
@@ -463,12 +516,24 @@ def _read_existing_header(path: Path) -> dict[str, str] | None:
     return None
 
 
+_ATOMIC_WRITE_LOCK = threading.Lock()
+
+
 def _atomic_write_utf8_lf(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
+    encoded = content.encode("utf-8")
     try:
-        tmp.write_bytes(content.encode("utf-8"))
-        os.replace(tmp, target)
+        with _ATOMIC_WRITE_LOCK:
+            tmp.write_bytes(encoded)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
     except OSError:
         tmp.unlink(missing_ok=True)
         raise

@@ -463,6 +463,56 @@ class TestDynamicIslandKeysAndSerialization(unittest.TestCase):
             self.assertFalse(p_unknown["visibility_confirmed"])
             self.assertIn("does not prove a visible island", p_unknown["note"].lower())
 
+    def test_mp3_sylt_frame_parses_exact_timestamps_and_sidecar_still_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            audio = tmp_dir / "03 Synced.mp3"
+            audio.write_bytes(b"fake-mp3")
+            sidecar = tmp_dir / "03 Synced.lrc"
+            sidecar.write_text("[00:02.00]Sidecar wins\n", encoding="utf-8")
+
+            sylt_frame = types.SimpleNamespace(
+                format=2,
+                text=[("Line one", 1250), ("Line two", 4500)],
+            )
+            fake_mf = types.SimpleNamespace(
+                tags={
+                    "TIT2": ["Synced Track"],
+                    "TPE1": ["Test Artist"],
+                    "TALB": ["Test Album"],
+                    "SYLT::eng": sylt_frame,
+                    "USLT::eng": types.SimpleNamespace(text="Plain fallback line"),
+                },
+                info=types.SimpleNamespace(length=120.0),
+            )
+            fake_mutagen = types.SimpleNamespace(File=lambda _p: fake_mf)
+
+            # Adjacent .lrc sidecar must still win over embedded SYLT.
+            with mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}):
+                res_sc = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir, force=True)
+            self.assertEqual(res_sc["status"], "written")
+            self.assertEqual(res_sc["source_kind"], "sidecar")
+            self.assertTrue(res_sc["synced"])
+            self.assertIn("2000\tSidecar wins", Path(res_sc["cache_file"]).read_text(encoding="utf-8"))
+
+            # Without sidecar, embedded SYLT beats plain USLT and keeps exact timestamps.
+            sidecar.unlink()
+            with mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}):
+                res_sylt = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir, force=True)
+            self.assertEqual(res_sylt["status"], "written")
+            self.assertEqual(res_sylt["source_kind"], "embedded")
+            self.assertTrue(res_sylt["synced"])
+            content = Path(res_sylt["cache_file"]).read_text(encoding="utf-8")
+            self.assertIn("1250\tLine one", content)
+            self.assertIn("4500\tLine two", content)
+            self.assertNotIn("Plain fallback line", content)
+
+            # Non-millisecond SYLT format (e.g. format=1 MPEG frames) is ignored cleanly.
+            bad_sylt = types.SimpleNamespace(format=1, text=[("Frame line", 100)])
+            bad_mf = types.SimpleNamespace(tags={"SYLT::eng": bad_sylt}, info=types.SimpleNamespace(length=60.0))
+            self.assertEqual(lyrics_sync_win._extract_embedded_lyrics_candidates(bad_mf), [])
+
 
 class TestMpvSmtcLaunchAndLuaScript(unittest.TestCase):
     def test_build_mpv_launch_command_includes_cover_art_and_smtc_script(self):

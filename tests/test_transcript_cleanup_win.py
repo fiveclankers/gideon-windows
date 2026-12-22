@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from transcript_cleanup_win import (
     BackendResponse,
     CandidateSpec,
+    CleanupConfig,
     DEFAULT_EVAL_CORPUS,
     SinglePasteGuard,
     build_cleanup_prompt,
@@ -22,6 +23,7 @@ from transcript_cleanup_win import (
     evaluate_cleanup_candidates,
     is_code_like,
     load_cleanup_config,
+    resolve_cleanup_destination,
     validate_cleanup_output,
 )
 
@@ -59,6 +61,36 @@ class TestCleanupConfig(unittest.TestCase):
         self.assertFalse(res.used_cloud)
         self.assertEqual(res.final_text, raw)
         self.assertEqual(res.raw_text, raw)
+
+    def test_resolve_cleanup_destination_discloses_auto_cloud_routing(self) -> None:
+        self.assertEqual(resolve_cleanup_destination("off", environ={"GROQ_API_KEY": "fake"}), ("off", False))
+        self.assertEqual(resolve_cleanup_destination("local", environ={"GROQ_API_KEY": "fake"}), ("local", False))
+        self.assertEqual(resolve_cleanup_destination("auto", environ={"GROQ_API_KEY": "fake"}), ("cloud", True))
+        self.assertEqual(resolve_cleanup_destination("auto", environ={"GEMINI_API_KEY": "fake"}), ("cloud", True))
+        self.assertEqual(
+            resolve_cleanup_destination(
+                "auto",
+                environ={"GIDEON_DICTATION_CLEANUP_LOCAL_URL": "http://127.0.0.1:11434/api/chat", "GROQ_API_KEY": "fake"},
+            ),
+            ("local", False),
+        )
+        self.assertEqual(
+            resolve_cleanup_destination(
+                "auto",
+                local_backend=lambda *_a: "ok",
+                environ={"GROQ_API_KEY": "fake"},
+            ),
+            ("local", False),
+        )
+        self.assertEqual(resolve_cleanup_destination("auto", environ={}), ("fallback_raw", False))
+        self.assertEqual(
+            resolve_cleanup_destination(CleanupConfig(mode="auto"), environ={"GROQ_API_KEY": "fake"}),
+            ("cloud", True),
+        )
+        self.assertEqual(
+            resolve_cleanup_destination(None, environ={"GIDEON_DICTATION_CLEANUP": "auto", "GROQ_API_KEY": "fake"}),
+            ("cloud", True),
+        )
 
 
 class TestHardSafetyBypasses(unittest.TestCase):
@@ -688,6 +720,58 @@ class TestDaemonCleanupAndHudWiring(unittest.TestCase):
         self.assertEqual(parsed_clean.destination_app, "Code")
         self.assertEqual(parsed_clean.activity.action, "cleaning_up")
         self.assertEqual(parsed_clean.activity.target, "cloud")
+
+    def test_auto_mode_with_cloud_key_discloses_cloud_hud_before_cleanup_call(self) -> None:
+        from unittest.mock import patch
+
+        import gideon_win
+        import transcript_cleanup_win
+
+        raw = "we tested auto cloud cleanup disclosure today"
+        cleaned = "We tested auto cloud cleanup disclosure today."
+        hud_at_cleanup_entry: list[dict] = []
+        bus_ref: list = []
+
+        orig_init = gideon_win.GideonWindows.__init__
+
+        def _capture_bus_init(self_d, *args, **kwargs):
+            orig_init(self_d, *args, **kwargs)
+            bus_ref.append(self_d.bus)
+
+        def _spy_cleanup(text, **kwargs):
+            if bus_ref:
+                hud_at_cleanup_entry.append(bus_ref[-1].snapshot())
+            return transcript_cleanup_win.CleanupResult(
+                raw_text=text,
+                final_text=cleaned,
+                mode="cloud",
+                applied=True,
+                used_cloud=True,
+                reason="cleaned",
+                model="mock-auto-cloud",
+                elapsed_ms=5,
+            )
+
+        with (
+            patch.object(gideon_win.GideonWindows, "__init__", _capture_bus_init),
+            patch.object(transcript_cleanup_win, "cleanup_transcript", side_effect=_spy_cleanup),
+        ):
+            out = self._run_dictation_turn(
+                transcript=raw,
+                cleanup_mode="auto",
+                cleanup_backend=None,
+                env_overrides={
+                    "GROQ_API_KEY": "fake-groq-key-for-auto-test",
+                    "GIDEON_DICTATION_CLEANUP_LOCAL_URL": "",
+                },
+            )
+
+        self.assertTrue(hud_at_cleanup_entry, "Expected cleanup_transcript to be invoked")
+        snap = hud_at_cleanup_entry[0]
+        self.assertEqual(snap.get("detail"), "Cleaning up (Cloud)")
+        self.assertEqual((snap.get("activity") or {}).get("action"), "cleaning_up")
+        self.assertEqual((snap.get("activity") or {}).get("target"), "cloud")
+        self.assertEqual(out["paste_calls"], [(cleaned, True, 424242)])
 
         self.assertTrue(out["timing_records"])
         timing_entry = out["timing_records"][-1]

@@ -8,12 +8,16 @@ Zero third-party dependencies: uses Python stdlib plus lazy-imported ``tkinter``
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import ctypes
+from ctypes import wintypes
 import html
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional
 import uuid
@@ -21,6 +25,14 @@ import webbrowser
 
 LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
 ANSWER_VIEW_STATE_PATH = LOCAL_APP_DATA / "gideon-win" / "answer_view.json"
+DEFAULT_CMD_PIPE = r"\\.\pipe\gideon-cmd"
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_OPEN_EXISTING = 3
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PIPE_BUSY = 231
+_ERROR_BROKEN_PIPE = 109
+_PENDING_DISMISS_THREADS: list[threading.Thread] = []
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
@@ -842,6 +854,245 @@ def render_answer_html(doc_or_payload: AnswerDocument | dict[str, Any] | str) ->
 
 
 # ---------------------------------------------------------------------------
+# WinCmdPipeServer Named Pipe Client & Default Callbacks
+# ---------------------------------------------------------------------------
+
+def _configure_pipe_kernel32() -> Any:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+
+    k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k32.WaitNamedPipeW.restype = wintypes.BOOL
+
+    k32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.WriteFile.restype = wintypes.BOOL
+
+    k32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    k32.ReadFile.restype = wintypes.BOOL
+
+    k32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.PeekNamedPipe.restype = wintypes.BOOL
+
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def send_daemon_cmd(
+    payload: dict[str, Any],
+    *,
+    pipe_name: Optional[str] = None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Send one newline-delimited JSON command to ``WinCmdPipeServer`` and return reply."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows Named Pipes require win32.")
+
+    target_pipe = (pipe_name or os.environ.get("GIDEON_CMD_PIPE", "").strip() or DEFAULT_CMD_PIPE)
+    timeout = max(0.1, float(timeout_s))
+    deadline = time.monotonic() + timeout
+
+    k32 = _configure_pipe_kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = None
+
+    while True:
+        handle = k32.CreateFileW(
+            target_pipe,
+            _GENERIC_READ | _GENERIC_WRITE,
+            0,
+            None,
+            _OPEN_EXISTING,
+            0,
+            None,
+        )
+        if handle and handle != invalid_handle:
+            break
+
+        err = ctypes.get_last_error()
+        if err == _ERROR_FILE_NOT_FOUND:
+            raise RuntimeError(f"GIDEON daemon is not running (pipe {target_pipe} unavailable).")
+        if err == _ERROR_PIPE_BUSY:
+            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
+            if remaining_ms <= 0 or not k32.WaitNamedPipeW(target_pipe, min(500, remaining_ms)):
+                raise RuntimeError(f"GIDEON command pipe {target_pipe} is busy.")
+            continue
+        raise RuntimeError(f"Failed to open pipe {target_pipe} (WinError {err}).")
+
+    try:
+        wire_bytes = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        written = wintypes.DWORD(0)
+        ok = k32.WriteFile(
+            handle,
+            wire_bytes,
+            len(wire_bytes),
+            ctypes.byref(written),
+            None,
+        )
+        if not ok or written.value != len(wire_bytes):
+            err = ctypes.get_last_error()
+            raise RuntimeError(f"Failed writing to pipe {target_pipe} (WinError {err}).")
+
+        buf = bytearray()
+        chunk = ctypes.create_string_buffer(4096)
+        avail = wintypes.DWORD(0)
+        bytes_read = wintypes.DWORD(0)
+
+        while True:
+            peek_ok = k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not peek_ok:
+                err = ctypes.get_last_error()
+                if err == _ERROR_BROKEN_PIPE and buf:
+                    break
+                raise RuntimeError(f"Pipe {target_pipe} disconnected before reply (WinError {err}).")
+
+            if avail.value > 0:
+                to_read = min(4096, int(avail.value))
+                read_ok = k32.ReadFile(handle, chunk, to_read, ctypes.byref(bytes_read), None)
+                if not read_ok:
+                    err = ctypes.get_last_error()
+                    if err == _ERROR_BROKEN_PIPE and buf:
+                        break
+                    raise RuntimeError(f"Pipe read error on {target_pipe} (WinError {err}).")
+                if bytes_read.value > 0:
+                    buf.extend(chunk.raw[: bytes_read.value])
+                    if b"\n" in buf:
+                        break
+                continue
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for GIDEON reply.")
+            time.sleep(0.005)
+
+        line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            raise RuntimeError("Received empty response from GIDEON command pipe.")
+        resp = json.loads(line)
+        if not isinstance(resp, dict):
+            raise RuntimeError("Unexpected non-object JSON response from GIDEON.")
+        return resp
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _has_active_circle_attachment(doc: AnswerDocument) -> bool:
+    """Return True when ``doc`` carries an active, non-expired circle attachment."""
+    if str(doc.status or "").strip().lower() == "crop_expired":
+        return False
+    att = doc.attachment
+    if not isinstance(att, dict) or not att:
+        return False
+    if att.get("active") is False or att.get("expired") is True:
+        return False
+    return True
+
+
+def create_default_pipe_callbacks(
+    send_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
+    *,
+    pipe_name: Optional[str] = None,
+    on_followup_result: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> dict[str, Callable[..., None]]:
+    """Build non-blocking daemon pipe callbacks for :class:`AnswerViewApp`.
+
+    All commands dispatch on background daemon threads so the Tk event loop is
+    never blocked. Pass ``send_fn`` to inject a fake transport in unit tests.
+    """
+    sender: Callable[[dict[str, Any]], dict[str, Any]]
+    if send_fn is not None:
+        sender = send_fn
+    else:
+        sender = lambda payload: send_daemon_cmd(payload, pipe_name=pipe_name)  # noqa: E731
+
+    def _on_submit_followup(question: str) -> None:
+        clean_q = str(question or "").strip()
+        if not clean_q:
+            return
+
+        def _worker() -> None:
+            try:
+                resp = sender({"cmd": "circle_followup", "question": clean_q})
+            except Exception as exc:
+                resp = {"ok": False, "status": "error", "error": str(exc)}
+            if not isinstance(resp, dict):
+                resp = {"ok": False, "status": "error", "error": "Invalid daemon response."}
+            if on_followup_result is not None:
+                try:
+                    on_followup_result(resp)
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_worker,
+            name="answer-view-followup",
+            daemon=True,
+        ).start()
+
+    def _on_stop() -> None:
+        def _worker() -> None:
+            try:
+                sender({"cmd": "circle_cancel"})
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_worker,
+            name="answer-view-cancel",
+            daemon=True,
+        ).start()
+
+    def _on_dismiss() -> None:
+        def _worker() -> None:
+            try:
+                sender({"cmd": "circle_dismiss"})
+            except Exception:
+                pass
+
+        t = threading.Thread(
+            target=_worker,
+            name="answer-view-dismiss",
+            daemon=True,
+        )
+        _PENDING_DISMISS_THREADS[:] = [th for th in _PENDING_DISMISS_THREADS if th.is_alive()]
+        _PENDING_DISMISS_THREADS.append(t)
+        t.start()
+
+    return {
+        "on_submit_followup": _on_submit_followup,
+        "on_stop": _on_stop,
+        "on_dismiss": _on_dismiss,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Persistent Scrollable Dark-Mode Tkinter Viewer
 # ---------------------------------------------------------------------------
 
@@ -877,6 +1128,12 @@ class AnswerViewApp:
         self.on_stop = on_stop
         self.on_dismiss = on_dismiss
         self._last_mtime: float = -1.0
+        self._topmost_after_id: Any = None
+        self._dismiss_called: bool = False
+        self._circle_controls_shown: bool = False
+        self.followup_entry: Any = None
+        self.ask_btn: Any = None
+        self.stop_btn: Any = None
         self._doc: AnswerDocument = doc or read_answer_state(path=self.state_path) or AnswerDocument(title="GIDEON Answer")
 
         self.root = tk.Tk()
@@ -886,9 +1143,11 @@ class AnswerViewApp:
         self.root.configure(bg=self.BG)
         self.root.attributes("-topmost", False)
         self.root.bind("<Escape>", lambda _e: self.dismiss())
+        self.root.protocol("WM_DELETE_WINDOW", self.dismiss)
 
         self._build_ui()
         self.update_document(self._doc)
+        self.bring_to_front()
         if self.poll_state_ms > 0:
             self._schedule_poll()
 
@@ -941,13 +1200,32 @@ class AnswerViewApp:
         )
 
         # Pinned footer controls
-        footer = tk.Frame(self.root, bg=self.SURFACE, padx=12, pady=10)
-        footer.pack(fill="x", side="bottom")
+        self.footer_container = tk.Frame(self.root, bg=self.SURFACE)
+        self.footer_container.pack(fill="x", side="bottom")
+
+        self.status_lbl = tk.Label(
+            self.footer_container,
+            text="",
+            bg="#2b2113",
+            fg="#f3c969",
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=640,
+            padx=12,
+            pady=5,
+        )
+
+        footer = tk.Frame(self.footer_container, bg=self.SURFACE, padx=12, pady=10)
+        footer.pack(fill="x")
+        self.footer = footer
+
+        self.circle_controls_frame = tk.Frame(footer, bg=self.SURFACE)
 
         if self.on_submit_followup is not None:
             self.followup_var = tk.StringVar()
-            entry = tk.Entry(
-                footer,
+            self.followup_entry = tk.Entry(
+                self.circle_controls_frame,
                 textvariable=self.followup_var,
                 bg=self.BG,
                 fg=self.TEXT,
@@ -955,10 +1233,10 @@ class AnswerViewApp:
                 relief="flat",
                 font=("Segoe UI", 10),
             )
-            entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
-            entry.bind("<Return>", lambda _e: self._submit_followup())
-            tk.Button(
-                footer,
+            self.followup_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
+            self.followup_entry.bind("<Return>", lambda _e: self._submit_followup())
+            self.ask_btn = tk.Button(
+                self.circle_controls_frame,
                 text="Ask",
                 command=self._submit_followup,
                 bg=self.ACCENT,
@@ -966,11 +1244,12 @@ class AnswerViewApp:
                 relief="flat",
                 padx=10,
                 pady=4,
-            ).pack(side="left", padx=(0, 6))
+            )
+            self.ask_btn.pack(side="left", padx=(0, 6))
 
         if self.on_stop is not None:
-            tk.Button(
-                footer,
+            self.stop_btn = tk.Button(
+                self.circle_controls_frame,
                 text="Stop",
                 command=self.on_stop,
                 bg="#5c2329",
@@ -978,12 +1257,13 @@ class AnswerViewApp:
                 relief="flat",
                 padx=10,
                 pady=4,
-            ).pack(side="left", padx=(0, 6))
+            )
+            self.stop_btn.pack(side="left", padx=(0, 6))
 
-        btn_right = tk.Frame(footer, bg=self.SURFACE)
-        btn_right.pack(side="right")
+        self.btn_right = tk.Frame(footer, bg=self.SURFACE)
+        self.btn_right.pack(side="right")
         tk.Button(
-            btn_right,
+            self.btn_right,
             text="Copy",
             command=self.copy_text,
             bg=self.BORDER,
@@ -993,7 +1273,7 @@ class AnswerViewApp:
             pady=4,
         ).pack(side="left", padx=(0, 6))
         tk.Button(
-            btn_right,
+            self.btn_right,
             text="Open Full View",
             command=self.open_full_view,
             bg=self.BORDER,
@@ -1003,7 +1283,7 @@ class AnswerViewApp:
             pady=4,
         ).pack(side="left", padx=(0, 6))
         tk.Button(
-            btn_right,
+            self.btn_right,
             text="Dismiss",
             command=self.dismiss,
             bg=self.BORDER,
@@ -1012,6 +1292,94 @@ class AnswerViewApp:
             padx=10,
             pady=4,
         ).pack(side="left")
+
+    def _set_circle_controls_visible(self, visible: bool) -> None:
+        if not (self.on_submit_followup is not None or self.on_stop is not None):
+            return
+        state = "normal" if visible else "disabled"
+        if self.followup_entry is not None:
+            self.followup_entry.configure(state=state)
+        if self.ask_btn is not None:
+            self.ask_btn.configure(state=state)
+        if self.stop_btn is not None:
+            self.stop_btn.configure(state=state)
+        if visible:
+            if not self._circle_controls_shown:
+                self.circle_controls_frame.pack(side="left", fill="x", expand=True, before=self.btn_right)
+                self._circle_controls_shown = True
+        else:
+            if self._circle_controls_shown:
+                self.circle_controls_frame.pack_forget()
+                self._circle_controls_shown = False
+
+    def _set_status_message(self, message: str, *, is_error: bool = False) -> None:
+        text = str(message or "").strip()
+        if not text:
+            self.status_lbl.configure(text="")
+            self.status_lbl.pack_forget()
+            return
+        bg = "#351c20" if is_error else "#2b2113"
+        fg = "#ffb4b4" if is_error else "#f3c969"
+        self.status_lbl.configure(text=text, bg=bg, fg=fg)
+        self.status_lbl.pack(fill="x", before=self.footer)
+
+    def bring_to_front(self, duration_ms: int = 300) -> None:
+        """Briefly raise Answer View above other windows without staying pinned."""
+        try:
+            if self._topmost_after_id is not None:
+                try:
+                    self.root.after_cancel(self._topmost_after_id)
+                except Exception:
+                    pass
+                self._topmost_after_id = None
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+
+            def _clear_topmost() -> None:
+                self._topmost_after_id = None
+                try:
+                    self.root.attributes("-topmost", False)
+                except Exception:
+                    pass
+
+            self._topmost_after_id = self.root.after(max(1, int(duration_ms)), _clear_topmost)
+        except Exception:
+            pass
+
+    def handle_followup_response(self, resp: dict[str, Any]) -> None:
+        """Marshal a daemon follow-up response onto the Tk thread and update status UI."""
+        if not isinstance(resp, dict):
+            return
+        try:
+            self.root.after(0, lambda: self._apply_followup_response(resp))
+        except Exception:
+            pass
+
+    def _apply_followup_response(self, resp: dict[str, Any]) -> None:
+        status = str(resp.get("status") or "").strip().lower()
+        ok = bool(resp.get("ok", status in {"ok", "fallback_text"}))
+        res_obj = resp.get("result") if isinstance(resp.get("result"), dict) else {}
+        if status == "crop_expired":
+            msg = str(
+                resp.get("error")
+                or res_obj.get("short_answer")
+                or resp.get("reply")
+                or "Selection expired. Please circle a new region."
+            ).strip()
+            self._set_circle_controls_visible(False)
+            self._set_status_message(msg, is_error=False)
+            return
+        if not ok:
+            msg = str(
+                resp.get("error")
+                or res_obj.get("short_answer")
+                or resp.get("reply")
+                or status
+                or "Follow-up request failed."
+            ).strip()
+            self._set_status_message(msg, is_error=True)
+            return
+        self._set_status_message("")
 
     def update_document(self, doc: AnswerDocument | dict[str, Any] | str) -> None:
         tk = self._tk
@@ -1112,6 +1480,9 @@ class AnswerViewApp:
             ).pack(fill="x", pady=(4, 0))
 
         self.canvas.yview_moveto(0.0)
+        self._set_circle_controls_visible(_has_active_circle_attachment(self._doc))
+        if _has_active_circle_attachment(self._doc):
+            self._set_status_message("")
 
     def copy_text(self) -> None:
         parts = [self._doc.title]
@@ -1159,20 +1530,29 @@ class AnswerViewApp:
                     doc = read_answer_state(path=self.state_path)
                     if doc is not None:
                         self.update_document(doc)
+                        self.bring_to_front()
         except Exception:
             pass
         if self.poll_state_ms > 0:
             self._schedule_poll()
 
     def dismiss(self) -> None:
-        if self.on_dismiss is not None:
-            try:
-                self.on_dismiss()
-            except Exception:
-                pass
+        if not self._dismiss_called:
+            self._dismiss_called = True
+            if self.on_dismiss is not None:
+                try:
+                    self.on_dismiss()
+                except Exception:
+                    pass
         self.close()
 
     def close(self) -> None:
+        if self._topmost_after_id is not None:
+            try:
+                self.root.after_cancel(self._topmost_after_id)
+            except Exception:
+                pass
+            self._topmost_after_id = None
         try:
             self.root.destroy()
         except Exception:
@@ -1183,4 +1563,17 @@ class AnswerViewApp:
 
 
 if __name__ == "__main__":
-    AnswerViewApp().run()
+    _app_holder: list[Optional[AnswerViewApp]] = [None]
+
+    def _on_followup_result(resp: dict[str, Any]) -> None:
+        _app = _app_holder[0]
+        if _app is not None:
+            _app.handle_followup_response(resp)
+
+    _callbacks = create_default_pipe_callbacks(on_followup_result=_on_followup_result)
+    _app = AnswerViewApp(**_callbacks)
+    _app_holder[0] = _app
+    _app.run()
+    for _t in list(_PENDING_DISMISS_THREADS):
+        if _t.is_alive():
+            _t.join(timeout=0.5)

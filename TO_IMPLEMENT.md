@@ -4,7 +4,7 @@ Reviewed 22 December 2026. This is the current backlog. Update it in the same co
 
 ## Start here for the next implementation session
 
-Read [Open work](#open-work) and the [December field notes](docs/field-notes-2026-12-22.md). Priority 1 (locked dictation feedback, retry-resilient capture status, post-stop phases and content-free stop-to-paste timing instrumentation) shipped with automated test coverage (87/87 in dictation/HUD/STT suites); live microphone and desk-distance visual checks remain marked below. Existing Gemini streaming and Groq/local WAV recovery paths are preserved without altering default hedge thresholds (`0.9s` / `1.35s`).
+Read [Open work](#open-work) and the [December field notes](docs/field-notes-2026-12-22.md). Priorities 1–6 (locked dictation feedback & content-free timing, persistent Answer View & yesterday PDF walkthrough, hold-to-circle screen questions with voice bridge & wired pipe controls, opt-in transcript cleanup & selectable compact bottom pill, synced lyrics hardening & Windhawk probe, and refreshed dark Windows tray menu & square `icon.png`) have shipped in logical verified commits with automated unit/integration tests passing across all affected suites. Live desktop, microphone, multi-monitor, Windhawk, and real-model checks remain recorded separately below. Explicitly deferred features (general companion cards, Windhawk Doctor card, wake-phrase detection, Islet fork, answer history tab, desktop UI pointing/automation) were left untouched.
 
 ## Implemented
 

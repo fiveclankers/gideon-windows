@@ -776,17 +776,31 @@ class CircleTrailOverlay:
         self.line_width = max(1, int(line_width))
         self.state = CircleTrailState()
 
-    def run(self) -> dict[str, Any]:
+    def run(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
         """Open the modal overlay, track the circle gesture, and return the result."""
+        self.state.arm(monitor=self.monitor, initial_hwnd=self.initial_hwnd)
+        if cancel_event is not None and cancel_event.is_set():
+            self.clean_frame = None
+            return self.state.cancel("escape")
+
         import tkinter as tk
         from PIL import ImageTk
 
-        self.state.arm(monitor=self.monitor, initial_hwnd=self.initial_hwnd)
         result: dict[str, Any] = {}
         root = tk.Tk()
         photo_ref: list[Any] = []
+        pil_img: Any = None
+        tk_img: Any = None
         last_local: list[Optional[tuple[int, int]]] = [None]
         drawing = [False]
+        closed = [False]
+        poll_after_id: list[Any] = [None]
+        started_at = time.monotonic()
+        eff_timeout = float(timeout_s)
 
         try:
             root.overrideredirect(True)
@@ -813,10 +827,20 @@ class CircleTrailOverlay:
             photo_ref.append(tk_img)
             canvas.create_image(0, 0, anchor="nw", image=tk_img)
 
-            def _close_cancel(_event: Any = None) -> None:
+            def _cancel_poll_timer() -> None:
+                if poll_after_id[0] is not None:
+                    try:
+                        root.after_cancel(poll_after_id[0])
+                    except Exception:
+                        pass
+                    poll_after_id[0] = None
+
+            def _close_cancel(_event: Any = None, reason: str = "escape") -> None:
                 nonlocal result
+                closed[0] = True
+                _cancel_poll_timer()
                 if not result:
-                    result = self.state.cancel("escape")
+                    result = self.state.cancel(reason)
                 try:
                     root.quit()
                 except Exception:
@@ -824,10 +848,27 @@ class CircleTrailOverlay:
 
             def _close_finish(_event: Any = None) -> None:
                 nonlocal result
+                closed[0] = True
+                _cancel_poll_timer()
                 if not result:
                     result = self.state.finish()
                 try:
                     root.quit()
+                except Exception:
+                    pass
+
+            def _poll_cancel() -> None:
+                poll_after_id[0] = None
+                if closed[0] or result:
+                    return
+                if cancel_event is not None and cancel_event.is_set():
+                    _close_cancel(reason="escape")
+                    return
+                if (time.monotonic() - started_at) >= eff_timeout:
+                    _close_cancel(reason="timeout")
+                    return
+                try:
+                    poll_after_id[0] = root.after(50, _poll_cancel)
                 except Exception:
                     pass
 
@@ -880,9 +921,20 @@ class CircleTrailOverlay:
             root.bind("<Escape>", _close_cancel)
             root.protocol("WM_DELETE_WINDOW", _close_cancel)
             root.focus_force()
+            poll_after_id[0] = root.after(50, _poll_cancel)
             root.mainloop()
         finally:
+            closed[0] = True
+            if poll_after_id[0] is not None:
+                try:
+                    root.after_cancel(poll_after_id[0])
+                except Exception:
+                    pass
+                poll_after_id[0] = None
             photo_ref.clear()
+            tk_img = None
+            pil_img = None
+            self.clean_frame = None
             try:
                 root.destroy()
             except Exception:

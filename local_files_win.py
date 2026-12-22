@@ -2303,6 +2303,7 @@ def resolve_local_file(
     documents_dir: Optional[Path] = None,
     pictures_dir: Optional[Path] = None,
     screenshot_dirs: Optional[list[Path]] = None,
+    pin_displayed: bool = False,
     ctx: Optional[SessionObjectContext] = None,
 ) -> dict[str, Any]:
     """Resolve a query, explicit path, or session reference to a single local file."""
@@ -2350,6 +2351,7 @@ def resolve_local_file(
         documents_dir=documents_dir,
         pictures_dir=pictures_dir,
         screenshot_dirs=screenshot_dirs,
+        pin_displayed=pin_displayed,
         ctx=context,
     )
     if not search_res.get("ok"):

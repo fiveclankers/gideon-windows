@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
@@ -812,6 +813,500 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
             daemon.dismiss_circle_ask()
         finally:
             self._stop_bg_loop(loop, loop_thread)
+
+
+class TestCircleTrailOverlayHeadless(unittest.TestCase):
+    def setUp(self) -> None:
+        self.monitor = ca.MonitorRect(left=0, top=0, right=640, bottom=480, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+        self.clean_frame = Image.new("RGB", (640, 480), (20, 24, 30))
+
+    def _make_fake_tk_and_imagetk(self, *, on_mainloop=None):
+        tk_mod = types.ModuleType("tkinter")
+        pil_imagetk = types.ModuleType("PIL.ImageTk")
+        state = {"destroyed": False, "after_polls": 0, "cancelled_ids": [], "bindings": {}}
+
+        class _FakeCanvas:
+            def __init__(self, *args, **kwargs) -> None:
+                self.images: list = []
+
+            def pack(self, **kwargs) -> None:
+                pass
+
+            def create_image(self, *args, **kwargs) -> int:
+                self.images.append(kwargs.get("image"))
+                return 1
+
+            def create_line(self, *args, **kwargs) -> int:
+                return 2
+
+            def bind(self, seq: str, fn) -> None:
+                state["bindings"][seq] = fn
+
+        class _FakeRoot:
+            def __init__(self) -> None:
+                self._next_id = 1
+                self._scheduled: dict[int, tuple[int, object]] = {}
+                self._quit = False
+
+            def overrideredirect(self, _v: bool) -> None:
+                pass
+
+            def attributes(self, _k: str, _v) -> None:
+                pass
+
+            def geometry(self, _g: str) -> None:
+                pass
+
+            def configure(self, **kwargs) -> None:
+                pass
+
+            def bind(self, seq: str, fn) -> None:
+                state["bindings"][seq] = fn
+
+            def protocol(self, name: str, fn) -> None:
+                state["bindings"][name] = fn
+
+            def focus_force(self) -> None:
+                pass
+
+            def after(self, ms: int, fn):
+                aid = self._next_id
+                self._next_id += 1
+                self._scheduled[aid] = (ms, fn)
+                if ms == 50:
+                    state["after_polls"] += 1
+                return aid
+
+            def after_cancel(self, aid) -> None:
+                state["cancelled_ids"].append(aid)
+                self._scheduled.pop(aid, None)
+
+            def quit(self) -> None:
+                self._quit = True
+
+            def destroy(self) -> None:
+                state["destroyed"] = True
+
+            def mainloop(self) -> None:
+                if on_mainloop is not None:
+                    on_mainloop(self, state)
+                # Drive scheduled after(50, _poll_cancel) callbacks until quit
+                for _ in range(20):
+                    if self._quit or not self._scheduled:
+                        break
+                    aid = next(iter(self._scheduled))
+                    _ms, fn = self._scheduled.pop(aid)
+                    fn()
+
+        class _FakePhotoImage:
+            def __init__(self, img, master=None) -> None:
+                self.img = img
+                self.master = master
+
+        tk_mod.Tk = _FakeRoot  # type: ignore[attr-defined]
+        tk_mod.Canvas = _FakeCanvas  # type: ignore[attr-defined]
+        pil_imagetk.PhotoImage = _FakePhotoImage  # type: ignore[attr-defined]
+        return tk_mod, pil_imagetk, state
+
+    def test_overlay_cancel_event_closes_and_clears_clean_frame(self) -> None:
+        cancel_ev = threading.Event()
+        calls = {"count": 0}
+
+        def drive_mainloop(_root, _state) -> None:
+            calls["count"] += 1
+            cancel_ev.set()
+
+        tk_mod, imagetk_mod, state = self._make_fake_tk_and_imagetk(on_mainloop=drive_mainloop)
+        overlay = ca.CircleTrailOverlay(self.monitor, self.clean_frame, initial_hwnd=42)
+        with mock.patch.dict(sys.modules, {"tkinter": tk_mod, "PIL.ImageTk": imagetk_mod}):
+            res = overlay.run(cancel_event=cancel_ev, timeout_s=30.0)
+
+        self.assertTrue(res["cancelled"])
+        self.assertEqual(res["reason"], "escape")
+        self.assertGreaterEqual(state["after_polls"], 1)
+        self.assertTrue(state["destroyed"])
+        self.assertIsNone(overlay.clean_frame)
+
+    def test_overlay_timeout_closes_and_clears_clean_frame(self) -> None:
+        fake_now = [100.0]
+
+        def drive_mainloop(_root, _state) -> None:
+            fake_now[0] += 31.0
+
+        tk_mod, imagetk_mod, state = self._make_fake_tk_and_imagetk(on_mainloop=drive_mainloop)
+        overlay = ca.CircleTrailOverlay(self.monitor, self.clean_frame, initial_hwnd=42)
+        with (
+            mock.patch.dict(sys.modules, {"tkinter": tk_mod, "PIL.ImageTk": imagetk_mod}),
+            mock.patch.object(ca.time, "monotonic", side_effect=lambda: fake_now[0]),
+        ):
+            res = overlay.run(cancel_event=threading.Event(), timeout_s=30.0)
+
+        self.assertTrue(res["cancelled"])
+        self.assertEqual(res["reason"], "timeout")
+        self.assertGreaterEqual(state["after_polls"], 1)
+        self.assertTrue(state["destroyed"])
+        self.assertIsNone(overlay.clean_frame)
+
+    def test_overlay_preset_cancel_event_skips_tk_and_clears_frame(self) -> None:
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        overlay = ca.CircleTrailOverlay(self.monitor, self.clean_frame, initial_hwnd=99)
+        res = overlay.run(cancel_event=cancel_ev, timeout_s=30.0)
+        self.assertTrue(res["cancelled"])
+        self.assertEqual(res["reason"], "escape")
+        self.assertIsNone(overlay.clean_frame)
+
+
+class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import gideon_win
+
+        cls.gw = gideon_win
+
+    @staticmethod
+    def _make_speech_pcm(duration_s: float = 0.5, sample_rate: int = 16000) -> bytes:
+        import math
+        import struct
+
+        n = int(duration_s * sample_rate)
+        amp = 9000
+        return struct.pack(
+            f"<{n}h",
+            *[int(amp * math.sin(2.0 * math.pi * 440.0 * i / sample_rate)) for i in range(n)],
+        )
+
+    @staticmethod
+    def _make_silent_pcm(duration_s: float = 0.5, sample_rate: int = 16000) -> bytes:
+        return b"\x00\x00" * int(duration_s * sample_rate)
+
+    def test_finalize_circle_spoken_question_waits_transcribes_silence_and_cancel(self) -> None:
+        speech_pcm = self._make_speech_pcm(0.5)
+        silent_pcm = self._make_silent_pcm(0.5)
+
+        # 1. Waits for release_evt, calls end_ptt, transcribes audible speech via stt.transcribe_pcm.
+        release_ev = threading.Event()
+        cancel_ev = threading.Event()
+        order: list[str] = []
+        fake_cap = mock.MagicMock()
+        fake_cap.sample_rate = 16000
+        fake_cap.end_ptt.side_effect = lambda: (order.append("end_ptt") or True)
+        fake_cap.get_utterance.side_effect = lambda timeout_s=0.0: (
+            order.append(f"get_utterance:{timeout_s}") or speech_pcm
+        )
+        fake_stt = mock.MagicMock()
+        fake_stt.transcribe_pcm.side_effect = lambda pcm, sample_rate=16000, channels=1: (
+            order.append(f"transcribe:{len(pcm)}:{sample_rate}:{channels}") or "  Explain this integral  "
+        )
+        timer = threading.Timer(0.05, lambda: (order.append("release") or release_ev.set()))
+        timer.start()
+        try:
+            q = self.gw._finalize_circle_spoken_question(
+                fake_cap, fake_stt, release_ev, cancel_ev, grace_s=1.5
+            )
+        finally:
+            timer.cancel()
+        self.assertEqual(q, "Explain this integral")
+        self.assertEqual(order[0], "release")
+        self.assertIn("end_ptt", order)
+        self.assertIn("get_utterance:0.0", order)
+        self.assertIn(f"transcribe:{len(speech_pcm)}:16000:1", order)
+
+        # 2. Silent PCM returns "" without invoking transcribe_pcm.
+        fake_cap_sil = mock.MagicMock()
+        fake_cap_sil.sample_rate = 16000
+        fake_cap_sil.end_ptt.return_value = True
+        fake_cap_sil.get_utterance.return_value = silent_pcm
+        fake_stt_sil = mock.MagicMock()
+        rel2 = threading.Event()
+        rel2.set()
+        q_sil = self.gw._finalize_circle_spoken_question(
+            fake_cap_sil, fake_stt_sil, rel2, threading.Event(), grace_s=0.5
+        )
+        self.assertEqual(q_sil, "")
+        fake_stt_sil.transcribe_pcm.assert_not_called()
+
+        # 3. Cancel before/during grace calls cancel_ptt and never transcribes.
+        fake_cap_can = mock.MagicMock()
+        fake_cap_can.sample_rate = 16000
+        fake_stt_can = mock.MagicMock()
+        rel3 = threading.Event()
+        can3 = threading.Event()
+
+        def _trigger_cancel() -> None:
+            can3.set()
+            rel3.set()
+
+        t_can = threading.Timer(0.05, _trigger_cancel)
+        t_can.start()
+        try:
+            q_can = self.gw._finalize_circle_spoken_question(
+                fake_cap_can, fake_stt_can, rel3, can3, grace_s=1.5
+            )
+        finally:
+            t_can.cancel()
+        self.assertEqual(q_can, "")
+        fake_cap_can.cancel_ptt.assert_called_once()
+        fake_cap_can.end_ptt.assert_not_called()
+        fake_stt_can.transcribe_pcm.assert_not_called()
+
+    def test_circle_worker_wires_hold_to_speak_cancel_event_and_default_fallback(self) -> None:
+        import asyncio
+
+        speech_pcm = self._make_speech_pcm(0.5)
+        monitor = ca.MonitorRect(left=0, top=0, right=800, bottom=600, index=0, is_primary=True)
+        clean_frame = Image.new("RGB", (800, 600), (20, 20, 20))
+
+        def _run_scenario(mode: str) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmpdir = Path(tmp)
+                stop_file = tmpdir / "stop.flag"
+                log_dir = tmpdir / "logs"
+                runtime_dir = tmpdir / "runtime"
+                log_dir.mkdir()
+                runtime_dir.mkdir()
+
+                daemon = self.gw.GideonWindows(speak_enabled=False, track_pids=False)
+                daemon.voice_mode = "live"
+                daemon.live.preconnect = mock.AsyncMock(return_value=True)
+                daemon.live.abort_audio_now = mock.MagicMock()
+                daemon.live.cancel_voice_turn = mock.AsyncMock()
+                daemon.live.interrupt = mock.AsyncMock()
+                daemon.codex.start = mock.AsyncMock()
+                daemon.close = mock.AsyncMock()
+                daemon.stt.live_streaming_enabled = mock.MagicMock(return_value=False)
+                daemon.stt.create_live_session = mock.MagicMock(return_value=None)
+                daemon.stt.active_backend = mock.MagicMock(return_value="groq")
+                daemon.stt.transcribe_pcm = mock.MagicMock(return_value="What is the slope here?")
+
+                submitted: list[dict] = []
+                submitted_ev = threading.Event()
+
+                def _fake_submit(pts, question="", **kw):
+                    submitted.append({"pts": pts, "question": question, **kw})
+                    submitted_ev.set()
+                    return {"status": "ok", "speech_summary": ""}
+
+                daemon.submit_circle_question = _fake_submit  # type: ignore[method-assign]
+                daemon.cancel_circle_ask = mock.MagicMock(return_value={"status": "cancelled"})  # type: ignore[method-assign]
+
+                fake_cap = mock.MagicMock()
+                fake_cap.sample_rate = 16000
+                fake_cap.block_frames = 1280
+                fake_cap._ptt_active = threading.Event()
+                fake_cap._hot_mic_capturing = False
+                fake_cap._utterance_queue = mock.MagicMock()
+                fake_cap._utterance_queue.empty.return_value = True
+                fake_cap.recording = None
+                utts: list[bytes] = []
+                fake_cap.begin_ptt.side_effect = lambda **_kw: fake_cap._ptt_active.set()
+
+                def _fake_end_ptt() -> bool:
+                    fake_cap._ptt_active.clear()
+                    if mode == "spoken":
+                        utts.append(speech_pcm)
+                        return True
+                    return False
+
+                fake_cap.end_ptt.side_effect = _fake_end_ptt
+                fake_cap.cancel_ptt.side_effect = lambda: (fake_cap._ptt_active.clear(), utts.clear())
+                fake_cap.get_utterance.side_effect = lambda timeout_s=0.0: utts.pop(0) if utts else None
+
+                callbacks: dict = {}
+
+                def _fake_hotkey_listener(_spec, on_press, on_release, **kw):
+                    callbacks["circle_press"] = kw["on_circle_press"]
+                    callbacks["circle_release"] = kw["on_circle_release"]
+                    callbacks["circle_cancel"] = kw["on_circle_cancel"]
+                    return mock.MagicMock()
+
+                overlay_cancel_evs: list = []
+                overlay_started = threading.Event()
+
+                class _FakeOverlay:
+                    def __init__(self, _mon, _frame, initial_hwnd=0) -> None:
+                        self.initial_hwnd = initial_hwnd
+
+                    def run(self, cancel_event=None, timeout_s=30.0) -> dict:
+                        overlay_cancel_evs.append(cancel_event)
+                        overlay_started.set()
+                        if mode == "cancel":
+                            if cancel_event is not None:
+                                cancel_event.wait(timeout=2.0)
+                            return {"cancelled": True, "reason": "escape", "points": []}
+                        return {
+                            "cancelled": False,
+                            "points": [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)],
+                        }
+
+                orig_log_dir = self.gw.LOG_DIR
+                orig_runtime = self.gw.RUNTIME_ROOT
+                orig_pid = self.gw.PID_FILE
+
+                async def _driver() -> None:
+                    try:
+                        for _ in range(100):
+                            if "circle_press" in callbacks:
+                                break
+                            await asyncio.sleep(0.01)
+                        callbacks["circle_press"]()
+                        await asyncio.to_thread(overlay_started.wait, 2.0)
+                        if mode == "cancel":
+                            callbacks["circle_cancel"]("escape")
+                            await asyncio.sleep(0.15)
+                        else:
+                            callbacks["circle_release"](0.4)
+                            await asyncio.to_thread(submitted_ev.wait, 2.0)
+                    finally:
+                        stop_file.write_text("stop", encoding="utf-8")
+
+                async def _runner() -> None:
+                    drv = asyncio.create_task(_driver())
+                    await self.gw.run_daemon(cli_mode=False)
+                    await drv
+
+                from contextlib import ExitStack
+
+                with ExitStack() as stack:
+                    for ctx in (
+                        mock.patch.dict(
+                            "os.environ",
+                            {"GIDEON_STATE_FILE": str(runtime_dir / "state.json")},
+                            clear=False,
+                        ),
+                        mock.patch.object(self.gw, "STOP_SIGNAL_FILE", stop_file),
+                        mock.patch.object(self.gw, "GideonWindows", return_value=daemon),
+                        mock.patch.object(self.gw, "WinAudioCapture", return_value=fake_cap),
+                        mock.patch.object(self.gw, "WinCmdPipeServer", return_value=mock.MagicMock()),
+                        mock.patch.object(self.gw, "WinHotkeyListener", side_effect=_fake_hotkey_listener),
+                        mock.patch.object(self.gw, "AudioDucker", return_value=mock.MagicMock(is_ducked=False)),
+                        mock.patch.object(self.gw, "_launch_hud_if_enabled", return_value=None),
+                        mock.patch.object(self.gw, "_start_tray", return_value=None),
+                        mock.patch.object(self.gw, "_is_headless_test_env", return_value=False),
+                        mock.patch.object(self.gw.lastfm_win, "start_scrobbler", return_value=None),
+                        mock.patch.object(self.gw.music_win, "mpv_has_active_media", return_value=False),
+                        mock.patch.object(self.gw.music_win, "quit_mpv", return_value=None),
+                        mock.patch.object(self.gw.music_win, "load_library", return_value=[]),
+                        mock.patch.object(ca, "enable_per_monitor_dpi_awareness"),
+                        mock.patch.object(ca, "enumerate_monitors", return_value=[monitor]),
+                        mock.patch.object(ca, "monitor_for_point", return_value=monitor),
+                        mock.patch.object(ca, "get_foreground_hwnd", return_value=555),
+                        mock.patch.object(ca, "capture_monitor_image", return_value=clean_frame),
+                        mock.patch.object(ca, "CircleTrailOverlay", _FakeOverlay),
+                    ):
+                        stack.enter_context(ctx)
+                    try:
+                        self.gw.LOG_DIR = log_dir
+                        self.gw.RUNTIME_ROOT = runtime_dir
+                        self.gw.PID_FILE = tmpdir / "runtime.pid.json"
+                        asyncio.run(_runner())
+                    finally:
+                        self.gw.LOG_DIR = orig_log_dir
+                        self.gw.RUNTIME_ROOT = orig_runtime
+                        self.gw.PID_FILE = orig_pid
+
+                return {
+                    "fake_cap": fake_cap,
+                    "fake_stt": daemon.stt,
+                    "submitted": submitted,
+                    "overlay_cancel_evs": overlay_cancel_evs,
+                    "cancel_circle_ask": daemon.cancel_circle_ask,
+                }
+
+        spoken_out = _run_scenario("spoken")
+        spoken_out["fake_cap"].begin_ptt.assert_called_once()
+        spoken_out["fake_cap"].end_ptt.assert_called_once()
+        spoken_out["fake_stt"].transcribe_pcm.assert_called_once()
+        self.assertIsInstance(spoken_out["overlay_cancel_evs"][0], threading.Event)
+        self.assertEqual(len(spoken_out["submitted"]), 1)
+        self.assertEqual(spoken_out["submitted"][0]["question"], "What is the slope here?")
+
+        silent_out = _run_scenario("silent")
+        silent_out["fake_cap"].begin_ptt.assert_called_once()
+        silent_out["fake_stt"].transcribe_pcm.assert_not_called()
+        self.assertEqual(len(silent_out["submitted"]), 1)
+        self.assertEqual(silent_out["submitted"][0]["question"], self.gw.DEFAULT_CIRCLE_QUESTION)
+
+        cancel_out = _run_scenario("cancel")
+        cancel_out["fake_cap"].begin_ptt.assert_called_once()
+        cancel_out["fake_cap"].cancel_ptt.assert_called_once()
+        cancel_out["fake_stt"].transcribe_pcm.assert_not_called()
+        self.assertEqual(cancel_out["submitted"], [])
+        self.assertTrue(cancel_out["overlay_cancel_evs"][0].is_set())
+
+    def test_launch_answer_view_force_and_accurate_answer_displayed(self) -> None:
+        import asyncio
+
+        daemon = self.gw.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon._answer_view_enabled_override = None
+
+        # 1. Headless guard always returns False, even with force=True.
+        with (
+            mock.patch.dict("os.environ", {"GIDEON_ANSWER_VIEW_ENABLED": "1"}, clear=False),
+            mock.patch.object(self.gw.subprocess, "Popen") as mock_popen,
+        ):
+            self.assertFalse(daemon._launch_answer_view_if_enabled(force=True))
+            mock_popen.assert_not_called()
+
+        # 2. Non-headless desktop with GIDEON_ANSWER_VIEW_ENABLED="0":
+        #    force=False skips launch, force=True launches and returns True.
+        fake_proc = mock.MagicMock(pid=4242)
+        fake_proc.poll.return_value = None
+        with (
+            mock.patch.dict("os.environ", {"GIDEON_ANSWER_VIEW_ENABLED": "0"}, clear=False),
+            mock.patch.object(self.gw, "_is_headless_test_env", return_value=False),
+            mock.patch.object(self.gw.subprocess, "Popen", return_value=fake_proc) as mock_popen,
+        ):
+            self.assertFalse(daemon._launch_answer_view_if_enabled(force=False))
+            mock_popen.assert_not_called()
+            self.assertTrue(daemon._launch_answer_view_if_enabled(force=True))
+            mock_popen.assert_called_once()
+            # Already-alive process returns True without spawning again.
+            self.assertTrue(daemon._launch_answer_view_if_enabled(force=True))
+            mock_popen.assert_called_once()
+
+        # 3. _publish_circle_answer passes force=True.
+        with (
+            mock.patch.object(answer_view_win, "write_answer_state"),
+            mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True) as mock_launch,
+        ):
+            self.assertTrue(daemon._publish_circle_answer({"title": "T", "status": "ok"}))
+            mock_launch.assert_called_once_with(force=True)
+
+        # 4. search_files reports answer_written=True, answer_displayed=bool(launched).
+        with tempfile.TemporaryDirectory() as tmp:
+            ans_path = Path(tmp) / "answer_view.json"
+            fake_sf = {"ok": True, "count": 0, "results": [], "files": []}
+            with (
+                mock.patch.object(answer_view_win, "ANSWER_VIEW_STATE_PATH", ans_path),
+                mock.patch.object(self.gw.local_files_win, "find_local_files", return_value=fake_sf),
+                mock.patch.object(self.gw.local_files_win, "list_recent_files", return_value=fake_sf),
+                mock.patch.object(self.gw.win_tools, "everything_search", return_value={"ok": True, "results": []}),
+            ):
+                with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=False):
+                    r_off = asyncio.run(daemon._execute_live_tool("search_files", {"query": "notes.pdf"}))
+                self.assertTrue(r_off["answer_written"])
+                self.assertFalse(r_off["answer_displayed"])
+
+                with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True):
+                    r_on = asyncio.run(daemon._execute_live_tool("search_files", {"query": "notes.pdf"}))
+                self.assertTrue(r_on["answer_written"])
+                self.assertTrue(r_on["answer_displayed"])
+
+                with mock.patch.object(
+                    self.gw.local_files_win,
+                    "read_local_document_text",
+                    return_value={"ok": True, "filename": "notes.pdf", "excerpt": "Hello world.", "reader": "pypdf"},
+                ):
+                    with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=False):
+                        rd_off = asyncio.run(daemon._execute_live_tool("read_local_document", {"query": "notes.pdf"}))
+                    self.assertTrue(rd_off["answer_written"])
+                    self.assertFalse(rd_off["answer_displayed"])
+
+                    with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True):
+                        rd_on = asyncio.run(daemon._execute_live_tool("read_local_document", {"query": "notes.pdf"}))
+                    self.assertTrue(rd_on["answer_written"])
+                    self.assertTrue(rd_on["answer_displayed"])
 
 
 if __name__ == "__main__":

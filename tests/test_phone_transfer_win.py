@@ -537,6 +537,69 @@ class TestMultiFilePhoneTransfer(unittest.TestCase):
                 self.assertEqual(mod["items"][1]["status"], "modified_since_selected")
                 self.assertTrue(mod["items"][1]["needs_confirmation"])
 
+    def test_send_files_array_ordinals_validate_strictly_against_pinned_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            f1 = _write_nonempty(tmp_path / "row1.pdf", b"%PDF-1")
+            f2 = _write_nonempty(tmp_path / "row2.pdf", b"%PDF-2")
+            f3 = _write_nonempty(tmp_path / "row3.pdf", b"%PDF-3")
+
+            ctx = pt.local_files_win.get_session_context()
+            ctx.pin_displayed_file_results([f1, f2, f3], source="search_files", query="pdfs", ts=3000.0, ttl_s=1800.0)
+
+            # Mutate row 2 size/mtime on disk after pinning.
+            f2.write_bytes(b"%PDF-2-REPLACED-ON-DISK")
+            os.utime(f2, (time.time() + 10, time.time() + 10))
+
+            send_paths: list[str] = []
+
+            def fake_nectar(action: str, params=None):
+                if action == "devices.list":
+                    return {
+                        "ok": True,
+                        "result": {"devices": [{"id": "phone1", "name": "Gunny's S23 FE", "kind": "phone", "online": True}]},
+                    }
+                if action == "files.send":
+                    send_paths.extend(params["paths"])
+                    return {"ok": True, "result": {"files": 1, "transfer_id": "tr_arr_1"}}
+                if action == "transfers.list":
+                    return {
+                        "ok": True,
+                        "result": {"transfers": [{"id": "tr_arr_1", "state": "done", "bytes_done": 6, "bytes_total": 6}]},
+                    }
+                raise AssertionError(f"Unexpected action: {action}")
+
+            mgr = pt.PhoneTransferManager(staging_dir=tmp_path / "staging", poll_timeout_s=5.0)
+            with patch.object(win_tools, "nectarlink_do", side_effect=fake_nectar):
+                res = mgr.send_files_to_phone(
+                    ["the first one", "the second one"],
+                    background=False,
+                    ctx=ctx,
+                    now_ts=3010.0,
+                )
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["sent_count"], 1)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertEqual([Path(p).name for p in send_paths], ["row1.pdf"])
+            self.assertEqual(res["items"][0]["status"], "sent")
+            self.assertEqual(res["items"][1]["status"], "modified_since_selected")
+            self.assertTrue(res["items"][1]["needs_confirmation"])
+
+            # Expired pinned list rejects array ordinals before initiating any transfer.
+            with patch.object(win_tools, "nectarlink_do") as m_nectar:
+                exp = mgr.send_files_to_phone(
+                    ["first", "second"],
+                    background=False,
+                    ctx=ctx,
+                    now_ts=5000.0,
+                )
+            self.assertFalse(exp["ok"])
+            self.assertEqual(exp["status"], "list_expired")
+            self.assertTrue(exp["needs_refresh"])
+            m_nectar.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

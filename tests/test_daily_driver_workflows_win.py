@@ -938,7 +938,8 @@ class TestPdfWalkthroughEndToEnd(unittest.TestCase):
                 )
                 self.assertTrue(sf["ok"], msg=sf)
                 self.assertEqual(sf["count"], 4)
-                self.assertTrue(sf["answer_displayed"])
+                self.assertTrue(sf["answer_written"])
+                self.assertFalse(sf["answer_displayed"])
                 self.assertTrue(ans_path.is_file())
                 # Headless guard prevented spawning Tk window even with GIDEON_ANSWER_VIEW_ENABLED=1
                 m_popen_any.assert_not_called()

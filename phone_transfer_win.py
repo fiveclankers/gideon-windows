@@ -261,6 +261,26 @@ def _rank_match_tier(path: Path, query: str) -> int:
     return 0
 
 
+def _snapshot_context_for_ordinals(
+    source_ctx: Optional[local_files_win.SessionObjectContext] = None,
+) -> local_files_win.SessionObjectContext:
+    """Create an isolated snapshot of pinned displayed/session file state for ordinal validation."""
+    src = source_ctx if source_ctx is not None else local_files_win.get_session_context()
+    snap = local_files_win.SessionObjectContext()
+    with src._lock:
+        snap.displayed_file_results = [dict(r) for r in src.displayed_file_results]
+        snap.displayed_list_id = src.displayed_list_id
+        snap.displayed_list_meta = dict(src.displayed_list_meta) if src.displayed_list_meta else None
+        snap.displayed_expires_at = src.displayed_expires_at
+        snap.last_file_results = [dict(r) for r in src.last_file_results]
+        snap.last_file_results_meta = dict(src.last_file_results_meta) if src.last_file_results_meta else None
+        snap.last_selected_file = dict(src.last_selected_file) if src.last_selected_file else None
+        snap.last_opened_file = dict(src.last_opened_file) if src.last_opened_file else None
+        snap.last_sent_file = dict(src.last_sent_file) if src.last_sent_file else None
+        snap.last_pulled_file = dict(src.last_pulled_file) if src.last_pulled_file else None
+    return snap
+
+
 def resolve_file_for_phone(
     query: str = "",
     *,
@@ -997,17 +1017,167 @@ class PhoneTransferManager:
                     "error": msg,
                     "spoken": msg,
                 }
+            snap_ctx = _snapshot_context_for_ordinals(ctx)
             for idx, entry in enumerate(seq, start=1):
                 raw_entry = str(entry).strip()
                 is_path = isinstance(entry, Path) or _looks_like_explicit_path(raw_entry)
-                fname = Path(raw_entry).name if is_path else raw_entry
+                if is_path:
+                    fname = Path(raw_entry).name or raw_entry
+                    targets.append(
+                        {
+                            "index": idx,
+                            "query": raw_entry,
+                            "kind": "path",
+                            "filename": fname,
+                            "path": raw_entry,
+                            "pre_failed": None,
+                        }
+                    )
+                    continue
+
+                if not raw_entry:
+                    targets.append(
+                        {
+                            "index": idx,
+                            "query": "",
+                            "kind": "auto",
+                            "filename": f"row {idx}",
+                            "path": "",
+                            "pre_failed": {
+                                "filename": f"row {idx}",
+                                "path": "",
+                                "status": "invalid",
+                                "error": "Missing file name or selection to send.",
+                            },
+                        }
+                    )
+                    continue
+
+                multi = local_files_win.resolve_file_references_multi(
+                    raw_entry,
+                    ctx=snap_ctx,
+                    strict_unchanged=strict_unchanged,
+                    now_ts=now_ts,
+                )
+                multi_status = str(multi.get("status") or "")
+                if multi_status != "not_a_reference":
+                    list_id = list_id or str(multi.get("list_id") or "")
+                    if multi_status == "list_expired":
+                        err_msg = str(multi.get("error") or "That file list has expired.")
+                        return {
+                            "ok": False,
+                            "status": "list_expired",
+                            "sent_count": 0,
+                            "sending_count": 0,
+                            "failed_count": len(seq),
+                            "total_count": len(seq),
+                            "list_id": list_id,
+                            "items": list(multi.get("items") or []),
+                            "needs_refresh": True,
+                            "error": err_msg,
+                            "spoken": err_msg,
+                        }
+                    multi_items = list(multi.get("items") or [])
+                    if not multi_items:
+                        targets.append(
+                            {
+                                "index": idx,
+                                "query": raw_entry,
+                                "kind": "path",
+                                "filename": raw_entry,
+                                "path": "",
+                                "pre_failed": {
+                                    "filename": raw_entry,
+                                    "path": "",
+                                    "status": multi_status or "not_found",
+                                    "error": str(multi.get("error") or "Could not resolve selected file."),
+                                    "needs_confirmation": bool(multi.get("needs_confirmation")),
+                                },
+                            }
+                        )
+                        continue
+                    for item in multi_items:
+                        item_idx = int(item.get("index") or len(targets) + 1)
+                        if item.get("ok"):
+                            targets.append(
+                                {
+                                    "index": item_idx,
+                                    "query": str(item["path"]),
+                                    "kind": "path",
+                                    "filename": str(item.get("filename") or Path(str(item["path"])).name),
+                                    "path": str(item["path"]),
+                                    "pre_failed": None,
+                                }
+                            )
+                        else:
+                            targets.append(
+                                {
+                                    "index": item_idx,
+                                    "query": str(item.get("path") or ""),
+                                    "kind": "path",
+                                    "filename": str(item.get("filename") or f"row {item_idx}"),
+                                    "path": str(item.get("path") or ""),
+                                    "pre_failed": dict(item),
+                                }
+                            )
+                    continue
+
+                if local_files_win.is_session_reference_query(raw_entry):
+                    ref = local_files_win.resolve_file_reference(
+                        raw_entry,
+                        ctx=snap_ctx,
+                        strict_unchanged=strict_unchanged,
+                        now_ts=now_ts,
+                    )
+                    ref_status = str(ref.get("status") or "")
+                    list_id = list_id or str(ref.get("list_id") or "")
+                    if ref_status == "list_expired":
+                        err_msg = str(ref.get("error") or "That file list has expired.")
+                        return {
+                            "ok": False,
+                            "status": "list_expired",
+                            "sent_count": 0,
+                            "sending_count": 0,
+                            "failed_count": len(seq),
+                            "total_count": len(seq),
+                            "list_id": list_id,
+                            "items": [dict(ref)],
+                            "needs_refresh": True,
+                            "error": err_msg,
+                            "spoken": err_msg,
+                        }
+                    ref_idx = int(ref.get("index") or idx)
+                    if ref.get("ok"):
+                        targets.append(
+                            {
+                                "index": ref_idx,
+                                "query": str(ref["path"]),
+                                "kind": "path",
+                                "filename": str(ref.get("filename") or Path(str(ref["path"])).name),
+                                "path": str(ref["path"]),
+                                "pre_failed": None,
+                            }
+                        )
+                    else:
+                        targets.append(
+                            {
+                                "index": ref_idx,
+                                "query": str(ref.get("path") or ""),
+                                "kind": "path",
+                                "filename": str(ref.get("filename") or raw_entry),
+                                "path": str(ref.get("path") or ""),
+                                "pre_failed": dict(ref),
+                            }
+                        )
+                    continue
+
                 targets.append(
                     {
                         "index": idx,
                         "query": raw_entry,
-                        "kind": "path" if is_path else "auto",
-                        "filename": fname or raw_entry,
-                        "path": raw_entry if is_path else "",
+                        "kind": "auto",
+                        "filename": raw_entry,
+                        "path": "",
                         "pre_failed": None,
                     }
                 )

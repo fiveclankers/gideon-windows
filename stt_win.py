@@ -404,6 +404,13 @@ def build_live_stt_vocabulary(
     return list(terms)
 
 
+_WS_KEY_RE = re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _redact_ws_secret(value: Any) -> str:
+    return _WS_KEY_RE.sub(r"\1***", str(value or ""))
+
+
 async def _open_ws_connection(connector: Optional[Callable[..., Any]], url: str) -> tuple[Any, Any]:
     """Open a WebSocket via injected test connector or ``websockets.connect``."""
     if connector is not None:
@@ -859,7 +866,7 @@ class GeminiTranscribeLiveSession:
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            logger.warning("[STT-Live] Worker error: %s", exc)
+            logger.warning("[STT-Live] Worker error: %s", _redact_ws_secret(exc))
             with self._lock:
                 self._failed = True
                 self._ready = False
@@ -1123,7 +1130,7 @@ class GeminiTranscribeLiveSession:
                     return
                 if self._on_key_failure is not None:
                     try:
-                        self._on_key_failure(active_key, str(exc))
+                        self._on_key_failure(active_key, _redact_ws_secret(exc))
                     except Exception:
                         pass
                 with self._lock:
@@ -1144,7 +1151,7 @@ class GeminiTranscribeLiveSession:
             if "error" in msg:
                 if self._on_key_failure is not None:
                     try:
-                        self._on_key_failure(active_key, str(msg.get("error")))
+                        self._on_key_failure(active_key, _redact_ws_secret(msg.get("error")))
                     except Exception:
                         pass
                 with self._lock:
@@ -1215,10 +1222,10 @@ class GeminiTranscribeLiveSession:
                 raise
             except Exception as exc:
                 last_exc = exc
-                logger.warning("[STT-Live] Connect/setup failed (%s): %s", type(exc).__name__, exc)
+                logger.warning("[STT-Live] Connect/setup failed (%s): %s", type(exc).__name__, _redact_ws_secret(exc))
                 if self._on_key_failure is not None:
                     try:
-                        self._on_key_failure(key, str(exc))
+                        self._on_key_failure(key, _redact_ws_secret(exc))
                     except Exception:
                         pass
 
@@ -1251,10 +1258,10 @@ class GeminiTranscribeLiveSession:
             except Exception as exc:
                 if send_task.done() and not send_task.cancelled() and send_task.exception():
                     self._failure_reason = "send_failed"
-                logger.warning("[STT-Live] Streaming error: %s", exc)
+                logger.warning("[STT-Live] Streaming error: %s", _redact_ws_secret(exc))
                 if self._on_key_failure is not None:
                     try:
-                        self._on_key_failure(active_key, str(exc))
+                        self._on_key_failure(active_key, _redact_ws_secret(exc))
                     except Exception:
                         pass
                 with self._lock:

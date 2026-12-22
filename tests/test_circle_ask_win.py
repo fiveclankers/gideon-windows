@@ -1467,12 +1467,14 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
             mock.patch.object(self.gw, "_is_headless_test_env", return_value=False),
             mock.patch.object(self.gw.subprocess, "Popen", return_value=fake_proc) as mock_popen,
         ):
-            self.assertFalse(daemon._launch_answer_view_if_enabled(force=False))
+            daemon_disabled = self.gw.GideonWindows(speak_enabled=False, track_pids=False)
+            self.assertFalse(daemon_disabled.answer_view_enabled)
+            self.assertFalse(daemon_disabled._launch_answer_view_if_enabled(force=False))
             mock_popen.assert_not_called()
-            self.assertTrue(daemon._launch_answer_view_if_enabled(force=True))
+            self.assertTrue(daemon_disabled._launch_answer_view_if_enabled(force=True))
             mock_popen.assert_called_once()
             # Already-alive process returns True without spawning again.
-            self.assertTrue(daemon._launch_answer_view_if_enabled(force=True))
+            self.assertTrue(daemon_disabled._launch_answer_view_if_enabled(force=True))
             mock_popen.assert_called_once()
 
         # 3. _publish_circle_answer passes force=True.

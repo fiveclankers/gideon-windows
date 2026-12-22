@@ -49,6 +49,7 @@ _COOLDOWN_ESCALATION_S = (62.0, 180.0, 600.0)
 _MODEL_COOLDOWN_S = 90.0
 _MODEL_NOT_FOUND_COOLDOWN_S = 3600.0
 _MODEL_BAD_REQ_COOLDOWN_S = 300.0
+_AUTH_ERROR_COOLDOWN_S = 300.0
 _MAX_COMPACT_CRITERIA_CHARS = 55
 
 
@@ -386,6 +387,22 @@ class GeminiDecisionDispatcher:
                     cooldown = self._record_rate_limit(key, response, model=model)
                     last_error = DecisionAPIError(f"Decision ({model}) HTTP 429")
                     logger.warning("Decision (%s) HTTP 429; key cooling down %.0fs", model, cooldown)
+                    continue
+                if status in {401, 403}:
+                    cooldown = _AUTH_ERROR_COOLDOWN_S
+                    until = time.monotonic() + cooldown
+                    with self._key_lock:
+                        if model is not None:
+                            self._model_key_cooldown_until[(model, key)] = until
+                        if model is None or model == DECISION_MODEL:
+                            self._cooldown_until[key] = until
+                    last_error = DecisionAPIError(f"Decision ({model}) HTTP {status}")
+                    logger.warning(
+                        "Decision (%s) HTTP %s; cooling key %.0fs and rotating",
+                        model,
+                        status,
+                        cooldown,
+                    )
                     continue
                 if isinstance(status, int) and 500 <= status < 600:
                     saw_5xx = True

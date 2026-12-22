@@ -485,5 +485,41 @@ class TestHydrogenEphemeralInlineImages(unittest.TestCase):
         self.assertNotIn("SENSITIVE_CANCEL_BYTES", joined_logs)
 
 
+class TestAgentEnvSanitization(unittest.TestCase):
+    def test_sanitized_agent_env_strips_secrets_and_preserves_basics(self):
+        fake_env = {
+            "PATH": r"C:\Windows\System32",
+            "USERPROFILE": r"C:\Users\cat",
+            "GEMINI_API_KEY": "gem-1",
+            "GEMINI_API_KEYS": "gem-2,gem-3",
+            "GROQ_API_KEY": "groq-1",
+            "FISH_API_KEY": "fish-1",
+            "OPENAI_API_KEY": "openai-1",
+            "GIDEON_LASTFM_API_KEY": "lastfm-1",
+            "GIDEON_LASTFM_USER": "cat",
+            "GIDEON_DICTATION_CLEANUP_API_KEY": "dict-1",
+            "GITHUB_TOKEN": "gh-1",
+            "APP_SECRET_VALUE": "sec-1",
+        }
+        with patch.dict(engines_win.os.environ, fake_env, clear=True):
+            cleaned = engines_win._sanitized_agent_env(extra={"CODEX_HOME": r"C:\codex"})
+        self.assertEqual(cleaned["PATH"], r"C:\Windows\System32")
+        self.assertEqual(cleaned["USERPROFILE"], r"C:\Users\cat")
+        self.assertEqual(cleaned["CODEX_HOME"], r"C:\codex")
+        for secret_key in (
+            "GEMINI_API_KEY",
+            "GEMINI_API_KEYS",
+            "GROQ_API_KEY",
+            "FISH_API_KEY",
+            "OPENAI_API_KEY",
+            "GIDEON_LASTFM_API_KEY",
+            "GIDEON_LASTFM_USER",
+            "GIDEON_DICTATION_CLEANUP_API_KEY",
+            "GITHUB_TOKEN",
+            "APP_SECRET_VALUE",
+        ):
+            self.assertNotIn(secret_key, cleaned)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

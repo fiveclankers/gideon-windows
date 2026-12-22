@@ -113,6 +113,7 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             "launch_app",
             "search_files",
             "open_local_file",
+            "read_local_document",
             "check_notifications",
             "ring_phone",
             "send_file_to_phone",
@@ -2757,6 +2758,54 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             self.assertEqual(len(ran), 2)
 
         asyncio.run(run_ledger())
+
+    def test_execute_tool_batch_rejects_non_dict_args_and_redacts_ws_error(self):
+        async def _run() -> None:
+            called: list[tuple[str, dict[str, Any]]] = []
+
+            async def _executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                called.append((name, args))
+                return {"ok": True}
+
+            eng = le.WinGeminiLiveEngine(_BusSpy(), speak_enabled=False, tool_executor=_executor)
+            sent: list[dict[str, Any]] = []
+
+            async def _fake_send(_ws: Any, payload: dict[str, Any]) -> None:
+                sent.append(payload)
+
+            eng._ws = object()
+            eng._setup_complete = True
+            eng._send_json = _fake_send  # type: ignore[method-assign]
+            disarm = [False]
+            await eng._execute_tool_batch(
+                [{"id": "c1", "name": "trash_local_file", "args": "not-a-dict"}],
+                disarm,
+            )
+            self.assertEqual(called, [])
+            self.assertTrue(sent)
+            fr = sent[-1]["toolResponse"]["functionResponses"][0]
+            self.assertEqual(fr["id"], "c1")
+            self.assertEqual(fr["response"], {"ok": False, "error": "Invalid tool arguments"})
+
+            # Verify WS error log redaction in begin_voice_turn
+            async def _fail_send(_ws: Any, _payload: dict[str, Any]) -> None:
+                raise RuntimeError("wss://example.test/ws?key=SUPER_SECRET_123&alt=json closed")
+
+            eng._send_json = _fail_send  # type: ignore[method-assign]
+            async def _ensure_ok() -> bool:
+                return True
+
+            eng.ensure_connected = _ensure_ok  # type: ignore[method-assign]
+            eng._voice_turn_open = False
+            eng._activity_open = False
+            with self.assertLogs("gideon.win.live", level="WARNING") as cm:
+                ok = await eng.begin_voice_turn()
+            self.assertFalse(ok)
+            joined = "\n".join(cm.output)
+            self.assertNotIn("SUPER_SECRET_123", joined)
+            self.assertIn("key=***", joined)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

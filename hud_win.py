@@ -4006,6 +4006,272 @@ class _GdiPlusRenderer(_DibLayeredBase):
             gp.GdipDeletePen(pen)
             gp.GdipDeleteBrush(fg_brush)
 
+    def _paint_compact_bottom_gdip(
+        self,
+        graphics: ctypes.c_void_p,
+        model: HudRenderModel,
+        width: int,
+        height: int,
+    ) -> None:
+        gp = self.gdiplus
+
+        class RectF(ctypes.Structure):
+            _fields_ = [
+                ("X", ctypes.c_float),
+                ("Y", ctypes.c_float),
+                ("Width", ctypes.c_float),
+                ("Height", ctypes.c_float),
+            ]
+
+        cb_phase = _compact_bottom_phase(model)
+        cb_canon_h = (
+            COMPACT_BOTTOM_LISTEN_H_PX
+            if cb_phase == "listening"
+            else (COMPACT_BOTTOM_PROC_H_PX if cb_phase == "processing" else COMPACT_BOTTOM_ACK_H_PX)
+        )
+        scale = max(0.75, min(2.5, float(height) / float(cb_canon_h + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM)))
+        pill_x = SHADOW_PAD_X * scale
+        pill_y = SHADOW_PAD_TOP * scale
+        pill_w = max(24.0, float(width) - pill_x * 2.0)
+        pill_h = max(16.0, float(height) - pill_y - SHADOW_PAD_BOTTOM * scale)
+        radius = pill_h * 0.5
+        cy = pill_y + radius
+        ar, ag, ab = hex_to_rgb(model.accent_hex)
+
+        # Soft grounded drop shadow
+        if height >= 36:
+            for expand, alpha in ((3.5, 16), (2.0, 30), (1.0, 48)):
+                sp = self._create_round_rect_path(
+                    pill_x - expand,
+                    pill_y + 2.0 * scale - expand * 0.5,
+                    pill_w + expand * 2.0,
+                    pill_h + expand * 2.0,
+                    radius + expand,
+                )
+                sb = ctypes.c_void_p(0)
+                gp.GdipCreateSolidFill(_argb(alpha, 0, 0, 0), ctypes.byref(sb))
+                gp.GdipFillPath(graphics, sb, sp)
+                gp.GdipDeleteBrush(sb)
+                gp.GdipDeletePath(sp)
+
+        # Clean matte obsidian capsule (zero neon blobs)
+        pill_path = self._create_round_rect_path(pill_x, pill_y, pill_w, pill_h, radius)
+        try:
+            bg_brush = ctypes.c_void_p(0)
+            gp.GdipCreateSolidFill(_argb(248, 11, 11, 14), ctypes.byref(bg_brush))
+            gp.GdipFillPath(graphics, bg_brush, pill_path)
+            gp.GdipDeleteBrush(bg_brush)
+
+            # Razor-crisp 1px rim matching _render_compact_bottom_image
+            rim_pen = ctypes.c_void_p(0)
+            gp.GdipCreatePen1(_argb(34, 255, 255, 255), 1.0, 2, ctypes.byref(rim_pen))
+            gp.GdipDrawPath(graphics, rim_pen, pill_path)
+            gp.GdipDeletePen(rim_pen)
+        finally:
+            gp.GdipDeletePath(pill_path)
+
+        # Subtle 1px top interior hairline sheen
+        sheen_x0 = pill_x + radius
+        sheen_x1 = pill_x + pill_w - radius
+        if sheen_x1 > sheen_x0 + 2.0:
+            sheen_path = ctypes.c_void_p(0)
+            gp.GdipCreatePath(0, ctypes.byref(sheen_path))
+            gp.GdipStartPathFigure(sheen_path)
+            gp.GdipAddPathLine(sheen_path, sheen_x0, pill_y + 1.0, sheen_x1, pill_y + 1.0)
+            sheen_pen = ctypes.c_void_p(0)
+            gp.GdipCreatePen1(_argb(24, 255, 255, 255), 1.0, 2, ctypes.byref(sheen_pen))
+            gp.GdipDrawPath(graphics, sheen_pen, sheen_path)
+            gp.GdipDeletePen(sheen_pen)
+            gp.GdipDeletePath(sheen_path)
+
+        def _draw_chip_right(text: str, edge_right: float, rgb: tuple[int, int, int], *, subtle: bool = False) -> float:
+            cr, cg, cb = rgb
+            cw = max(24.0 * scale, len(text) * 5.8 * scale + 11.0 * scale)
+            ch = min(pill_h - 9.0 * scale, 16.0 * scale)
+            bx1 = edge_right
+            bx0 = bx1 - cw
+            by0 = cy - ch * 0.5
+            fill_a = 18 if subtle else 30
+            out_a = 42 if subtle else 86
+            cpath = self._create_round_rect_path(bx0, by0, cw, ch, max(2.0, ch * 0.5))
+            try:
+                cb_brush = ctypes.c_void_p(0)
+                gp.GdipCreateSolidFill(_argb(fill_a, cr, cg, cb), ctypes.byref(cb_brush))
+                gp.GdipFillPath(graphics, cb_brush, cpath)
+                gp.GdipDeleteBrush(cb_brush)
+                cp_pen = ctypes.c_void_p(0)
+                gp.GdipCreatePen1(_argb(out_a, cr, cg, cb), 1.0, 2, ctypes.byref(cp_pen))
+                gp.GdipDrawPath(graphics, cp_pen, cpath)
+                gp.GdipDeletePen(cp_pen)
+            finally:
+                gp.GdipDeletePath(cpath)
+            cfont = ctypes.c_void_p(0)
+            gp.GdipCreateFont(self._font_family, COMPACT_BOTTOM_CHIP_FONT_PX * scale, 1, 2, ctypes.byref(cfont))
+            tbrush = ctypes.c_void_p(0)
+            gp.GdipCreateSolidFill(
+                _argb(240, min(255, cr + 75), min(255, cg + 75), min(255, cb + 75)),
+                ctypes.byref(tbrush),
+            )
+            crect = RectF(bx0, by0, cw, ch)
+            gp.GdipDrawString(graphics, text, len(text), cfont, ctypes.byref(crect), self._str_fmt_center, tbrush)
+            gp.GdipDeleteBrush(tbrush)
+            gp.GdipDeleteFont(cfont)
+            return bx0 - 5.0 * scale
+
+        def _draw_line_icon(pts_pairs: list[tuple[tuple[float, float], tuple[float, float]]], argb_val: int, w_px: float) -> None:
+            ipath = ctypes.c_void_p(0)
+            gp.GdipCreatePath(0, ctypes.byref(ipath))
+            for (x0, y0), (x1, y1) in pts_pairs:
+                gp.GdipStartPathFigure(ipath)
+                gp.GdipAddPathLine(ipath, x0, y0, x1, y1)
+            ipen = ctypes.c_void_p(0)
+            gp.GdipCreatePen1(argb_val, w_px, 2, ctypes.byref(ipen))
+            gp.GdipSetPenStartCap(ipen, 2)
+            gp.GdipSetPenEndCap(ipen, 2)
+            gp.GdipSetPenLineJoin(ipen, 2)
+            gp.GdipDrawPath(graphics, ipen, ipath)
+            gp.GdipDeletePen(ipen)
+            gp.GdipDeletePath(ipath)
+
+        right_cursor = pill_x + pill_w - 10.0 * scale
+
+        if cb_phase == "listening":
+            bars_left = pill_x + 12.0 * scale
+            n_bars = 9
+            bar_w = max(1.8, 2.0 * scale)
+            bar_step = 3.7 * scale
+            max_bar_h = pill_h * 0.56
+            min_bar_h = 2.6 * scale
+            level = max(0.0, min(1.0, float(model.audio_level)))
+            kick = max(0.0, min(1.0, float(model.kick)))
+            ph = float(model.phase)
+            for i in range(n_bars):
+                env = math.sin(math.pi * (i + 0.65) / float(n_bars + 0.3))
+                if level >= 0.01:
+                    ripple = 0.52 + 0.48 * math.sin(ph * 3.4 + i * 0.85)
+                    bar_h = min_bar_h + (max_bar_h - min_bar_h) * min(1.0, env * (level * (0.72 + 0.55 * ripple) + 0.22 * kick))
+                    br = int(round(244 * 0.72 + ar * 0.28))
+                    bg_c = int(round(246 * 0.72 + ag * 0.28))
+                    bb = int(round(252 * 0.72 + ab * 0.28))
+                    ba = 248
+                else:
+                    bar_h = min_bar_h
+                    br, bg_c, bb, ba = 160, 168, 182, 140
+                bx = bars_left + i * bar_step
+                bpath = self._create_round_rect_path(bx, cy - bar_h * 0.5, bar_w, bar_h, bar_w * 0.5)
+                bbrush = ctypes.c_void_p(0)
+                gp.GdipCreateSolidFill(_argb(ba, br, bg_c, bb), ctypes.byref(bbrush))
+                gp.GdipFillPath(graphics, bbrush, bpath)
+                gp.GdipDeleteBrush(bbrush)
+                gp.GdipDeletePath(bpath)
+
+            cursor_x = bars_left + n_bars * bar_step + 7.0 * scale
+            dest_app = (model.destination_app or "").strip()
+            if dest_app:
+                right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184), subtle=True)
+            sub_chip = _compact_bottom_substatus_chip(model)
+            if sub_chip:
+                right_cursor = _draw_chip_right(sub_chip, right_cursor, (234, 179, 8), subtle=False)
+
+            glyph_mode = "locked" if (model.listen_locked or model.dictation_mode == "locked" or model.glyph_kind == "lock") else "mic"
+            self._draw_dictation_glyph_gdip(graphics, cursor_x + 5.0 * scale, cy, 0.68 * scale, glyph_mode)
+            cursor_x += 14.0 * scale
+            lbl_text = model.primary_text or ("Recording · Locked" if glyph_mode == "locked" else "Recording")
+            lbl_font_px = COMPACT_BOTTOM_LISTEN_FONT_PX * scale
+            lbl_color = _argb(246, 246, 248, 252)
+            fmt = self._str_fmt_left
+        elif cb_phase == "processing":
+            lbl_text = model.primary_text or "Processing"
+            if _compact_bottom_cloud_chip(model):
+                if "· cloud" in lbl_text.lower():
+                    lbl_text = re.sub(r"\s*·\s*cloud\b", "", lbl_text, flags=re.IGNORECASE).strip() or "Cleaning up"
+                right_cursor = _draw_chip_right("CLOUD", right_cursor, (125, 211, 252), subtle=False)
+
+            cursor_x = pill_x + 11.0 * scale
+            is_cleanup = (model.glyph_kind == "spark") or ("cleaning up" in (model.primary_text or "").lower())
+            if is_cleanup:
+                pulse = 0.78 + 0.22 * math.sin(float(model.phase) * 3.8)
+                sr = 4.6 * scale * pulse
+                sx = cursor_x + 5.0 * scale
+                _draw_line_icon(
+                    [((sx, cy - sr), (sx, cy + sr)), ((sx - sr, cy), (sx + sr, cy))],
+                    _argb(250, 224, 212, 255),
+                    max(1.2, 1.5 * scale),
+                )
+                cursor_x += 14.0 * scale
+            else:
+                for i in range(3):
+                    wave = 0.5 + 0.5 * math.sin(float(model.phase) * 4.4 - i * 1.15)
+                    dr = (1.4 + 0.75 * wave) * scale
+                    da = int(round(95 + 155 * wave))
+                    dx = cursor_x + 2.5 * scale + i * 5.0 * scale
+                    dbrush = ctypes.c_void_p(0)
+                    gp.GdipCreateSolidFill(_argb(da, 232, 236, 244), ctypes.byref(dbrush))
+                    gp.GdipFillEllipse(graphics, dbrush, dx - dr, cy - dr, dr * 2.0, dr * 2.0)
+                    gp.GdipDeleteBrush(dbrush)
+                cursor_x += 18.0 * scale
+            lbl_font_px = COMPACT_BOTTOM_PROC_FONT_PX * scale
+            lbl_color = _argb(242, 232, 236, 242)
+            fmt = self._str_fmt_left
+        else:
+            lbl_text = model.primary_text or "Done"
+            p_low = lbl_text.lower()
+            dest_app = (model.destination_app or "").strip() if p_low.startswith("pasted") else ""
+            if dest_app:
+                right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184), subtle=True)
+            icon_slot = 14.5 * scale
+            left_edge = pill_x + 10.0 * scale
+            lbl_est_w = len(lbl_text) * 6.2 * scale
+            avail_span = max(16.0, right_cursor - left_edge)
+            cursor_x = left_edge + max(0.0, (avail_span - (icon_slot + lbl_est_w)) * 0.5)
+            ix = cursor_x + 4.5 * scale
+            iw = max(1.4, 1.8 * scale)
+            if p_low.startswith("pasted"):
+                _draw_line_icon(
+                    [((ix - 3.6 * scale, cy + 0.2 * scale), (ix - 0.8 * scale, cy + 3.0 * scale)), ((ix - 0.8 * scale, cy + 3.0 * scale), (ix + 4.2 * scale, cy - 2.8 * scale))],
+                    _argb(255, 52, 211, 153),
+                    iw,
+                )
+            elif p_low.startswith("copied"):
+                _draw_line_icon(
+                    [((ix - 3.6 * scale, cy + 0.2 * scale), (ix - 0.8 * scale, cy + 3.0 * scale)), ((ix - 0.8 * scale, cy + 3.0 * scale), (ix + 4.2 * scale, cy - 2.8 * scale))],
+                    _argb(255, 56, 189, 248),
+                    iw,
+                )
+            elif p_low.startswith("audio saved"):
+                _draw_line_icon(
+                    [((ix, cy - 3.6 * scale), (ix, cy + 1.0 * scale)), ((ix, cy + 2.8 * scale), (ix, cy + 3.4 * scale))],
+                    _argb(255, 251, 191, 36),
+                    iw,
+                )
+            elif p_low in ("needs attention", "audio failed", "copy failed", "mic stalled") or model.state == "error" or model.motion_kind == "error":
+                _draw_line_icon(
+                    [((ix, cy - 3.6 * scale), (ix, cy + 1.0 * scale)), ((ix, cy + 2.8 * scale), (ix, cy + 3.4 * scale))],
+                    _argb(255, 251, 113, 133),
+                    iw,
+                )
+            else:
+                _draw_line_icon(
+                    [((ix - 3.6 * scale, cy + 0.2 * scale), (ix - 0.8 * scale, cy + 3.0 * scale)), ((ix - 0.8 * scale, cy + 3.0 * scale), (ix + 4.2 * scale, cy - 2.8 * scale))],
+                    _argb(255, 226, 232, 240),
+                    iw,
+                )
+            cursor_x += icon_slot
+            lbl_font_px = COMPACT_BOTTOM_ACK_FONT_PX * scale
+            lbl_color = _argb(248, 246, 248, 252)
+            fmt = self._str_fmt_left
+
+        avail_w = max(16.0, right_cursor - cursor_x)
+        if lbl_text:
+            lfont = ctypes.c_void_p(0)
+            gp.GdipCreateFont(self._font_family, lbl_font_px, 1, 2, ctypes.byref(lfont))
+            tbrush = ctypes.c_void_p(0)
+            gp.GdipCreateSolidFill(lbl_color, ctypes.byref(tbrush))
+            lrect = RectF(cursor_x, pill_y, avail_w, pill_h)
+            gp.GdipDrawString(graphics, lbl_text, len(lbl_text), lfont, ctypes.byref(lrect), fmt, tbrush)
+            gp.GdipDeleteBrush(tbrush)
+            gp.GdipDeleteFont(lfont)
+
     def paint_to_dib(self, model: HudRenderModel, width: int, height: int, *, morphing: bool = False) -> None:
         self._ensure_dib(width, height)
         gp = self.gdiplus
@@ -4018,19 +4284,10 @@ class _GdiPlusRenderer(_DibLayeredBase):
             gp.GdipGraphicsClear(graphics, 0x00000000)
 
             if _is_compact_bottom(model):
-                cb_phase = _compact_bottom_phase(model)
-                cb_canon_h = (
-                    COMPACT_BOTTOM_LISTEN_H_PX
-                    if cb_phase == "listening"
-                    else (COMPACT_BOTTOM_PROC_H_PX if cb_phase == "processing" else COMPACT_BOTTOM_ACK_H_PX)
-                )
-                scale = max(0.75, min(2.5, float(height) / float(cb_canon_h + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM)))
-                pill_x = SHADOW_PAD_X * scale
-                pill_y = SHADOW_PAD_TOP * scale
-                pill_w = max(24.0, float(width) - pill_x * 2.0)
-                pill_h = max(16.0, float(height) - pill_y - SHADOW_PAD_BOTTOM * scale)
-            else:
-                pill_x, pill_y, pill_w, pill_h, scale = _pill_box_for_canvas(width, height)
+                self._paint_compact_bottom_gdip(graphics, model, width, height)
+                return
+
+            pill_x, pill_y, pill_w, pill_h, scale = _pill_box_for_canvas(width, height)
             radius = pill_h * 0.5
             ar, ag, ab = hex_to_rgb(model.accent_hex)
             is_dictation = _is_dictation_model(model)

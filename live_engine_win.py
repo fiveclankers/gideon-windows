@@ -5,11 +5,12 @@ machine (``BidiGenerateContent``) while keeping GIDEON's classic STT -> Router -
 Codex/Hydrogen -> Fish TTS pipeline completely intact as a switchable mode.
 
 Key protocol invariants:
-- Default voice ``Kore`` (switchable among ``Kore``, ``Zephyr``, ``Fenrir``,
-  ``Charon``, ``Puck`` via ``GIDEON_LIVE_VOICE`` or ``set_voice()``).
+- Default voice ``Jori`` (switchable among ``Jori``, ``Zephyr``, ``Kore``,
+  ``Aoede``, ``Leda``, ``Puck``, ``Charon``, ``Fenrir``, ``Orus``, ``Sulafat``
+  via ``GIDEON_LIVE_VOICE`` or ``set_voice()``).
 - NEVER emit ``thinkingConfig`` (``thinkingLevel`` or ``thinkingBudget``),
   ``enableAffectiveDialog``, or built-in ``googleSearch`` in Live setup.
-- Temperature ``1.4``, ``topP: 0.95``, anti-corporate GIDEON persona, and a
+- Temperature ``1.05``, ``topP: 0.95``, anti-corporate GIDEON persona, and a
   2-turn cheeky banter few-shot seed sent once per fresh session.
 - Dedicated API key pool slicing ``keys[2:]`` when 3+ keys exist so Keys #1-#2
   remain reserved for REST Hydrogen and ``web_search``.
@@ -2794,7 +2795,7 @@ class WinGeminiLiveEngine:
             self._activity_open = True
             self.last_used_ts = time.monotonic()
         except Exception as exc:
-            logger.warning("begin_voice_turn send failed: %s", f"{type(exc).__name__}: {exc}")
+            logger.warning("begin_voice_turn send failed: %s", self._format_ws_error(exc, ws=self._ws))
             await self._close_ws_cleanly(clear_resumption=False)
             self._voice_turn_open = False
             self._activity_open = False
@@ -2830,7 +2831,7 @@ class WinGeminiLiveEngine:
             return True
         except Exception as exc:
             self._pcm_send_failed = True
-            logger.warning("push_pcm_chunk send failed: %s", f"{type(exc).__name__}: {exc}")
+            logger.warning("push_pcm_chunk send failed: %s", self._format_ws_error(exc, ws=self._ws))
             return False
 
     def cancel_silent_voice_turn(self, *, expected_epoch: Optional[int] = None) -> bool:
@@ -2956,7 +2957,7 @@ class WinGeminiLiveEngine:
                     first_audio_s=None,
                     disarm_hot_mic=False,
                     turn_epoch=finished_epoch,
-                    error=f"activityEnd send failed: {type(exc).__name__}: {exc}",
+                    error=f"activityEnd send failed: {self._format_ws_error(exc, ws=self._ws)}",
                 )
             self._activity_open = False
         self._phase = "RESPONDING"
@@ -3085,7 +3086,7 @@ class WinGeminiLiveEngine:
                     first_audio_s=None,
                     disarm_hot_mic=False,
                     turn_epoch=failed_epoch,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=self._format_ws_error(exc, ws=self._ws),
                 )
 
             summary = await self._collect_turn_response(timeout_s=timeout_s)
@@ -3130,7 +3131,31 @@ class WinGeminiLiveEngine:
                 return
             call_id = str(call.get("id") or "")
             name = str(call.get("name") or "")
-            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            raw_args = call.get("args")
+            if raw_args is None:
+                args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                err_res = {"ok": False, "error": "Invalid tool arguments"}
+                self._turn_tool_calls.append(
+                    {
+                        "id": call_id,
+                        "name": name,
+                        "args": {},
+                        "result": dict(err_res),
+                        "_spoken_directly": False,
+                    }
+                )
+                func_resp = {
+                    "id": call_id,
+                    "name": name,
+                    "response": err_res,
+                }
+                if name in NON_BLOCKING_TOOLS:
+                    func_resp["scheduling"] = "WHEN_IDLE"
+                responses.append(func_resp)
+                continue
             op_id = call_id or f"live-{self._active_turn_epoch or 0}-{name}"
             tool_act = activity_for_live_tool(name, args, phase="running", operation_id=op_id).to_dict()
             self._bus_set(

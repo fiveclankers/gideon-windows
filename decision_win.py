@@ -45,8 +45,14 @@ _WIN_COMPACT_CRITERIA: Dict[str, str] = {
 class WinDecisionRouter(GeminiDecisionDispatcher):
     """Decision 2 router for Windows Gideon with compact criteria."""
 
-    def __init__(self, schema_path: Path | str = WIN_SCHEMA_PATH, timeout_s: float = 2.5) -> None:
-        os.environ.setdefault("GIDEON_TIER1_ROUTER", "decision")
+    def __init__(self, schema_path: Path | str = WIN_SCHEMA_PATH, timeout_s: Optional[float] = None) -> None:
+        if timeout_s is None:
+            raw_timeout = os.environ.get("GIDEON_DECISION_TIMEOUT_S", "").strip()
+            try:
+                parsed = float(raw_timeout) if raw_timeout else 2.5
+                timeout_s = parsed if parsed > 0 else 2.5
+            except ValueError:
+                timeout_s = 2.5
         super().__init__(schema_path=schema_path, timeout_s=timeout_s, compact_criteria=True)
         self.criteria = {
             k: _WIN_COMPACT_CRITERIA.get(k, v)

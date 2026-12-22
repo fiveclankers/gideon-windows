@@ -777,6 +777,24 @@ def _tts_queue_sentence(tts: Any, text: str, gen: Optional[int] = None) -> None:
     tts.queue_sentence(text)
 
 
+_SENSITIVE_ENV_RE = re.compile(
+    r"(?:_API_KEY|_TOKEN|_SECRET|^GIDEON_LASTFM_)",
+    re.IGNORECASE,
+)
+
+
+def _sanitized_agent_env(*, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` stripped of API keys, tokens, and secrets."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not _SENSITIVE_ENV_RE.search(k)
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
 class WinCodexEngine:
     """Lazy-started, disposable Codex app-server engine for Windows Gideon."""
 
@@ -867,8 +885,9 @@ class WinCodexEngine:
             sync_win_agents_md(self.workspace_dir)
             ws_str = str(self.workspace_dir.resolve())
             home_dir = ensure_win_codex_home(cwd=ws_str, model=self.model, effort=self.effort)
-            env = dict(os.environ)
-            env["CODEX_HOME"] = str(home_dir)
+            env = _sanitized_agent_env(extra={"CODEX_HOME": str(home_dir)})
+            sandbox_mode = os.environ.get("GIDEON_CODEX_SANDBOX", "").strip() or "workspace-write"
+            approval_policy = os.environ.get("GIDEON_CODEX_APPROVAL_POLICY", "").strip() or "on-request"
             argv = [resolve_codex_bin(), "app-server", "--listen", "stdio://"]
             transport = _JsonRpcStdioTransport(
                 argv, cwd=ws_str, env=env,
@@ -876,24 +895,28 @@ class WinCodexEngine:
                 on_disconnect=self._on_disconnect,
             )
             self._transport = transport
-            await transport.start()
-            await transport.request("initialize", {"clientInfo": {"name": "gideon-win", "version": "0.1.0"}, "capabilities": None}, timeout=20.0)
-            resp = await transport.request(
-                "thread/start",
-                {
-                    "model": self.model,
-                    "cwd": ws_str,
-                    "ephemeral": True,
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
-                    "developerInstructions": self.preamble,
-                },
-                timeout=20.0,
-            )
-            thread_id = ((resp or {}).get("thread") or {}).get("id")
-            if not thread_id:
-                raise RuntimeError(f"Codex thread/start returned unexpected payload: {resp!r}")
-            self._thread_id = str(thread_id)
+            try:
+                await transport.start()
+                await transport.request("initialize", {"clientInfo": {"name": "gideon-win", "version": "0.1.0"}, "capabilities": None}, timeout=20.0)
+                resp = await transport.request(
+                    "thread/start",
+                    {
+                        "model": self.model,
+                        "cwd": ws_str,
+                        "ephemeral": True,
+                        "approvalPolicy": approval_policy,
+                        "sandbox": sandbox_mode,
+                        "developerInstructions": self.preamble,
+                    },
+                    timeout=20.0,
+                )
+                thread_id = ((resp or {}).get("thread") or {}).get("id")
+                if not thread_id:
+                    raise RuntimeError(f"Codex thread/start returned unexpected payload: {resp!r}")
+                self._thread_id = str(thread_id)
+            except BaseException:
+                await self.shutdown()
+                raise
             self.last_used_ts = time.monotonic()
             logger.info("WinCodexEngine started (model=%s, pid=%s, thread=%s)", self.model, self.pid, self._thread_id)
             if self._on_proc_change:
@@ -1301,12 +1324,14 @@ class WinAgyEngine:
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--disable-slash-commands",
-            "--dangerously-skip-permissions",
         ]
+        if os.environ.get("GIDEON_AGY_SKIP_PERMISSIONS", "").strip().lower() in {"1", "true", "yes", "on"}:
+            argv.append("--dangerously-skip-permissions")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         self.proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(ROOT),
+            env=_sanitized_agent_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

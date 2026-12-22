@@ -24,7 +24,8 @@ import uuid
 import webbrowser
 
 LOCAL_APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-ANSWER_VIEW_STATE_PATH = LOCAL_APP_DATA / "gideon-win" / "answer_view.json"
+DEFAULT_ANSWER_VIEW_STATE_PATH = LOCAL_APP_DATA / "gideon-win" / "answer_view.json"
+ANSWER_VIEW_STATE_PATH = DEFAULT_ANSWER_VIEW_STATE_PATH
 DEFAULT_CMD_PIPE = r"\\.\pipe\gideon-cmd"
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -155,7 +156,7 @@ class AnswerDocument:
     expires_at: float = 0.0
 
     def __post_init__(self) -> None:
-        if not self.answer_id:
+        if not self.answer_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.answer_id):
             self.answer_id = f"ans_{uuid.uuid4().hex[:10]}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -386,13 +387,25 @@ def parse_answer_payload(raw: str | bytes | dict[str, Any] | AnswerDocument) -> 
 # Atomic State Persistence
 # ---------------------------------------------------------------------------
 
+def resolve_answer_state_path(path: Optional[Path] = None) -> Path:
+    """Resolve Answer View JSON path, honoring ``GIDEON_ANSWER_VIEW_PATH`` at call time."""
+    if path is not None:
+        return Path(path)
+    if Path(ANSWER_VIEW_STATE_PATH) != DEFAULT_ANSWER_VIEW_STATE_PATH:
+        return Path(ANSWER_VIEW_STATE_PATH)
+    env_val = os.environ.get("GIDEON_ANSWER_VIEW_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    return Path(ANSWER_VIEW_STATE_PATH)
+
+
 def write_answer_state(
     doc_or_payload: AnswerDocument | dict[str, Any] | str,
     *,
     path: Optional[Path] = None,
 ) -> Path:
     """Atomically persist an Answer View document to JSON (``tmp`` + ``os.replace``)."""
-    target = Path(path) if path is not None else ANSWER_VIEW_STATE_PATH
+    target = resolve_answer_state_path(path)
     doc = parse_answer_payload(doc_or_payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(doc.to_dict(), ensure_ascii=False, indent=2)
@@ -409,7 +422,14 @@ def write_answer_state(
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_name, target)
+        for attempt in range(4):
+            try:
+                os.replace(tmp_name, target)
+                break
+            except PermissionError:
+                if attempt >= 3:
+                    raise
+                time.sleep(0.015)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -421,7 +441,7 @@ def write_answer_state(
 
 def read_answer_state(*, path: Optional[Path] = None) -> Optional[AnswerDocument]:
     """Read the persisted Answer View document; return ``None`` if absent or empty."""
-    target = Path(path) if path is not None else ANSWER_VIEW_STATE_PATH
+    target = resolve_answer_state_path(path)
     if not target.is_file():
         return None
     try:
@@ -435,7 +455,7 @@ def read_answer_state(*, path: Optional[Path] = None) -> Optional[AnswerDocument
 
 def clear_answer_state(*, path: Optional[Path] = None) -> None:
     """Remove the persisted Answer View state file if present."""
-    target = Path(path) if path is not None else ANSWER_VIEW_STATE_PATH
+    target = resolve_answer_state_path(path)
     try:
         target.unlink(missing_ok=True)
     except OSError:
@@ -1008,10 +1028,17 @@ def _has_active_circle_attachment(doc: AnswerDocument) -> bool:
     """Return True when ``doc`` carries an active, non-expired circle attachment."""
     if str(doc.status or "").strip().lower() == "crop_expired":
         return False
+    now = time.time()
+    doc_exp = _safe_float(doc.expires_at, default=0.0)
+    if doc_exp > 0.0 and now > doc_exp:
+        return False
     att = doc.attachment
     if not isinstance(att, dict) or not att:
         return False
     if att.get("active") is False or att.get("expired") is True:
+        return False
+    att_exp = _safe_float(att.get("expires_at"), default=0.0)
+    if att_exp > 0.0 and now > att_exp:
         return False
     return True
 
@@ -1187,7 +1214,7 @@ class AnswerViewApp:
         self,
         doc: Optional[AnswerDocument] = None,
         *,
-        state_path: Path = ANSWER_VIEW_STATE_PATH,
+        state_path: Optional[Path] = None,
         poll_state_ms: int = 400,
         on_submit_followup: Optional[Callable[[str], None]] = None,
         on_stop: Optional[Callable[[], None]] = None,
@@ -1198,7 +1225,7 @@ class AnswerViewApp:
 
         self._tk = tk
         self._ttk = ttk
-        self.state_path = Path(state_path)
+        self.state_path = resolve_answer_state_path(state_path)
         self.poll_state_ms = max(0, int(poll_state_ms))
         self.on_submit_followup = on_submit_followup
         self.on_stop = on_stop

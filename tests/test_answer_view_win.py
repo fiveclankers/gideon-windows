@@ -273,6 +273,39 @@ class TestAnswerStatePersistence(unittest.TestCase):
             self.assertFalse(state_path.exists())
             self.assertIsNone(av.read_answer_state(path=state_path))
 
+    def test_resolve_answer_state_path_and_crop_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            override = Path(tmp) / "custom_answer_view.json"
+            with mock.patch.dict(av.os.environ, {"GIDEON_ANSWER_VIEW_PATH": str(override)}):
+                self.assertEqual(av.resolve_answer_state_path(), override)
+                av.write_answer_state(av.AnswerDocument(title="Env Path"))
+                self.assertTrue(override.is_file())
+                loaded = av.read_answer_state()
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded.title, "Env Path")
+                av.clear_answer_state()
+                self.assertFalse(override.exists())
+
+        now = av.time.time()
+        fresh = av.AnswerDocument(
+            title="Fresh",
+            expires_at=now + 60.0,
+            attachment={"label": "1 cropped region"},
+        )
+        expired_doc = av.AnswerDocument(
+            title="ExpiredDoc",
+            expires_at=now - 5.0,
+            attachment={"label": "1 cropped region"},
+        )
+        expired_att = av.AnswerDocument(
+            title="ExpiredAtt",
+            expires_at=0.0,
+            attachment={"label": "1 cropped region", "expires_at": now - 5.0},
+        )
+        self.assertTrue(av._has_active_circle_attachment(fresh))
+        self.assertFalse(av._has_active_circle_attachment(expired_doc))
+        self.assertFalse(av._has_active_circle_attachment(expired_att))
+
 
 class TestMathAndHtmlRendering(unittest.TestCase):
     def test_unicode_and_mathml_formatting(self) -> None:

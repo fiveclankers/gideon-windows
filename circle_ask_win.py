@@ -1093,7 +1093,7 @@ def run_overlay_subprocess(
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
             "text": True,
         }
         if os.name == "nt":

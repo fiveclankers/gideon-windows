@@ -94,6 +94,30 @@ class TestGeminiDecisionDispatcher(unittest.TestCase):
         headers = [call.kwargs["headers"]["x-goog-api-key"] for call in client.post.call_args_list]
         self.assertEqual(headers, ["key-a", "key-b"])
 
+    def test_401_and_403_cool_bad_key_and_rotate_to_healthy_key(self):
+        for bad_status in (401, 403):
+            with self.subTest(status=bad_status):
+                client = MagicMock()
+                client.post.side_effect = [
+                    _response({}, status_code=bad_status),
+                    _response(_choice_answer()),
+                ]
+                dispatcher = GeminiDecisionDispatcher(api_keys=["bad-key", "good-key"], client=client)
+                intent, _confidence, _probs = dispatcher.predict("pause")
+                self.assertEqual(intent, "music_control")
+                headers = [call.kwargs["headers"]["x-goog-api-key"] for call in client.post.call_args_list]
+                self.assertEqual(headers, ["bad-key", "good-key"])
+                self.assertGreater(dispatcher._cooldown_until.get("bad-key", 0.0), time.monotonic())
+                self.assertNotIn("good-key", dispatcher._cooldown_until)
+
+    def test_win_decision_router_honors_timeout_env_without_mutating_tier1_env(self):
+        import decision_win
+
+        with patch.dict(os.environ, {"GIDEON_DECISION_TIMEOUT_S": "4.25"}, clear=True):
+            router = decision_win.WinDecisionRouter()
+            self.assertAlmostEqual(router.timeout_s, 4.25)
+            self.assertNotIn("GIDEON_TIER1_ROUTER", os.environ)
+
     def test_all_keys_429_falls_back_to_conversation(self):
         client = MagicMock()
         client.post.return_value = _response({}, status_code=429)

@@ -1270,18 +1270,20 @@ class TestPersonaAndConversationBackendToggle(unittest.TestCase):
                     daemon.hydrogen.send_prompt.assert_awaited_once()
                     daemon.codex.send_prompt.assert_not_awaited()
 
-                    # 2b. web_search -> Hydrogen with use_search=True
+                    # 2b. web_search -> Codex directly (Gemini google_search grounding is 429'd unless explicitly opted in)
                     daemon.hydrogen.send_prompt.reset_mock()
+                    daemon.codex.send_prompt.reset_mock()
                     daemon.decision.classify = MagicMock(return_value=("web_search", 0.99, {}))
                     r_web = asyncio.run(daemon.handle_utterance("Latest Tokyo weather"))
-                    self.assertEqual(r_web["engine"], "hydrogen")
-                    self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs.get("use_search"))
-                    daemon.codex.send_prompt.assert_not_awaited()
+                    self.assertEqual(r_web["engine"], "codex")
+                    daemon.codex.send_prompt.assert_awaited_once()
+                    daemon.hydrogen.send_prompt.assert_not_awaited()
 
                     # 2c. screen_context -> Hydrogen with inline screenshot image_paths
                     shot_file = Path(tmpdir) / "shot.png"
                     shot_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
                     daemon.hydrogen.send_prompt.reset_mock()
+                    daemon.codex.send_prompt.reset_mock()
                     daemon.decision.classify = MagicMock(return_value=("screen_context", 0.99, {}))
                     with patch.object(win_tools, "take_screenshot", return_value={"ok": True, "path": str(shot_file)}):
                         r_scr = asyncio.run(daemon.handle_utterance("What is on my screen?"))

@@ -941,7 +941,10 @@ class TestPdfWalkthroughEndToEnd(unittest.TestCase):
                 self.assertTrue(sf["answer_written"])
                 self.assertFalse(sf["answer_displayed"])
                 self.assertTrue(ans_path.is_file())
-                # Headless guard prevented spawning Tk window even with GIDEON_ANSWER_VIEW_ENABLED=1
+                self.assertTrue(daemon.bus.answer_active)
+                self.assertEqual(daemon.bus.answer_domain, "pc_files")
+                self.assertGreater(daemon.bus.answer_revision, 0)
+                # Headless guard prevented spawning any UI subprocess even with GIDEON_ANSWER_VIEW_ENABLED=1
                 m_popen_any.assert_not_called()
 
                 expected_names = [
@@ -959,6 +962,8 @@ class TestPdfWalkthroughEndToEnd(unittest.TestCase):
                 self.assertEqual([it.name for it in persisted.items], expected_names)
                 self.assertEqual(persisted.speech_summary, sf["speech_summary"])
                 self.assertEqual(persisted.list_id, sf["list_id"])
+                self.assertEqual(persisted.domain, "pc_files")
+                self.assertGreater(persisted.revision, 0)
 
                 # 2. Brand-new 5th PDF lands right after step 1 -> "Open the second one" stays pinned!
                 f5 = _write_nonempty(dl / "Brand New Download 5.pdf", b"%PDF-5" * 100)
@@ -1005,6 +1010,13 @@ class TestPdfWalkthroughEndToEnd(unittest.TestCase):
                     )
                 self.assertTrue(rd_ok["ok"], msg=rd_ok)
                 self.assertIn("sparse attention kernels", rd_ok["speech_summary"])
+                self.assertTrue(daemon.bus.answer_active)
+                self.assertEqual(daemon.bus.answer_domain, "pc_files")
+                rd_persisted = answer_view_win.read_answer_state(path=ans_path)
+                self.assertIsNotNone(rd_persisted)
+                self.assertEqual(rd_persisted.domain, "pc_files")
+                self.assertGreater(rd_persisted.revision, persisted.revision)
+                m_popen_any.assert_not_called()
 
                 # 5. Mutate row 2 size/mtime on disk -> refuses to silently open replaced file!
                 files["f2"].write_bytes(b"%PDF-REPLACED-CONTENT-" * 200)

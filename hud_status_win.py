@@ -530,7 +530,7 @@ def resolve_activity_status(
             return HudResolvedStatus("Copied", DOMAIN_ACCENTS["dictation"], "clipboard", "silence", 5)
         if activity.action == "recording" and activity.domain == "dictation":
             glyph = "lock" if activity.locked else "mic"
-            label = "Recording · Locked" if activity.locked else "Recording"
+            label = "Recording"
             return HudResolvedStatus(label, DOMAIN_ACCENTS["dictation"], glyph, "dictation", 5)
         glyph = "lock" if activity.locked else "mic"
         return HudResolvedStatus("", DOMAIN_ACCENTS["dictation"], glyph, "dictation", 5)

@@ -188,15 +188,17 @@ class TestLiveToolExecutorAndAsyncRelay(unittest.TestCase):
     def test_web_search_and_capture_screen_and_desktop_tools(self) -> None:
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
 
-        # 1. web_search delegates to Hydrogen REST with use_search=True
-        daemon.hydrogen.send_prompt = AsyncMock(return_value="Sunny and 22C in Tokyo.")
+        # 1. web_search delegates directly to Codex (built-in live web_search), skipping Gemini 429s
+        daemon.codex.send_prompt = AsyncMock(return_value="Sunny and 22C in Tokyo.")
+        daemon.hydrogen.send_prompt = AsyncMock(return_value="Should not be called.")
         ws_res = asyncio.run(daemon._execute_live_tool("web_search", {"query": "Tokyo weather"}))
         self.assertTrue(ws_res["ok"])
+        self.assertEqual(ws_res["source"], "codex_web_search")
         self.assertEqual(ws_res["answer"], "Sunny and 22C in Tokyo.")
-        daemon.hydrogen.send_prompt.assert_awaited_once()
-        self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs["use_search"])
-        self.assertFalse(daemon.hydrogen.send_prompt.await_args.kwargs["speak"])
-        self.assertTrue(daemon.hydrogen.send_prompt.await_args.kwargs["stateless"])
+        daemon.codex.send_prompt.assert_awaited_once()
+        self.assertFalse(daemon.codex.send_prompt.await_args.kwargs["speak"])
+        self.assertIn("Tokyo weather", daemon.codex.send_prompt.await_args.args[0])
+        daemon.hydrogen.send_prompt.assert_not_awaited()
 
         # 2. capture_screen returns _image_png_bytes + active_window and cleans temp PNG
         #    ONLY when user's current utterance explicitly requests screen inspection

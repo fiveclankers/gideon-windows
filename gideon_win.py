@@ -618,6 +618,9 @@ class WinSignalBus:
         self.elapsed_s: Optional[float] = None
         self.background_job_provider: Optional[Callable[[], Optional[dict[str, Any]]]] = None
         self.codex_activity_observer: Optional[Callable[[str, Optional[dict[str, Any]]], None]] = None
+        self.answer_revision: int = 0
+        self.answer_active: bool = False
+        self.answer_domain: str = ""
         self.hot_mic_until = 0.0
         self.state_changed_cb: Optional[Any] = None
         self._broadcast = broadcast
@@ -655,6 +658,27 @@ class WinSignalBus:
             self._emit_broadcast()
         return norm
 
+    def publish_answer_ready(self, *, domain: str = "", revision: Optional[int] = None) -> int:
+        with self._state_lock:
+            if revision is not None and int(revision) > self.answer_revision:
+                self.answer_revision = int(revision)
+            else:
+                self.answer_revision += 1
+            self.answer_active = True
+            self.answer_domain = str(domain or "")
+            rev = self.answer_revision
+        if self._broadcast:
+            self._emit_broadcast()
+        return rev
+
+    def dismiss_answer(self) -> bool:
+        with self._state_lock:
+            was_active = bool(self.answer_active)
+            self.answer_active = False
+        if self._broadcast:
+            self._emit_broadcast()
+        return was_active
+
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
             snap: dict[str, Any] = {
@@ -681,6 +705,10 @@ class WinSignalBus:
                 snap["elapsed_s"] = float(self.background_job.get("elapsed_s") or 0.0)
                 if self.background_job.get("job_id"):
                     snap["job_id"] = str(self.background_job["job_id"])
+            if self.answer_revision > 0 or self.answer_active:
+                snap["answer_revision"] = int(self.answer_revision)
+                snap["answer_active"] = bool(self.answer_active)
+                snap["answer_domain"] = str(self.answer_domain or "")
             return snap
 
     def _write_state_file_sync(self, json_line: str) -> None:
@@ -1215,6 +1243,52 @@ class WinCmdPipeServer:
         if cmd == "circle_dismiss":
             res = self.daemon.dismiss_circle_ask()
             return {"ok": True, "status": str(res.get("status") or "dismissed"), "result": res}
+        if cmd == "answer_dismiss":
+            res = self.daemon.dismiss_answer()
+            return {"ok": True, "status": str(res.get("status") or "dismissed"), "result": res}
+        if cmd == "answer_followup":
+            question = str(req.get("question") or req.get("text") or "").strip()
+            if not question:
+                return {"ok": False, "error": "Empty question"}
+            circle_ctrl = getattr(self.daemon, "circle_ask", None)
+            active_crop = (
+                circle_ctrl.get_active_crop()
+                if circle_ctrl is not None and callable(getattr(circle_ctrl, "get_active_crop", None))
+                else None
+            )
+            if active_crop is not None:
+                res = self.daemon.ask_circle_followup(question, loop=self.loop)
+                status = str(res.get("status") or "")
+                ok = status in {"ok", "fallback_text"}
+                out_af: dict[str, Any] = {
+                    "ok": ok,
+                    "route": "circle",
+                    "status": status,
+                    "reply": str(res.get("speech_summary") or res.get("short_answer") or ""),
+                    "result": res,
+                }
+                if not ok:
+                    out_af["error"] = str(res.get("short_answer") or status or "circle_followup_failed")
+                return out_af
+            req_speak = bool(req.get("speak", False))
+            req_source = str(req.get("source") or "answer_followup").strip() or "answer_followup"
+            timeout_s = max(1.0, float(req.get("timeout_s") or 120.0))
+            fut = asyncio.run_coroutine_threadsafe(
+                self.daemon.handle_utterance(question, source=req_source, speak=req_speak),
+                self.loop,
+            )
+            res = fut.result(timeout=timeout_s)
+            out_utt: dict[str, Any] = {
+                "ok": not bool(res.get("error")),
+                "route": "utterance",
+                "reply": str(res.get("reply") or ""),
+                "intent": str(res.get("intent") or ""),
+                "engine": str(res.get("engine") or self.daemon.bus.active_engine or ""),
+                "result": res,
+            }
+            if res.get("error"):
+                out_utt["error"] = str(res["error"])
+            return out_utt
 
         if "text" in req:
             text = str(req.get("text") or "").strip()
@@ -1991,6 +2065,8 @@ class WinHotkeyListener:
         on_circle_press: Any = None,
         on_circle_release: Any = None,
         on_circle_cancel: Any = None,
+        should_dismiss_answer: Any = None,
+        on_answer_dismiss: Any = None,
         double_tap_window_s: float = _PTT_DOUBLE_TAP_WINDOW_S,
         dictation_double_tap_window_s: float = _DICTATION_DOUBLE_TAP_WINDOW_S,
     ) -> None:
@@ -2009,6 +2085,8 @@ class WinHotkeyListener:
         self.on_circle_press = on_circle_press
         self.on_circle_release = on_circle_release
         self.on_circle_cancel = on_circle_cancel
+        self.should_dismiss_answer = should_dismiss_answer
+        self.on_answer_dismiss = on_answer_dismiss
         self._circle_spec: str = ""
         self._circle_enabled: bool = False
         self._circle_disabled_reason: str = ""
@@ -2297,6 +2375,23 @@ class WinHotkeyListener:
                     else:
                         self._enqueue_event("release", 0.0)
                 return _finish_down(True)
+            if (
+                is_down
+                and not self._active
+                and not self._dictation_active
+                and self.on_answer_dismiss is not None
+                and self.should_dismiss_answer is not None
+            ):
+                should_dismiss = False
+                try:
+                    should_dismiss = bool(self.should_dismiss_answer())
+                except Exception:
+                    should_dismiss = False
+                if should_dismiss:
+                    self._swallowed_esc_down = True
+                    self._log_async(logging.INFO, "[AnswerView] Retracted expanded answer via Esc")
+                    self._enqueue_event("answer_dismiss", "escape")
+                    return _finish_down(True)
             if is_up and (self._swallowed_esc_down or swallowed_on_down is True):
                 self._swallowed_esc_down = False
                 return _finish_up(True)
@@ -2618,6 +2713,8 @@ class WinHotkeyListener:
                     self.on_circle_release(payload)
                 elif kind == "circle_cancel" and self.on_circle_cancel:
                     self.on_circle_cancel(payload)
+                elif kind == "answer_dismiss" and self.on_answer_dismiss:
+                    self.on_answer_dismiss(payload)
                 elif kind == "media" and self.on_media_key:
                     self.on_media_key(payload)
             except Exception:
@@ -4180,13 +4277,15 @@ def _build_gideon_handoff_prompt(
     r_clean = str(reason or "").strip()
     if is_followup:
         persona = (
-            "You are Gideon continuing an active follow-up conversation. "
+            "You are Gideon continuing an active follow-up conversation — separate from Jori (the real-time Live voice companion). "
+            "Never refer to yourself as Jori, and treat turns labeled 'jori' in shared memory as Jori's prior speech, not yours. "
             "Answer directly with a clear, concrete, technically accurate spoken explanation (no markdown). "
             "Never repeat introductions on follow-ups."
         )
     else:
         persona = (
-            "You are Gideon joining an ongoing conversation. Read what the user already asked, "
+            "You are Gideon joining an ongoing conversation — separate from Jori (the real-time Live voice companion). "
+            "Never refer to yourself as Jori. Read what the user already asked, "
             "where Jori fell short, and pick up directly with a clear, concrete, technically accurate "
             "spoken explanation (no markdown). A brief dry acknowledgment of the handoff "
             "(e.g. 'Gideon here...') is welcome when earned; never repeat introductions on follow-ups."
@@ -4577,8 +4676,7 @@ class GideonWindows:
 
     @property
     def answer_view_open(self) -> bool:
-        proc = getattr(self, "_answer_view_proc", None)
-        return bool(proc is not None and proc.poll() is None)
+        return bool(self.bus.answer_active and self.hud_alive)
 
     def _effective_answer_view_enabled(self) -> bool:
         if self.gaming_mode.active:
@@ -4589,6 +4687,7 @@ class GideonWindows:
         return bool(self.answer_view_enabled)
 
     def _terminate_optional_ui(self) -> None:
+        self.bus.dismiss_answer()
         hud_proc = getattr(self, "_hud_proc", None)
         if hud_proc is not None:
             try:
@@ -5709,19 +5808,41 @@ class GideonWindows:
             query = str(payload.get("query") or "").strip()
             if not query:
                 return {"ok": False, "error": "Missing search query"}
-            hydrogen_err: Optional[str] = None
+            search_backend = os.environ.get("GIDEON_WEB_SEARCH_BACKEND", "codex").strip().lower()
+            primary_err: Optional[str] = None
+            if search_backend == "gemini":
+                try:
+                    answer = await self.hydrogen.send_prompt(
+                        f"Search the web and answer concisely in 1-2 spoken sentences: {query}",
+                        speak=False,
+                        use_search=True,
+                        stateless=True,
+                    )
+                    if answer and answer.strip():
+                        return {"ok": True, "query": query, "source": "gemini_search", "answer": answer.strip()}
+                except Exception as exc:
+                    primary_err = str(exc)
+                    logger.warning("[Live] web_search Gemini grounding failed (%s); falling back to Codex", primary_err)
+
+            # Primary path: delegate web search straight to Codex (built-in live web_search),
+            # avoiding Gemini google_search 429 storms.
             try:
-                answer = await self.hydrogen.send_prompt(
-                    f"Search the web and answer concisely in 1-2 spoken sentences: {query}",
-                    speak=False,
-                    use_search=True,
-                    stateless=True,
+                codex_prompt = (
+                    "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
+                    f"(plain text, no markdown or bullet lists): {query}"
                 )
-                if answer and answer.strip():
-                    return {"ok": True, "query": query, "source": "gemini_search", "answer": answer}
+                codex_answer = await self.codex.send_prompt(codex_prompt, speak=False)
+                if codex_answer and codex_answer.strip():
+                    return {
+                        "ok": True,
+                        "query": query,
+                        "source": "codex_web_search",
+                        "answer": codex_answer.strip(),
+                    }
+                primary_err = primary_err or "Codex web search returned empty answer"
             except Exception as exc:
-                hydrogen_err = str(exc)
-                logger.warning("[Live] web_search Gemini grounding failed (%s); trying direct web fallback", hydrogen_err)
+                primary_err = str(exc)
+                logger.warning("[Live] web_search Codex failed (%s); trying direct web fallback", primary_err)
 
             def _direct_ddg_search(q: str) -> dict[str, Any]:
                 import html as _html
@@ -5753,7 +5874,7 @@ class GideonWindows:
                         title = " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", titles[idx])).split()).strip()
                     items.append(f"{title}: {clean_snip}" if title else clean_snip)
                 if not items:
-                    return {"ok": False, "query": q, "error": hydrogen_err or "No web search results found"}
+                    return {"ok": False, "query": q, "error": primary_err or "No web search results found"}
                 return {
                     "ok": True,
                     "query": q,
@@ -5765,7 +5886,7 @@ class GideonWindows:
             try:
                 return await asyncio.to_thread(_direct_ddg_search, query)
             except Exception as fb_exc:
-                err_msg = f"{hydrogen_err}; fallback failed: {fb_exc}" if hydrogen_err else str(fb_exc)
+                err_msg = f"{primary_err}; fallback failed: {fb_exc}" if primary_err else str(fb_exc)
                 return {"ok": False, "query": query, "error": err_msg}
 
         if tool_name == "capture_screen":
@@ -5947,12 +6068,24 @@ class GideonWindows:
                 speech_sum = str(answer_payload["speech_summary"] or "")
                 try:
                     if matched_items:
-                        answer_displayed = bool(self._launch_answer_view_if_enabled())
-                    if not answer_displayed and "I've put them on screen." in speech_sum:
-                        speech_sum = speech_sum.replace(" I've put them on screen.", "").replace("I've put them on screen.", "").strip()
-                        answer_payload = {**answer_payload, "speech_summary": speech_sum}
-                    _write_answer_state_safe(answer_payload)
-                    answer_written = True
+                        if (
+                            (_is_headless_test_env() or not self._effective_answer_view_enabled())
+                            and "I've put them on screen." in speech_sum
+                        ):
+                            speech_sum = speech_sum.replace(" I've put them on screen.", "").replace("I've put them on screen.", "").strip()
+                            answer_payload = {**answer_payload, "speech_summary": speech_sum}
+                        answer_written, answer_displayed = self._present_answer_in_hud(
+                            answer_payload,
+                            domain="pc_files",
+                            force=False,
+                        )
+                        if not answer_displayed and "I've put them on screen." in speech_sum:
+                            speech_sum = speech_sum.replace(" I've put them on screen.", "").replace("I've put them on screen.", "").strip()
+                            answer_payload = {**answer_payload, "speech_summary": speech_sum}
+                            _write_answer_state_safe(answer_payload)
+                    else:
+                        _write_answer_state_safe(answer_payload)
+                        answer_written = True
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist search_files state: %s", exc)
                 res_sf = {
@@ -6057,6 +6190,7 @@ class GideonWindows:
                         "speech_summary": spoken,
                         "list_id": str(res_rd.get("list_id") or ""),
                         "provider": "local_files",
+                        "domain": "pc_files",
                         "status": "ok",
                     }
                 else:
@@ -6072,14 +6206,17 @@ class GideonWindows:
                         "speech_summary": spoken,
                         "list_id": str(res_rd.get("list_id") or ""),
                         "provider": "local_files",
+                        "domain": "pc_files",
                         "status": str(res_rd.get("status") or "error"),
                     }
                 answer_written = False
                 answer_displayed = False
                 try:
-                    _write_answer_state_safe(answer_doc)
-                    answer_written = True
-                    answer_displayed = bool(self._launch_answer_view_if_enabled())
+                    answer_written, answer_displayed = self._present_answer_in_hud(
+                        answer_doc,
+                        domain="pc_files",
+                        force=False,
+                    )
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist read_local_document state: %s", exc)
                 res_rd = {
@@ -7427,35 +7564,51 @@ class GideonWindows:
             self.tts.queue_sentence(clean)
 
     def _launch_answer_view_if_enabled(self, *, force: bool = False) -> bool:
+        """Ensure the native top HUD pill is running to display the persisted answer (never spawns Tk answer_view_win.py)."""
         if _is_headless_test_env():
             return False
         if not force and not self._effective_answer_view_enabled():
             return False
-        existing = getattr(self, "_answer_view_proc", None)
-        if existing is not None and existing.poll() is None:
+        if self.hud_alive:
             return True
-        script = ROOT / "answer_view_win.py"
-        if not script.is_file():
+        if self.gaming_mode.active and not force:
             return False
-        pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
-        py = ROOT / ".venv" / "Scripts" / "python.exe"
-        exe = str(pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable)))
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        try:
-            proc = subprocess.Popen(
-                [exe, str(script)],
-                cwd=str(ROOT),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-            self._answer_view_proc = proc
-            logger.info("[AnswerView] Launched answer_view_win.py (pid=%s)", proc.pid)
+        relaunch = getattr(self, "_hud_relaunch_fn", None)
+        if callable(relaunch):
+            try:
+                proc = relaunch()
+                if proc is not None and proc.poll() is None:
+                    return True
+            except Exception as exc:
+                logger.warning("[AnswerView] Could not relaunch native HUD: %s", exc)
+            return False
+        proc = _launch_hud_if_enabled(cli_mode=False, hud_style=self.bus.hud_style or None)
+        if proc is not None and proc.poll() is None:
+            self._hud_proc = proc
+            self._hud_pid = getattr(proc, "pid", None)
             return True
-        except Exception as exc:
-            logger.warning("[AnswerView] Could not launch answer_view_win.py: %s", exc)
-            return False
+        return False
+
+    def _present_answer_in_hud(
+        self,
+        payload: dict[str, Any],
+        *,
+        domain: str = "",
+        force: bool = False,
+        writer: Optional[Callable[..., Any]] = None,
+    ) -> tuple[bool, bool]:
+        """Persist answer payload atomically first, publish revision on the bus, then ensure native HUD is alive."""
+        eff_domain = str(domain or payload.get("domain") or "").strip()
+        enriched = dict(payload)
+        if eff_domain and not enriched.get("domain"):
+            enriched["domain"] = eff_domain
+        _write_answer_state_safe(enriched, writer=writer)
+        answer_written = True
+        should_publish = bool(force or self._effective_answer_view_enabled())
+        if should_publish:
+            self.bus.publish_answer_ready(domain=eff_domain)
+        answer_displayed = bool(self._launch_answer_view_if_enabled(force=force)) if should_publish else False
+        return answer_written, answer_displayed
 
     def _ensure_circle_vision_engine(self) -> WinGeminiAPIEngine:
         """Return a dedicated Gemini vision engine isolated from main self.hydrogen."""
@@ -7512,6 +7665,7 @@ class GideonWindows:
         """Persist a Circle-and-Ask result to Answer View state with attachment disclosure."""
         try:
             payload = dict(result)
+            payload["domain"] = str(payload.get("domain") or "screen")
             att = payload.get("attachment")
             if isinstance(att, dict):
                 att_copy = dict(att)
@@ -7520,9 +7674,12 @@ class GideonWindows:
                 if label and provider and provider.lower() not in label.lower():
                     att_copy["label"] = f"{label} · {provider}"
                 payload["attachment"] = att_copy
-            _write_answer_state_safe(payload)
-            self._launch_answer_view_if_enabled(force=True)
-            return True
+            answer_written, _answer_displayed = self._present_answer_in_hud(
+                payload,
+                domain="screen",
+                force=True,
+            )
+            return answer_written
         except Exception as exc:
             logger.warning("[CircleAsk] Failed to publish Answer View state: %s", exc)
             return False
@@ -7585,8 +7742,22 @@ class GideonWindows:
         """Cancel any armed gesture or in-flight Circle-and-Ask vision request."""
         return self.circle_ask.cancel()
 
+    def dismiss_answer(self) -> dict[str, Any]:
+        """Retract any expanded native HUD answer and release any active Circle crop."""
+        was_active = self.bus.dismiss_answer()
+        circle_dismissed = False
+        if self.circle_ask.get_active_crop() is not None:
+            self.circle_ask.dismiss()
+            circle_dismissed = True
+        return {
+            "status": "dismissed",
+            "was_active": bool(was_active),
+            "circle_dismissed": bool(circle_dismissed),
+        }
+
     def dismiss_circle_ask(self) -> dict[str, Any]:
-        """Cancel active Circle-and-Ask work and immediately release in-memory crop bytes."""
+        """Cancel active Circle-and-Ask work, release in-memory crop bytes, and retract the HUD answer."""
+        self.bus.dismiss_answer()
         return self.circle_ask.dismiss()
 
     def _finish_turn_bus(
@@ -8979,7 +9150,8 @@ class GideonWindows:
 
             if intent == "web_search":
                 ctx["use_search"] = True
-                if self._use_hydrogen_conversation():
+                search_backend = os.environ.get("GIDEON_WEB_SEARCH_BACKEND", "codex").strip().lower()
+                if search_backend == "gemini" and self._use_hydrogen_conversation():
                     actual_engine, reply = await self._dispatch_to_hydrogen(
                         raw,
                         allow_hot_mic=True,
@@ -8998,7 +9170,7 @@ class GideonWindows:
                     allow_hot_mic=True,
                     agentic=False,
                     speak=effective_speak,
-                    allow_hydrogen_fallback=True,
+                    allow_hydrogen_fallback=False,
                     use_search=True,
                 )
                 res = _apply_codex_ctx(
@@ -9229,8 +9401,8 @@ class GideonWindows:
 # ---------------------------------------------------------------------------
 
 _TRAY_HUD_STYLES: tuple[tuple[str, str], ...] = (
-    ("plasma", "Plasma Pill"),
-    ("compact_bottom", "Compact Bottom Pill"),
+    ("plasma", "Top Pill"),
+    ("compact_bottom", "Top Pill + Bottom Dictation"),
 )
 
 _TRAY_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
@@ -9589,10 +9761,19 @@ def _create_tray_controller(
                 summary = _health_runner()
                 payload = summary.get("answer_payload") if isinstance(summary, dict) else None
                 if payload:
-                    _write_answer_state_safe(payload, writer=_answer_writer)
-                    launch_fn = getattr(daemon, "_launch_answer_view_if_enabled", None)
-                    if callable(launch_fn):
-                        launch_fn(force=True)
+                    present_fn = getattr(daemon, "_present_answer_in_hud", None)
+                    if callable(present_fn):
+                        present_fn(payload, domain="reasoning", force=True, writer=_answer_writer)
+                    else:
+                        enriched = dict(payload)
+                        enriched.setdefault("domain", "reasoning")
+                        _write_answer_state_safe(enriched, writer=_answer_writer)
+                        bus = getattr(daemon, "bus", None)
+                        if bus is not None and callable(getattr(bus, "publish_answer_ready", None)):
+                            bus.publish_answer_ready(domain="reasoning")
+                        launch_fn = getattr(daemon, "_launch_answer_view_if_enabled", None)
+                        if callable(launch_fn):
+                            launch_fn(force=True)
                 logger.info(
                     "[Tray] Quick health check completed: %s",
                     summary.get("short_summary") if isinstance(summary, dict) else "done",
@@ -11674,6 +11855,18 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         daemon.cancel_circle_ask()
         logger.debug("[CircleAsk] Cancelled via hotkey (%s)", reason)
 
+    def _should_dismiss_answer() -> bool:
+        if not getattr(daemon.bus, "answer_active", False):
+            return False
+        if capture._ptt_active.is_set() or dictation_turn_active_ref[0]:
+            return False
+        if ptt_locked_ref[0] or dictation_locked_ref[0]:
+            return False
+        return True
+
+    def on_answer_dismiss(_reason: str = "escape") -> None:
+        daemon.dismiss_answer()
+
     hotkey_spec = os.environ.get("GIDEON_PTT_HOTKEY", "alt+space")
     circle_hotkey_spec = circle_ask_win.get_configured_circle_hotkey()
     hotkeys = WinHotkeyListener(
@@ -11692,6 +11885,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         on_circle_press=on_circle_press,
         on_circle_release=on_circle_release,
         on_circle_cancel=on_circle_cancel,
+        should_dismiss_answer=_should_dismiss_answer,
+        on_answer_dismiss=on_answer_dismiss,
     )
     hotkeys.start()
     tray = _start_tray(loop, daemon, capture, stop_event)

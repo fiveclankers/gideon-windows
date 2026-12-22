@@ -1531,10 +1531,10 @@ class TestDictationLatencyAndTailTimeoutFixes(unittest.TestCase):
         """Healthy capture keeps Recording · Locked + elapsed M:SS + purple through retries; post-stop shows Ns without %."""
         screen = (0, 0, 1920, 1080)
         for stream_h, exp_badge in (
-            ("healthy", "LIVE STT"),
-            ("Live stalled", "RECONNECTING"),
-            ("Retrying", "RECONNECTING"),
-            ("Local audio", "RECORDING LOCALLY"),
+            ("healthy", "1:12"),
+            ("Live stalled", "Reconnecting · 1:12"),
+            ("Retrying", "Reconnecting · 1:12"),
+            ("Local audio", "Recording locally · 1:12"),
         ):
             ctrl = hud_win.HudStateController(
                 dynamic_island_active=True,
@@ -1558,7 +1558,7 @@ class TestDictationLatencyAndTailTimeoutFixes(unittest.TestCase):
             })
             m = ctrl.step()
             self.assertEqual(m.accent_hex, "#9B72CF")
-            self.assertEqual(m.primary_text, "Recording · Locked · 1:12")
+            self.assertEqual(m.primary_text, "Recording")
             self.assertEqual(m.secondary_text, exp_badge)
             self.assertEqual(m.dictation_mode, "locked")
             self.assertNotIn("%", m.primary_text)

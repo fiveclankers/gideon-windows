@@ -649,7 +649,7 @@ class MenuModelTests(unittest.TestCase):
 
         # HUD style radio check.
         hud_labels = [c["label"] for c in by_id["hud_style"]["children"]]
-        self.assertEqual(hud_labels, ["Plasma Pill", "Compact Bottom Pill"])
+        self.assertEqual(hud_labels, ["Top Pill", "Top Pill + Bottom Dictation"])
         self.assertEqual([c["value"] for c in by_id["hud_style"]["children"] if c["checked"]], ["compact_bottom_pill"])
 
         # Dictation cleanup radio check.
@@ -801,7 +801,7 @@ class DaemonTrayWiringTests(unittest.TestCase):
 
         # Verify radio submenus contain expected options.
         hud_labels = [it.label() for it in ctrl["callbacks"]["hud_style_items"]]
-        self.assertEqual(hud_labels, ["Plasma Pill", "Compact Bottom Pill"])
+        self.assertEqual(hud_labels, ["Top Pill", "Top Pill + Bottom Dictation"])
         cleanup_labels = [it.label() for it in ctrl["callbacks"]["cleanup_items"]]
         self.assertEqual(cleanup_labels, ["Off", "Local", "Cloud", "Auto"])
         voice_labels = [it.label() for it in ctrl["callbacks"]["voice_items"]]
@@ -895,8 +895,8 @@ class DaemonTrayWiringTests(unittest.TestCase):
             icon_builder_fn=lambda **_kw: Image.new("RGBA", (64, 64), (0, 0, 0, 255)),
         )
 
-        compact_item = next(it for it in ctrl["callbacks"]["hud_style_items"] if it.label() == "Compact Bottom Pill")
-        plasma_item = next(it for it in ctrl["callbacks"]["hud_style_items"] if it.label() == "Plasma Pill")
+        compact_item = next(it for it in ctrl["callbacks"]["hud_style_items"] if it.label() == "Top Pill + Bottom Dictation")
+        plasma_item = next(it for it in ctrl["callbacks"]["hud_style_items"] if it.label() == "Top Pill")
         self.assertTrue(plasma_item.is_checked())
         compact_item.action()
         self.assertEqual(daemon.bus.hud_style, "compact_bottom")

@@ -208,7 +208,7 @@ class TestHudStatusRegistry(unittest.TestCase):
             )
             self.assertEqual(res.precedence, 5)
             self.assertEqual(res.accent_hex, "#9B72CF")
-            self.assertEqual(res.primary_label, "Recording · Locked")
+            self.assertEqual(res.primary_label, "Recording")
             self.assertEqual(res.glyph_kind, "lock")
 
         # Even if a caller passes retrying health on an active recording, non-fatal retry stays purple
@@ -324,7 +324,7 @@ class TestHudStatusRegistry(unittest.TestCase):
 
         # Existing lifecycle labels stay intact
         for act, expected in (
-            (hs.HudActivity(domain="dictation", action="recording", locked=True), "Recording · Locked"),
+            (hs.HudActivity(domain="dictation", action="recording", locked=True), "Recording"),
             (hs.HudActivity(domain="dictation", action="pasted"), "Pasted"),
             (hs.HudActivity(domain="dictation", action="copied"), "Copied"),
             (hs.HudActivity(domain="error", action="needs_attention", phase="error", health="error"), "Needs attention"),

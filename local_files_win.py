@@ -3045,6 +3045,7 @@ def build_file_list_answer_payload(
         "attachment": None,
         "list_id": str(file_result.get("list_id") or ""),
         "provider": "local_files",
+        "domain": "pc_files",
         "status": "ok" if count > 0 else "empty",
         "created_ts": time.time(),
         "expires_at": float(file_result.get("expires_at") or 0.0),

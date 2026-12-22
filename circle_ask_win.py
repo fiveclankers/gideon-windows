@@ -1399,6 +1399,7 @@ def parse_circle_ask_response(
             "speech_summary": speech_summary,
             "attachment": attachment,
             "provider": resolved_provider,
+            "domain": "screen",
             "status": "ok",
         }
 
@@ -1415,6 +1416,7 @@ def parse_circle_ask_response(
         "speech_summary": speech_summary,
         "attachment": attachment,
         "provider": resolved_provider,
+        "domain": "screen",
         "status": "fallback_text",
     }
 
@@ -1531,6 +1533,7 @@ class CircleAskController:
                 "speech_summary": "No vision backend is configured.",
                 "attachment": crop.attachment_dict(provider_override=self.provider_destination),
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": "error",
             }
 
@@ -1548,6 +1551,7 @@ class CircleAskController:
                     "speech_summary": "Cancelled.",
                     "attachment": crop.attachment_dict(provider_override=self.provider_destination),
                     "provider": self.provider_destination,
+                    "domain": "screen",
                     "status": "cancelled",
                 }
             raw_text = self._vision_fn(prompt, crop.png_bytes, event)
@@ -1561,6 +1565,7 @@ class CircleAskController:
                     "speech_summary": "Cancelled.",
                     "attachment": crop.attachment_dict(provider_override=self.provider_destination),
                     "provider": self.provider_destination,
+                    "domain": "screen",
                     "status": "cancelled",
                 }
             return parse_circle_ask_response(
@@ -1580,6 +1585,7 @@ class CircleAskController:
                     "speech_summary": "Cancelled.",
                     "attachment": crop.attachment_dict(provider_override=self.provider_destination),
                     "provider": self.provider_destination,
+                    "domain": "screen",
                     "status": "cancelled",
                 }
             return {
@@ -1591,6 +1597,7 @@ class CircleAskController:
                 "speech_summary": "The vision request failed.",
                 "attachment": crop.attachment_dict(provider_override=self.provider_destination),
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": "error",
             }
         finally:
@@ -1628,6 +1635,7 @@ class CircleAskController:
                 "speech_summary": "Cancelled.",
                 "attachment": None,
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": "cancelled",
             }
 
@@ -1642,6 +1650,7 @@ class CircleAskController:
                 "speech_summary": "No target monitor selected.",
                 "attachment": None,
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": "empty_selection",
             }
 
@@ -1658,6 +1667,7 @@ class CircleAskController:
                     "speech_summary": "Cancelled because the active window changed.",
                     "attachment": None,
                     "provider": self.provider_destination,
+                    "domain": "screen",
                     "status": "target_changed",
                 }
 
@@ -1677,6 +1687,7 @@ class CircleAskController:
                 "speech_summary": "Selection was empty. Hold and circle a larger area.",
                 "attachment": None,
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": box_status,
             }
 
@@ -1702,6 +1713,7 @@ class CircleAskController:
                 "speech_summary": "Could not capture the selected region.",
                 "attachment": None,
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": cap_status,
             }
 
@@ -1736,6 +1748,7 @@ class CircleAskController:
                 "speech_summary": "That selection is no longer active. Please circle a new region.",
                 "attachment": None,
                 "provider": self.provider_destination,
+                "domain": "screen",
                 "status": "crop_expired",
             }
 

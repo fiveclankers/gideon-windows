@@ -201,6 +201,8 @@ class TestAnswerSchemaAndFallback(unittest.TestCase):
             "attachment": {"kind": "Cropped selection", "provider": "Gemini"},
             "list_id": "list_1_abc123",
             "provider": "local_files",
+            "domain": "pc_files",
+            "revision": 7,
             "status": "ok",
             "created_ts": 1000.0,
             "expires_at": 2800.0,
@@ -212,7 +214,26 @@ class TestAnswerSchemaAndFallback(unittest.TestCase):
         self.assertEqual(len(doc.items), 2)
         self.assertEqual(doc.items[1].size, "840 KB")
         self.assertEqual(len(doc.equations), 1)
-        self.assertEqual(doc.to_dict()["list_id"], "list_1_abc123")
+        self.assertEqual(doc.domain, "pc_files")
+        self.assertEqual(doc.revision, 7)
+        dumped = doc.to_dict()
+        self.assertEqual(dumped["list_id"], "list_1_abc123")
+        self.assertEqual(dumped["domain"], "pc_files")
+        self.assertEqual(dumped["revision"], 7)
+
+        # Backward compatibility: omitted domain/revision default cleanly
+        legacy_valid, legacy_warnings, legacy_doc = av.validate_answer_payload({"title": "Legacy"})
+        self.assertTrue(legacy_valid, legacy_warnings)
+        self.assertEqual(legacy_doc.domain, "")
+        self.assertEqual(legacy_doc.revision, 0)
+
+        # Bad revision type warns and falls back to 0 without raising
+        bad_rev_valid, bad_rev_warnings, bad_rev_doc = av.validate_answer_payload(
+            {"title": "BadRev", "revision": True}
+        )
+        self.assertFalse(bad_rev_valid)
+        self.assertTrue(any("revision" in w for w in bad_rev_warnings))
+        self.assertEqual(bad_rev_doc.revision, 0)
 
     def test_malformed_json_degrades_gracefully_without_raising(self) -> None:
         malformed = '{"title": "Oops", "items": [unclosed...'
@@ -265,6 +286,38 @@ class TestAnswerStatePersistence(unittest.TestCase):
             self.assertEqual(loaded.answer_id, "ans_persist")
             self.assertEqual(loaded.short_answer, "Option C")
             self.assertEqual(loaded.prose, "Still visible after speech ends.")
+            self.assertGreater(loaded.revision, 0)
+            first_rev = loaded.revision
+
+            # Writing another doc with default revision==0 bumps monotonically
+            av.write_answer_state(
+                av.AnswerDocument(title="Second", domain="screen"),
+                path=state_path,
+            )
+            loaded2 = av.read_answer_state(path=state_path)
+            self.assertIsNotNone(loaded2)
+            self.assertEqual(loaded2.domain, "screen")
+            self.assertGreater(loaded2.revision, first_rev)
+
+            # Explicit positive revision is preserved verbatim
+            av.write_answer_state(
+                av.AnswerDocument(title="Explicit", domain="reasoning", revision=999),
+                path=state_path,
+            )
+            loaded3 = av.read_answer_state(path=state_path)
+            self.assertIsNotNone(loaded3)
+            self.assertEqual(loaded3.domain, "reasoning")
+            self.assertEqual(loaded3.revision, 999)
+
+            # Subsequent revision==0 write stays strictly monotonic past explicit revision
+            av.write_answer_state(
+                av.AnswerDocument(title="AfterExplicit", domain="pc_files"),
+                path=state_path,
+            )
+            loaded4 = av.read_answer_state(path=state_path)
+            self.assertIsNotNone(loaded4)
+            self.assertEqual(loaded4.domain, "pc_files")
+            self.assertEqual(loaded4.revision, 1000)
 
             # No leftover .tmp files
             self.assertEqual(list(state_path.parent.glob("*.tmp")), [])

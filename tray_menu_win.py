@@ -59,8 +59,8 @@ except Exception:  # pragma: no cover - standalone fallback
 LIVE_VOICES: tuple[str, ...] = tuple(_LIVE_VOICES)
 
 HUD_STYLES: tuple[tuple[str, str], ...] = (
-    ("plasma_pill", "Plasma Pill"),
-    ("compact_bottom_pill", "Compact Bottom Pill"),
+    ("plasma_pill", "Top Pill"),
+    ("compact_bottom_pill", "Top Pill + Bottom Dictation"),
 )
 _HUD_STYLE_IDS = {k for k, _ in HUD_STYLES}
 
@@ -478,9 +478,9 @@ def validate_hud_style(raw: Any, default: str = "plasma_pill") -> str:
     token = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     if token in _HUD_STYLE_IDS:
         return token
-    if token in {"compact", "bottom_pill", "wispr", "wispr_pill"}:
+    if token in {"compact", "compact_bottom", "bottom", "bottom_pill", "wispr", "wispr_pill", "hybrid"}:
         return "compact_bottom_pill"
-    if token in {"plasma", "orb", "default"}:
+    if token in {"plasma", "orb", "top_pill", "default"}:
         return "plasma_pill"
     return default
 

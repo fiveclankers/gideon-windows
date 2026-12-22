@@ -64,6 +64,22 @@ _SYMBOL_MAP: dict[str, str] = {
     r"\delta": "δ",
     r"\epsilon": "ε",
     r"\varepsilon": "ε",
+    r"\rho": "ρ",
+    r"\varrho": "ρ",
+    r"\tau": "τ",
+    r"\eta": "η",
+    r"\zeta": "ζ",
+    r"\chi": "χ",
+    r"\kappa": "κ",
+    r"\nu": "ν",
+    r"\xi": "ξ",
+    r"\psi": "ψ",
+    r"\Psi": "Ψ",
+    r"\Phi": "Φ",
+    r"\Theta": "Θ",
+    r"\Lambda": "Λ",
+    r"\Pi": "Π",
+    r"\Gamma": "Γ",
     r"\lambda": "λ",
     r"\mu": "μ",
     r"\sigma": "σ",
@@ -152,6 +168,8 @@ class AnswerDocument:
     list_id: str = ""
     provider: str = ""
     status: str = "ok"
+    domain: str = ""
+    revision: int = 0
     created_ts: float = field(default_factory=time.time)
     expires_at: float = 0.0
 
@@ -174,6 +192,8 @@ class AnswerDocument:
             "list_id": self.list_id,
             "provider": self.provider,
             "status": self.status,
+            "domain": self.domain,
+            "revision": int(self.revision),
             "created_ts": float(self.created_ts),
             "expires_at": float(self.expires_at),
         }
@@ -326,6 +346,14 @@ def validate_answer_payload(payload: Any) -> tuple[bool, list[str], AnswerDocume
     if expires_raw is not None and not isinstance(expires_raw, (int, float)):
         warnings.append("Field 'expires_at' expected number.")
 
+    rev_raw = payload.get("revision")
+    revision = 0
+    if rev_raw is not None:
+        if isinstance(rev_raw, bool) or not isinstance(rev_raw, int):
+            warnings.append("Field 'revision' expected integer.")
+        else:
+            revision = max(0, int(rev_raw))
+
     doc = AnswerDocument(
         answer_id=_str_field("answer_id") or f"ans_{uuid.uuid4().hex[:10]}",
         title=title,
@@ -340,6 +368,8 @@ def validate_answer_payload(payload: Any) -> tuple[bool, list[str], AnswerDocume
         list_id=_str_field("list_id"),
         provider=_str_field("provider"),
         status=_str_field("status", default="ok") or "ok",
+        domain=_str_field("domain"),
+        revision=revision,
         created_ts=created_ts,
         expires_at=expires_at,
     )
@@ -399,14 +429,44 @@ def resolve_answer_state_path(path: Optional[Path] = None) -> Path:
     return Path(ANSWER_VIEW_STATE_PATH)
 
 
+_REVISION_LOCK = threading.Lock()
+_LAST_ANSWER_REVISION = 0
+
+
+def _read_existing_revision(target: Path) -> int:
+    if not target.is_file():
+        return 0
+    try:
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            rev = obj.get("revision")
+            if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0:
+                return rev
+    except Exception:
+        return 0
+    return 0
+
+
 def write_answer_state(
     doc_or_payload: AnswerDocument | dict[str, Any] | str,
     *,
     path: Optional[Path] = None,
 ) -> Path:
     """Atomically persist an Answer View document to JSON (``tmp`` + ``os.replace``)."""
+    global _LAST_ANSWER_REVISION
     target = resolve_answer_state_path(path)
     doc = parse_answer_payload(doc_or_payload)
+    with _REVISION_LOCK:
+        if doc.revision and doc.revision > 0:
+            doc.revision = int(doc.revision)
+            if doc.revision > _LAST_ANSWER_REVISION:
+                _LAST_ANSWER_REVISION = doc.revision
+        else:
+            prev_file_rev = _read_existing_revision(target)
+            next_rev = max(prev_file_rev, _LAST_ANSWER_REVISION) + 1
+            doc.revision = next_rev
+            _LAST_ANSWER_REVISION = next_rev
     target.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(doc.to_dict(), ensure_ascii=False, indent=2)
     fd, tmp_name = tempfile.mkstemp(
@@ -549,8 +609,48 @@ def _format_hat_unicode(arg: str) -> str:
     return f"({format_latex_unicode(key)})\u0302"
 
 
+_SUBSCRIPT_MAP: dict[str, str] = {
+    "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+    "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+    "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+    "a": "ₐ", "e": "ₑ", "h": "ₕ", "i": "ᵢ", "j": "ⱼ",
+    "k": "ₖ", "l": "ₗ", "m": "ₘ", "n": "ₙ", "o": "ₒ",
+    "p": "ₚ", "r": "ᵣ", "s": "ₛ", "t": "ₜ", "u": "ᵤ",
+    "v": "ᵥ", "x": "ₓ",
+}
+
+_SUPERSCRIPT_MAP: dict[str, str] = {
+    "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+    "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+    "i": "ⁱ", "n": "ⁿ",
+}
+
+
+def _to_unicode_script(text: str, table: dict[str, str]) -> Optional[str]:
+    clean = text.strip()
+    if not clean:
+        return None
+    mapped: list[str] = []
+    for ch in clean:
+        if ch not in table:
+            return None
+        mapped.append(table[ch])
+    return "".join(mapped)
+
+
+def _format_frac_unicode(num_raw: str, den_raw: str) -> str:
+    num = format_latex_unicode(num_raw)
+    den = format_latex_unicode(den_raw)
+    needs_num_parens = bool(re.search(r"[\s+\-−*/]", num))
+    needs_den_parens = bool(re.search(r"[\s+\-−*/]", den))
+    n_s = f"({num})" if needs_num_parens else num
+    d_s = f"({den})" if needs_den_parens else den
+    return f"{n_s} / {d_s}"
+
+
 def format_latex_unicode(latex: str) -> str:
-    """Convert common LaTeX math snippets into readable Unicode text for Tkinter."""
+    """Convert common LaTeX math snippets into readable Unicode text."""
     s = str(latex or "").strip()
     if not s:
         return ""
@@ -562,13 +662,23 @@ def format_latex_unicode(latex: str) -> str:
     s = _replace_cmd_1arg(s, "vec", lambda a: a.strip() + "\u20d7" if len(a.strip()) == 1 else f"vec({a.strip()})")
     s = _replace_cmd_1arg(s, "boxed", lambda a: f"[ {format_latex_unicode(a)} ]")
     s = _replace_cmd_1arg(s, "sqrt", lambda a: f"√({format_latex_unicode(a)})")
-    s = _replace_cmd_2arg(
-        s,
-        "frac",
-        lambda a, b: f"({format_latex_unicode(a)}) / ({format_latex_unicode(b)})",
-    )
+    s = _replace_cmd_2arg(s, "frac", _format_frac_unicode)
     for cmd, sym in sorted(_SYMBOL_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
         s = s.replace(cmd, sym)
+
+    # Convert simple subscripts (_0, _{0}, _i, _{max}) and superscripts (^2, ^{-1})
+    def _sub_repl(m: re.Match[str]) -> str:
+        raw = m.group(1) if m.group(1) is not None else m.group(2)
+        converted = _to_unicode_script(raw, _SUBSCRIPT_MAP)
+        return converted if converted is not None else m.group(0)
+
+    def _sup_repl(m: re.Match[str]) -> str:
+        raw = m.group(1) if m.group(1) is not None else m.group(2)
+        converted = _to_unicode_script(raw, _SUPERSCRIPT_MAP)
+        return converted if converted is not None else m.group(0)
+
+    s = re.sub(r"_(?:\{([^{}]+)\}|([0-9aehijklmnoprstuvx]))", _sub_repl, s)
+    s = re.sub(r"\^(?:\{([^{}]+)\}|([0-9in]))", _sup_repl, s)
     # Remove trivial grouping braces
     s = s.replace("{", "").replace("}", "")
     # Use proper typographic minus sign (−) for subtraction and unary negation

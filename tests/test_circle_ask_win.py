@@ -426,6 +426,7 @@ class TestPromptAndMathParsing(unittest.TestCase):
         parsed = ca.parse_circle_ask_response(raw_json, question="What does this mean?", provider="Codex", crop=crop)
         self.assertEqual(parsed["status"], "ok")
         self.assertEqual(parsed["provider"], "Codex")
+        self.assertEqual(parsed["domain"], "screen")
         self.assertEqual(parsed["attachment"]["label"], "1 cropped region")
         self.assertEqual(parsed["attachment"]["provider"], "Codex")
         self.assertTrue(parsed["attachment"]["ephemeral"])
@@ -464,6 +465,7 @@ class TestPromptAndMathParsing(unittest.TestCase):
         )
         parsed = ca.parse_circle_ask_response(md, question="Derive this", provider="Codex")
         self.assertEqual(parsed["status"], "fallback_text")
+        self.assertEqual(parsed["domain"], "screen")
         self.assertEqual(parsed["short_answer"], "Option C is correct.")
         self.assertEqual(parsed["attachment"], {"label": "1 cropped region", "provider": "Codex", "ephemeral": True})
         self.assertEqual(len(parsed["equations"]), 2)
@@ -757,6 +759,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     pipe_dismiss = pipe._process_request(json.dumps({"cmd": "circle_dismiss"}))
                     self.assertTrue(pipe_dismiss["ok"])
                     self.assertEqual(pipe_dismiss["status"], "dismissed")
+                    self.assertFalse(daemon.bus.answer_active)
                     self.assertEqual(crop.png_bytes, b"")
                     self.assertTrue(crop.dismissed)
 
@@ -766,6 +769,46 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertFalse(after["ok"])
                     self.assertEqual(after["status"], "crop_expired")
                     self.assertEqual(len(seen_payloads), 3)
+
+                    # Re-submit a crop, verify answer_followup routes to circle when crop is active
+                    res4 = daemon.submit_circle_question(
+                        [(150, 120), (350, 290)],
+                        question="New crop",
+                        monitor=self.monitor,
+                        clean_frame=self.clean_frame,
+                        loop=loop,
+                    )
+                    self.assertEqual(res4["status"], "ok")
+                    self.assertTrue(daemon.bus.answer_active)
+                    self.assertEqual(daemon.bus.answer_domain, "screen")
+                    af_circle = pipe._process_request(
+                        json.dumps({"cmd": "answer_followup", "question": "Check domain"})
+                    )
+                    self.assertTrue(af_circle["ok"])
+                    self.assertEqual(af_circle["route"], "circle")
+                    self.assertEqual(len(seen_payloads), 5)
+
+                    # answer_dismiss retracts HUD answer AND releases active circle crop
+                    active_crop2 = daemon.circle_ask.get_active_crop()
+                    assert active_crop2 is not None
+                    ad_res = pipe._process_request(json.dumps({"cmd": "answer_dismiss"}))
+                    self.assertTrue(ad_res["ok"])
+                    self.assertEqual(ad_res["status"], "dismissed")
+                    self.assertFalse(daemon.bus.answer_active)
+                    self.assertTrue(active_crop2.dismissed)
+                    self.assertEqual(active_crop2.png_bytes, b"")
+
+                    # Without active crop, answer_followup dispatches to daemon.handle_utterance
+                    daemon.handle_utterance = mock.AsyncMock(  # type: ignore[method-assign]
+                        return_value={"reply": "Followup handled.", "intent": "general", "engine": "codex"}
+                    )
+                    af_utt = pipe._process_request(
+                        json.dumps({"cmd": "answer_followup", "question": "Tell me more"})
+                    )
+                    self.assertTrue(af_utt["ok"])
+                    self.assertEqual(af_utt["route"], "utterance")
+                    self.assertEqual(af_utt["reply"], "Followup handled.")
+                    daemon.handle_utterance.assert_awaited_once()
         finally:
             self._stop_bg_loop(loop, loop_thread)
 
@@ -1450,7 +1493,20 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
         daemon = self.gw.GideonWindows(speak_enabled=False, track_pids=False)
         daemon._answer_view_enabled_override = None
 
-        # 1. Headless guard always returns False, even with force=True.
+        # 0. Idle WinSignalBus snapshot omits answer fields; tray labels updated.
+        idle_snap = daemon.bus.snapshot()
+        self.assertNotIn("answer_revision", idle_snap)
+        self.assertNotIn("answer_active", idle_snap)
+        self.assertNotIn("answer_domain", idle_snap)
+        self.assertEqual(
+            self.gw._TRAY_HUD_STYLES,
+            (
+                ("plasma", "Top Pill"),
+                ("compact_bottom", "Top Pill + Bottom Dictation"),
+            ),
+        )
+
+        # 1. Headless guard always returns False, even with force=True, and never spawns Popen.
         with (
             mock.patch.dict("os.environ", {"GIDEON_ANSWER_VIEW_ENABLED": "1"}, clear=False),
             mock.patch.object(self.gw.subprocess, "Popen") as mock_popen,
@@ -1459,7 +1515,7 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
             mock_popen.assert_not_called()
 
         # 2. Non-headless desktop with GIDEON_ANSWER_VIEW_ENABLED="0":
-        #    force=False skips launch, force=True launches and returns True.
+        #    force=False skips launch, force=True launches native hud_win.py (NEVER answer_view_win.py!).
         fake_proc = mock.MagicMock(pid=4242)
         fake_proc.poll.return_value = None
         with (
@@ -1473,19 +1529,53 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
             mock_popen.assert_not_called()
             self.assertTrue(daemon_disabled._launch_answer_view_if_enabled(force=True))
             mock_popen.assert_called_once()
-            # Already-alive process returns True without spawning again.
+            spawned_cmd = " ".join(str(x) for x in mock_popen.call_args.args[0])
+            self.assertIn("hud_win.py", spawned_cmd)
+            self.assertNotIn("answer_view_win.py", spawned_cmd)
+            # Already-alive native HUD returns True without spawning again.
             self.assertTrue(daemon_disabled._launch_answer_view_if_enabled(force=True))
             mock_popen.assert_called_once()
 
-        # 3. _publish_circle_answer passes force=True.
+            # answer_view_open reflects (bus.answer_active and hud_alive)
+            self.assertFalse(daemon_disabled.answer_view_open)
+            rev = daemon_disabled.bus.publish_answer_ready(domain="screen")
+            self.assertGreater(rev, 0)
+            self.assertTrue(daemon_disabled.answer_view_open)
+            snap = daemon_disabled.bus.snapshot()
+            self.assertEqual(snap["answer_revision"], rev)
+            self.assertTrue(snap["answer_active"])
+            self.assertEqual(snap["answer_domain"], "screen")
+
+            # Gaming Mode _terminate_optional_ui retracts answer_active
+            daemon_disabled._terminate_optional_ui()
+            self.assertFalse(daemon_disabled.bus.answer_active)
+            self.assertFalse(daemon_disabled.answer_view_open)
+
+        # 3. _publish_circle_answer writes first, publishes domain="screen", and passes force=True.
+        call_order: list[str] = []
         with (
-            mock.patch.object(answer_view_win, "write_answer_state"),
-            mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True) as mock_launch,
+            mock.patch.object(
+                answer_view_win,
+                "write_answer_state",
+                side_effect=lambda *_a, **_kw: call_order.append("write"),
+            ),
+            mock.patch.object(
+                daemon.bus,
+                "publish_answer_ready",
+                wraps=daemon.bus.publish_answer_ready,
+            ) as mock_pub,
+            mock.patch.object(
+                daemon,
+                "_launch_answer_view_if_enabled",
+                side_effect=lambda **_kw: (call_order.append("launch"), True)[1],
+            ) as mock_launch,
         ):
             self.assertTrue(daemon._publish_circle_answer({"title": "T", "status": "ok"}))
+            mock_pub.assert_called_once_with(domain="screen")
             mock_launch.assert_called_once_with(force=True)
+            self.assertEqual(call_order, ["write", "launch"])
 
-        # 4. search_files reports answer_written=True, answer_displayed=bool(launched) for matched items.
+        # 4. search_files & read_local_document persist first, publish domain="pc_files", and never spawn Tk viewer.
         with tempfile.TemporaryDirectory() as tmp:
             ans_path = Path(tmp) / "answer_view.json"
             sample_pdf = Path(tmp) / "notes.pdf"
@@ -1506,11 +1596,14 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
                     r_off = asyncio.run(daemon._execute_live_tool("search_files", {"query": "notes.pdf"}))
                 self.assertTrue(r_off["answer_written"])
                 self.assertFalse(r_off["answer_displayed"])
+                self.assertEqual(daemon.bus.answer_domain, "pc_files")
+                self.assertTrue(daemon.bus.answer_active)
 
                 with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True):
                     r_on = asyncio.run(daemon._execute_live_tool("search_files", {"query": "notes.pdf"}))
                 self.assertTrue(r_on["answer_written"])
                 self.assertTrue(r_on["answer_displayed"])
+                self.assertEqual(daemon.bus.answer_domain, "pc_files")
 
                 with mock.patch.object(
                     self.gw.local_files_win,
@@ -1521,11 +1614,60 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
                         rd_off = asyncio.run(daemon._execute_live_tool("read_local_document", {"query": "notes.pdf"}))
                     self.assertTrue(rd_off["answer_written"])
                     self.assertFalse(rd_off["answer_displayed"])
+                    self.assertEqual(rd_off["answer_payload"]["domain"], "pc_files")
 
                     with mock.patch.object(daemon, "_launch_answer_view_if_enabled", return_value=True):
                         rd_on = asyncio.run(daemon._execute_live_tool("read_local_document", {"query": "notes.pdf"}))
                     self.assertTrue(rd_on["answer_written"])
                     self.assertTrue(rd_on["answer_displayed"])
+                    self.assertEqual(daemon.bus.answer_domain, "pc_files")
+
+        # 5. Escape retracts expanded answer only when idle (never interferes with PTT/dictation/circle).
+        answer_state = {"active": True}
+        hk = self.gw.WinHotkeyListener(
+            "alt+space",
+            on_press=lambda: None,
+            on_release=lambda _h=0.0: None,
+            on_dictation_press=lambda _rid="": None,
+            on_dictation_release=lambda _h=0.0, _rid="", cancel=False: None,
+            tagged_dictation=True,
+            circle_hotkey="lctrl+lalt",
+            on_circle_press=lambda: None,
+            on_circle_release=lambda _h=0.0: None,
+            on_circle_cancel=lambda _r="escape": None,
+            should_dismiss_answer=lambda: answer_state["active"],
+            on_answer_dismiss=lambda _r="escape": answer_state.__setitem__("active", False),
+        )
+        def _drain_events(listener: object) -> list[tuple[str, object]]:
+            items: list[tuple[str, object]] = []
+            q = listener._cb_queue  # type: ignore[attr-defined]
+            while not q.empty():
+                ev = q.get_nowait()
+                if ev is not None:
+                    items.append(ev)
+            return items
+
+        # Idle + answer active -> Esc swallowed and emits answer_dismiss
+        self.assertEqual(hk._handle_key_event(0x1B, True, False), 1)
+        self.assertEqual(hk._handle_key_event(0x1B, False, True), 1)
+        evs = _drain_events(hk)
+        self.assertEqual([k for k, _ in evs], ["answer_dismiss"])
+
+        # Idle + answer inactive -> Esc passes through
+        answer_state["active"] = False
+        self.assertIsNone(hk._handle_key_event(0x1B, True, False))
+        self.assertIsNone(hk._handle_key_event(0x1B, False, True))
+        self.assertEqual(_drain_events(hk), [])
+
+        # Circle active + answer active -> circle_cancel takes precedence, NO answer_dismiss
+        answer_state["active"] = True
+        hk._handle_key_event(0xA2, True, False)
+        hk._handle_key_event(0xA4, True, False)
+        _drain_events(hk)
+        self.assertEqual(hk._handle_key_event(0x1B, True, False), 1)
+        self.assertEqual(hk._handle_key_event(0x1B, False, True), 1)
+        evs = _drain_events(hk)
+        self.assertEqual([k for k, _ in evs], ["circle_cancel"])
 
 
 if __name__ == "__main__":

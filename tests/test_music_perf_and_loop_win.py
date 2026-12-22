@@ -343,6 +343,92 @@ class TestLoopAndInprocessHelpers(unittest.TestCase):
         finally:
             _reset_lib_caches()
 
+    def test_active_track_lyrics_sync_runs_before_loadlist(self):
+        _reset_lib_caches()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                music_dir = root / "Music"
+                meta_dir = music_dir / ".music-meta"
+                meta_dir.mkdir(parents=True)
+                s1 = music_dir / "Artist" / "01 First.flac"
+                s2 = music_dir / "Artist" / "02 Second.flac"
+                s1.parent.mkdir(parents=True)
+                s1.write_bytes(b"fLaC")
+                s2.write_bytes(b"fLaC")
+                (meta_dir / "tracks.json").write_text(
+                    json.dumps(
+                        {
+                            "tracks": [
+                                {"artist": "Artist", "title": "First", "album": "Alb", "moods": ["chill"], "path": str(s1)},
+                                {"artist": "Artist", "title": "Second", "album": "Alb", "moods": ["chill"], "path": str(s2)},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                runtime_dir = root / "runtime"
+                cache_dir = root / "lyrics_cache"
+                cache_dir.mkdir(parents=True)
+                events: list[tuple[str, object]] = []
+
+                class _OrderedMPV(_FakeMPV):
+                    def command(self, cmd, *args):
+                        events.append(("mpv", cmd))
+                        return super().command(cmd, *args)
+
+                    def set(self, name, value):
+                        events.append(("mpv_set", (name, value)))
+                        return super().set(name, value)
+
+                def _fake_sync(tracks, **kwargs):
+                    events.append(("sync", [t["title"] for t in tracks]))
+                    return {"written": len(tracks)}
+
+                fake_mpv = _OrderedMPV()
+                with (
+                    patch.object(music_win, "MUSIC_DIR", music_dir),
+                    patch.object(music_win, "INDEX_PATH", meta_dir / "tracks.json"),
+                    patch.object(music_win, "RUNTIME_DIR", runtime_dir),
+                    patch.object(music_win, "QUEUE_FILE", runtime_dir / "music-queue.m3u"),
+                    patch.object(music_win, "_PLAYBACK_GEN_PATH", runtime_dir / "music-mpv.gen"),
+                    patch.object(music_win, "mpv_client", return_value=fake_mpv),
+                    patch("lyrics_sync_win.resolve_cache_dir", return_value=cache_dir),
+                    patch("lyrics_sync_win.sync_tracks_lyrics", side_effect=_fake_sync),
+                ):
+                    res = music_win.play_local_inprocess(mood="chill", shuffle=False)
+                    self.assertTrue(res["ok"])
+                    deadline = time.monotonic() + 2.0
+                    while sum(1 for k, _ in events if k == "sync") < 2 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+
+                sync_first_idx = events.index(("sync", ["First"]))
+                loadlist_idx = events.index(("mpv", "loadlist"))
+                unpause_idx = events.index(("mpv_set", ("pause", False)))
+                sync_second_idx = events.index(("sync", ["Second"]))
+                self.assertLess(sync_first_idx, loadlist_idx)
+                self.assertLess(sync_first_idx, unpause_idx)
+                self.assertGreater(sync_second_idx, loadlist_idx)
+
+                # Lyrics sync failure must never block or break playback.
+                events.clear()
+                fake_mpv2 = _OrderedMPV()
+                with (
+                    patch.object(music_win, "MUSIC_DIR", music_dir),
+                    patch.object(music_win, "INDEX_PATH", meta_dir / "tracks.json"),
+                    patch.object(music_win, "RUNTIME_DIR", runtime_dir),
+                    patch.object(music_win, "QUEUE_FILE", runtime_dir / "music-queue.m3u"),
+                    patch.object(music_win, "_PLAYBACK_GEN_PATH", runtime_dir / "music-mpv.gen"),
+                    patch.object(music_win, "mpv_client", return_value=fake_mpv2),
+                    patch("lyrics_sync_win.resolve_cache_dir", return_value=cache_dir),
+                    patch("lyrics_sync_win.sync_tracks_lyrics", side_effect=OSError("disk full")),
+                ):
+                    res2 = music_win.play_local_inprocess(mood="chill", shuffle=False)
+                    self.assertTrue(res2["ok"])
+                    self.assertIn(("mpv", "loadlist"), events)
+        finally:
+            _reset_lib_caches()
+
 
 class TestOnlinePerfCapsAndStructuredSmtc(unittest.TestCase):
     def test_download_fallback_audio_caps_duration_and_filesize(self):

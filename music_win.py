@@ -845,6 +845,7 @@ def _sync_dynamic_island_lyrics_best_effort(
     *,
     active_track: dict | None = None,
     background_rest: bool = False,
+    sync_active: bool = True,
 ) -> None:
     """Populate Dynamic Island's disk lyrics cache for the active track immediately.
 
@@ -861,15 +862,25 @@ def _sync_dynamic_island_lyrics_best_effort(
         if not cache_dir.is_dir() and not cache_dir.parent.is_dir():
             return
         first = active_track or tracks[0]
-        lyrics_sync_win.sync_tracks_lyrics([first], cache_dir=cache_dir, force=False, purge_deezer=False)
+        if sync_active:
+            lyrics_sync_win.sync_tracks_lyrics([first], cache_dir=cache_dir, force=False, purge_deezer=False)
         if background_rest and len(tracks) > 1:
             first_key = path_key(first.get("path"))
             rest = [t for t in tracks if t is not first and path_key(t.get("path")) != first_key]
             if rest:
+                def _bg_sync() -> None:
+                    try:
+                        lyrics_sync_win.sync_tracks_lyrics(
+                            rest,
+                            cache_dir=cache_dir,
+                            force=False,
+                            purge_deezer=False,
+                        )
+                    except Exception:
+                        pass
+
                 threading.Thread(
-                    target=lyrics_sync_win.sync_tracks_lyrics,
-                    args=(rest,),
-                    kwargs={"cache_dir": cache_dir, "force": False, "purge_deezer": False},
+                    target=_bg_sync,
                     daemon=True,
                     name="gideon-lyrics-sync",
                 ).start()
@@ -2695,7 +2706,17 @@ def _execute_play(args, *, background_lyrics: bool = False) -> tuple[dict, str]:
     started_track = None
     active_path = None
     idle_active = True
+    pre_synced_key = None
     try:
+        if selected:
+            # Populate the active local track's DIWLC 1 cache before loadlist/playback
+            # so Dynamic Island does not race ahead to SMTC/LRCLIB on first play.
+            _sync_dynamic_island_lyrics_best_effort(
+                [selected[0]],
+                active_track=selected[0],
+                background_rest=False,
+            )
+            pre_synced_key = path_key(selected[0].get("path"))
         if append:
             for t in selected:
                 client.command("loadfile", t["path"], "append-play")
@@ -2733,11 +2754,15 @@ def _execute_play(args, *, background_lyrics: bool = False) -> tuple[dict, str]:
         raise MusicError("mpv did not load the queue", reason="playback_error")
     if append and (not active_path or idle_active):
         raise MusicError("mpv loaded the queue but could not start playback", code=2, reason="playback_error")
-    _sync_dynamic_island_lyrics_best_effort(
-        selected,
-        active_track=started_track or selected[0],
-        background_rest=background_lyrics,
-    )
+    active = started_track or selected[0]
+    already_synced = bool(pre_synced_key) and path_key(active.get("path")) == pre_synced_key
+    if (background_lyrics and len(selected) > 1) or not already_synced:
+        _sync_dynamic_island_lyrics_best_effort(
+            selected,
+            active_track=active,
+            background_rest=background_lyrics,
+            sync_active=not already_synced,
+        )
     payload["queue_count"] = queue_count
     return payload, describe_selection(selected, meta, False)
 

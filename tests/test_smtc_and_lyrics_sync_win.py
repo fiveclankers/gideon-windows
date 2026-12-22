@@ -1,10 +1,15 @@
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
+from unittest import mock
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -167,6 +172,296 @@ class TestDynamicIslandKeysAndSerialization(unittest.TestCase):
                 cache_dir=cache_dir,
             )
             self.assertEqual(res2["status"], "up_to_date")
+
+    def test_offline_precedence_sidecar_over_embedded_over_lrclib_zero_network(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            cache_dir.mkdir()
+            audio = tmp_dir / "01 Echo.flac"
+            audio.write_bytes(b"fake-flac")
+            sidecar = tmp_dir / "01 Echo.lrc"
+            sidecar.write_text(
+                "\ufeff[offset:-250]\r\n[00:05.00]Sidecar line one\r\n[00:10.00]Sidecar line two\r\n",
+                encoding="utf-8",
+            )
+
+            # Seed an existing LRCLIB entry (exact + loose stale) with no source=gideon-local tag.
+            exact_keys = lyrics_sync_win.build_keys("Echo", "Artist", "Album", 180)
+            stale_keys = lyrics_sync_win.build_keys("Echo", "Artist", "Old Album", 181)
+            lrclib_parsed = lyrics_sync_win.parse_lyrics_text("[00:04.00]LRCLIB line\n")
+            assert lrclib_parsed is not None
+            lrclib_exact = cache_dir / exact_keys.filename
+            lrclib_exact.write_text(
+                "DIWLC 1\nsaved=1796617200\nstatus=found\nsynced=1\ndur=180\n"
+                f"lkey={exact_keys.loose}\nfkey={exact_keys.full}\n"
+                "title=Echo\nartist=Artist\n---\n4000\tLRCLIB line\n",
+                encoding="utf-8",
+            )
+            lrclib_stale = cache_dir / stale_keys.filename
+            lrclib_stale.write_text(
+                "DIWLC 1\nsaved=1796617200\nstatus=found\nsynced=1\ndur=181\n"
+                f"lkey={stale_keys.loose}\nfkey={stale_keys.full}\n"
+                "title=Echo\nartist=Artist\n---\n4000\tStale LRCLIB line\n",
+                encoding="utf-8",
+            )
+
+            fake_mf = types.SimpleNamespace(
+                tags={
+                    "title": ["Echo"],
+                    "artist": ["Artist"],
+                    "album": ["Album"],
+                    # Word-synced embedded lyrics; curated adjacent .lrc should still win.
+                    "lyrics": ["[00:05.00] <00:05.00>Embedded <00:05.50>line"],
+                },
+                info=types.SimpleNamespace(length=180.2),
+            )
+            fake_mutagen = types.SimpleNamespace(File=lambda _p: fake_mf)
+
+            with (
+                mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}),
+                mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network forbidden")),
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("Socket forbidden")),
+            ):
+                res = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir)
+
+            self.assertEqual(res["status"], "written")
+            self.assertEqual(res["source_kind"], "sidecar")
+            self.assertTrue(res["synced"])
+            self.assertFalse(lrclib_stale.exists(), "Stale LRCLIB loose-match cache entry should be purged")
+            content = lrclib_exact.read_text(encoding="utf-8")
+            self.assertIn("source=gideon-local", content)
+            self.assertIn("source_kind=sidecar", content)
+            self.assertIn("5250\tSidecar line one", content)
+            self.assertNotIn("LRCLIB line", content)
+            self.assertNotIn("Embedded line", content)
+
+            # Removing the sidecar should fall back cleanly to embedded lyrics (still zero network).
+            sidecar.unlink()
+            with (
+                mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}),
+                mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("Network forbidden")),
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("Socket forbidden")),
+            ):
+                res_emb = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir)
+
+            self.assertEqual(res_emb["status"], "written")
+            self.assertEqual(res_emb["source_kind"], "embedded")
+            emb_content = lrclib_exact.read_text(encoding="utf-8")
+            self.assertIn("source_kind=embedded", emb_content)
+            self.assertIn("5000\tEmbedded line", emb_content)
+
+    def test_empty_and_malformed_embedded_tags_fall_back_to_sidecar_and_valid_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            audio = tmp_dir / "02 Fallback.mp3"
+            audio.write_bytes(b"fake-mp3")
+            sidecar = tmp_dir / "02 Fallback.lrc"
+            # UTF-16 BOM + CRLF sidecar
+            sidecar.write_bytes(
+                "[ti:Fallback]\r\n[00:02.00]From sidecar\r\n".encode("utf-16")
+            )
+
+            malformed_cases = [
+                {"title": ["Fallback"], "artist": ["Artist"], "lyrics": ["   \t\r\n  "]},
+                {"title": ["Fallback"], "artist": ["Artist"], "lyrics": ["\x00\x00\ufeff"]},
+                {"title": ["Fallback"], "artist": ["Artist"], "lyrics": ["[ti:Fallback]\n[ar:Artist]\n[00:01.00]   \n"]},
+            ]
+            for tags in malformed_cases:
+                fake_mf = types.SimpleNamespace(tags=tags, info=types.SimpleNamespace(length=90.0))
+                fake_mutagen = types.SimpleNamespace(File=lambda _p, mf=fake_mf: mf)
+                with mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}):
+                    res = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir, force=True)
+                self.assertEqual(res["status"], "written")
+                self.assertEqual(res["source_kind"], "sidecar")
+                self.assertTrue(res["synced"])
+                target = Path(res["cache_file"])
+                self.assertIn("2000\tFrom sidecar", target.read_text(encoding="utf-8"))
+
+            # When primary `lyrics` tag is malformed/empty-only but `USLT::eng` has valid text, pick USLT.
+            sidecar.unlink()
+            uslt_frame = types.SimpleNamespace(text="[00:03.50]From USLT frame")
+            multi_tag_mf = types.SimpleNamespace(
+                tags={
+                    "title": ["Fallback"],
+                    "artist": ["Artist"],
+                    "lyrics": ["[ti:OnlyHeader]\n[ar:Nobody]\n"],
+                    "USLT::eng": uslt_frame,
+                },
+                info=types.SimpleNamespace(length=90.0),
+            )
+            fake_mutagen = types.SimpleNamespace(File=lambda _p: multi_tag_mf)
+            with mock.patch.dict(sys.modules, {"mutagen": fake_mutagen}):
+                res_uslt = lyrics_sync_win.sync_track_lyrics(audio, cache_dir=cache_dir, force=True)
+            self.assertEqual(res_uslt["status"], "written")
+            self.assertEqual(res_uslt["source_kind"], "embedded")
+            self.assertIn("3500\tFrom USLT frame", Path(res_uslt["cache_file"]).read_text(encoding="utf-8"))
+
+    def test_negative_offset_clamping_bottom_offset_and_monotonic_timestamps(self):
+        # Negative offset shifts lyrics later (+500ms); out-of-order lines sort monotonically.
+        raw_neg = (
+            "[00:20.00]Later line\r\n"
+            "[00:00.20]Opening line\r\n"
+            "[00:10.00]Middle line\r\n"
+            "[offset:-500]\r\n"
+        )
+        parsed_neg = lyrics_sync_win.parse_lyrics_text(raw_neg, source_kind="sidecar")
+        assert parsed_neg is not None
+        self.assertTrue(parsed_neg.synced)
+        self.assertEqual(
+            parsed_neg.lines,
+            (
+                (700, "Opening line"),
+                (10500, "Middle line"),
+                (20500, "Later line"),
+            ),
+        )
+        timestamps = [ts for ts, _ in parsed_neg.lines]
+        self.assertEqual(timestamps, sorted(timestamps))
+
+        # Large positive offset clamps negative adjusted timestamps to 0 without losing order.
+        raw_pos = "[00:00.40]Very early\n[00:02.00]Also clamped\n[offset:3000]\n"
+        parsed_pos = lyrics_sync_win.parse_lyrics_text(raw_pos, source_kind="sidecar")
+        assert parsed_pos is not None
+        self.assertEqual(
+            parsed_pos.lines,
+            (
+                (0, "Very early"),
+                (0, "Also clamped"),
+            ),
+        )
+
+    def test_build_keys_handles_malformed_and_non_finite_durations(self):
+        for bad_dur in (None, "", "bad", float("nan"), float("inf"), -12.5):
+            keys = lyrics_sync_win.build_keys("Track", "Artist", "Album", bad_dur)  # type: ignore[arg-type]
+            self.assertEqual(keys.duration_sec, 0)
+            self.assertEqual(keys.full, "artist|track|album|0")
+
+    def test_concurrent_atomic_writes_across_track_changes_leave_valid_diwlc_and_no_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            tracks = []
+            for idx in range(4):
+                audio = tmp_dir / f"{idx:02d} Track {idx}.mp3"
+                audio.write_bytes(b"")
+                sc = tmp_dir / f"{idx:02d} Track {idx}.lrc"
+                sc.write_text(
+                    f"[00:01.00]Track {idx} start\n[00:05.00]Track {idx} chorus\n",
+                    encoding="utf-8",
+                )
+                tracks.append(
+                    (audio, {"title": f"Track {idx}", "artist": "Band", "album": "LP", "length_sec": 120 + idx})
+                )
+
+            errors: list[Exception] = []
+
+            def worker(worker_id: int) -> None:
+                try:
+                    for step in range(12):
+                        audio, meta = tracks[(worker_id + step) % len(tracks)]
+                        lyrics_sync_win.sync_track_lyrics(audio, fallback_meta=meta, cache_dir=cache_dir, force=True)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+            lrc_files = list(cache_dir.glob("*.lrc"))
+            self.assertEqual(len(lrc_files), len(tracks))
+            for f in lrc_files:
+                blob = f.read_text(encoding="utf-8")
+                self.assertNotIn("\r", blob)
+                hdr = lyrics_sync_win._read_existing_header(f)
+                self.assertIsNotNone(hdr)
+                assert hdr is not None
+                self.assertEqual(hdr.get("source"), lyrics_sync_win.GIDEON_SOURCE_TAG)
+                self.assertEqual(hdr.get("status"), "found")
+                self.assertEqual(hdr.get("synced"), "1")
+
+    def test_probe_dynamic_island_lyrics_status_distinguishes_mod_states(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "lyrics"
+            cache_dir.mkdir()
+            mods_dir = tmp_dir / "ModsSource"
+            mods_dir.mkdir()
+
+            # Fresh cache file present on disk.
+            cached_file = cache_dir / "0d1745a96ce98f16-c554dd7c768303da.lrc"
+            cached_file.write_text("DIWLC 1\n", encoding="utf-8")
+
+            # 1) mod_missing even when cache is fresh.
+            p_missing = lyrics_sync_win.probe_dynamic_island_lyrics_status(
+                cache_dir=cache_dir,
+                mods_source_dir=mods_dir,
+            )
+            self.assertEqual(p_missing["status"], "mod_missing")
+            self.assertTrue(p_missing["cache_dir_exists"])
+            self.assertEqual(p_missing["cached_file_count"], 1)
+            self.assertIsNotNone(p_missing["latest_cache_mtime"])
+            self.assertFalse(p_missing["community_mod_installed"])
+            self.assertIsNone(p_missing["community_mod_enabled"])
+            self.assertFalse(p_missing["visibility_confirmed"])
+            self.assertIn("does not prove a visible island", p_missing["note"].lower())
+
+            # Create mod source file for remaining states.
+            (mods_dir / lyrics_sync_win.DYNAMIC_ISLAND_MOD_SOURCE_FILENAME).write_text("// mod", encoding="utf-8")
+
+            # 2) mod_disabled even when cache is fresh.
+            with mock.patch.object(
+                lyrics_sync_win,
+                "_read_dynamic_island_mod_registry",
+                return_value=(False, "1.4.0"),
+            ):
+                p_disabled = lyrics_sync_win.probe_dynamic_island_lyrics_status(
+                    cache_dir=cache_dir,
+                    mods_source_dir=mods_dir,
+                )
+            self.assertEqual(p_disabled["status"], "mod_disabled")
+            self.assertTrue(p_disabled["community_mod_installed"])
+            self.assertIs(p_disabled["community_mod_enabled"], False)
+            self.assertEqual(p_disabled["community_mod_version"], "1.4.0")
+            self.assertFalse(p_disabled["visibility_confirmed"])
+            self.assertIn("does not prove a visible island", p_disabled["note"].lower())
+
+            # 3) mod_enabled.
+            with mock.patch.object(
+                lyrics_sync_win,
+                "_read_dynamic_island_mod_registry",
+                return_value=(True, "1.4.0"),
+            ):
+                p_enabled = lyrics_sync_win.probe_dynamic_island_lyrics_status(
+                    cache_dir=cache_dir,
+                    mods_source_dir=mods_dir,
+                )
+            self.assertEqual(p_enabled["status"], "mod_enabled")
+            self.assertTrue(p_enabled["community_mod_installed"])
+            self.assertIs(p_enabled["community_mod_enabled"], True)
+            self.assertFalse(p_enabled["visibility_confirmed"])
+            self.assertIn("does not verify live on-screen visibility", p_enabled["note"].lower())
+
+            # 4) cache_only_unknown_visibility when registry is inaccessible / None.
+            with mock.patch.object(
+                lyrics_sync_win,
+                "_read_dynamic_island_mod_registry",
+                return_value=(None, None),
+            ):
+                p_unknown = lyrics_sync_win.probe_dynamic_island_lyrics_status(
+                    cache_dir=cache_dir,
+                    mods_source_dir=mods_dir,
+                )
+            self.assertEqual(p_unknown["status"], "cache_only_unknown_visibility")
+            self.assertTrue(p_unknown["community_mod_installed"])
+            self.assertIsNone(p_unknown["community_mod_enabled"])
+            self.assertFalse(p_unknown["visibility_confirmed"])
+            self.assertIn("does not prove a visible island", p_unknown["note"].lower())
 
 
 class TestMpvSmtcLaunchAndLuaScript(unittest.TestCase):

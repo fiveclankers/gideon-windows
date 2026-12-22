@@ -1003,6 +1003,162 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
         self.assertEqual(res["points"], [])
         self.assertIsNone(overlay.clean_frame)
 
+    def _make_fake_popen(self, stdout_text: str, returncode: int = 0, *, exit_on_cmd: str = ""):
+        written: list[str] = []
+        created_paths: list[Path] = []
+        state = {"terminated": False, "killed": False, "exited": False}
+
+        class _FakeStdin:
+            def write(self, data: str) -> int:
+                written.append(data)
+                if exit_on_cmd and exit_on_cmd in data:
+                    state["exited"] = True
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _FakeStdout:
+            def read(self) -> str:
+                return stdout_text
+
+            def close(self) -> None:
+                pass
+
+        class _FakeStderr:
+            def read(self) -> str:
+                return ""
+
+            def close(self) -> None:
+                pass
+
+        class _FakeProc:
+            def __init__(self, cmd, **_kwargs) -> None:
+                self.cmd = list(cmd)
+                self.stdin = _FakeStdin()
+                self.stdout = _FakeStdout()
+                self.stderr = _FakeStderr()
+                self.returncode = None
+                idx = self.cmd.index("--overlay-session") + 1
+                cfg_p = Path(self.cmd[idx])
+                created_paths.append(cfg_p)
+                if cfg_p.is_file():
+                    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    created_paths.append(Path(cfg["image_path"]))
+                if not exit_on_cmd:
+                    state["exited"] = True
+
+            def poll(self):
+                if state["exited"] or state["terminated"] or state["killed"]:
+                    self.returncode = returncode if not (state["terminated"] or state["killed"]) else -1
+                    return self.returncode
+                return None
+
+            def wait(self, timeout=None):
+                return self.poll()
+
+            def terminate(self) -> None:
+                state["terminated"] = True
+                self.returncode = -1
+
+            def kill(self) -> None:
+                state["killed"] = True
+                self.returncode = -1
+
+        return _FakeProc, written, created_paths, state
+
+    def test_run_overlay_subprocess_preset_events_skip_popen(self) -> None:
+        with mock.patch.object(ca.subprocess, "Popen") as mock_popen:
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            res_c = ca.run_overlay_subprocess(self.monitor, self.clean_frame, cancel_event=cancel_ev)
+            self.assertEqual(res_c, {"points": [], "cancelled": True, "reason": "escape"})
+
+            release_ev = threading.Event()
+            release_ev.set()
+            res_r = ca.run_overlay_subprocess(self.monitor, self.clean_frame, release_event=release_ev)
+            self.assertEqual(res_r, {"points": [], "cancelled": False, "reason": "release"})
+            mock_popen.assert_not_called()
+
+    def test_run_overlay_subprocess_forwards_events_cleans_temp_and_avoids_tkinter(self) -> None:
+        had_tk = "tkinter" in sys.modules
+        with tempfile.TemporaryDirectory() as tmp_cap:
+            captures_dir = Path(tmp_cap)
+            with mock.patch("win_tools.CAPTURES_DIR", captures_dir):
+                # 1. Release forwarding & valid JSON parsing
+                rel_ev = threading.Event()
+                rel_ev.set()
+                # Clear before call; set on a short timer so Popen runs
+                rel_ev.clear()
+                fake_cls, written, paths, _state = self._make_fake_popen(
+                    json.dumps({"points": [[10, 20], [100, 120]], "cancelled": False, "reason": "released"}) + "\n",
+                    returncode=0,
+                    exit_on_cmd="release",
+                )
+                timer = threading.Timer(0.03, rel_ev.set)
+                timer.start()
+                try:
+                    with mock.patch.object(ca.subprocess, "Popen", side_effect=fake_cls):
+                        res = ca.run_overlay_subprocess(
+                            self.monitor,
+                            self.clean_frame,
+                            initial_hwnd=123,
+                            release_event=rel_ev,
+                        )
+                finally:
+                    timer.cancel()
+
+                self.assertEqual(res, {"points": [(10.0, 20.0), (100.0, 120.0)], "cancelled": False, "reason": "released"})
+                self.assertEqual(written, ["release\n"])
+                self.assertEqual(len(paths), 2)
+                for p in paths:
+                    self.assertFalse(p.exists(), f"Temp file not cleaned up: {p}")
+                    self.assertNotIn(str(captures_dir).lower(), str(p).lower())
+                self.assertEqual(list(captures_dir.iterdir()), [])
+
+                # 2. Cancel forwarding
+                can_ev = threading.Event()
+                fake_cls_c, written_c, paths_c, _state_c = self._make_fake_popen(
+                    json.dumps({"points": [], "cancelled": True, "reason": "escape"}) + "\n",
+                    returncode=0,
+                    exit_on_cmd="cancel",
+                )
+                timer_c = threading.Timer(0.03, can_ev.set)
+                timer_c.start()
+                try:
+                    with mock.patch.object(ca.subprocess, "Popen", side_effect=fake_cls_c):
+                        res_c = ca.run_overlay_subprocess(
+                            self.monitor,
+                            self.clean_frame,
+                            initial_hwnd=123,
+                            cancel_event=can_ev,
+                        )
+                finally:
+                    timer_c.cancel()
+
+                self.assertEqual(res_c, {"points": [], "cancelled": True, "reason": "escape"})
+                self.assertEqual(written_c, ["cancel\n"])
+                for p in paths_c:
+                    self.assertFalse(p.exists())
+                self.assertEqual(list(captures_dir.iterdir()), [])
+
+                # 3. Abnormal exit and invalid JSON return overlay_error and still clean temp files
+                for stdout_txt, rc in (("not-json\n", 0), (json.dumps({"points": [], "cancelled": False, "reason": "released"}), 1)):
+                    fake_cls_e, _w_e, paths_e, _s_e = self._make_fake_popen(stdout_txt, returncode=rc)
+                    with mock.patch.object(ca.subprocess, "Popen", side_effect=fake_cls_e):
+                        res_e = ca.run_overlay_subprocess(self.monitor, self.clean_frame)
+                    self.assertEqual(res_e, {"points": [], "cancelled": True, "reason": "overlay_error"})
+                    self.assertEqual(len(paths_e), 2)
+                    for p in paths_e:
+                        self.assertFalse(p.exists(), f"Temp file leaked on error: {p}")
+                self.assertEqual(list(captures_dir.iterdir()), [])
+
+        if not had_tk:
+            self.assertNotIn("tkinter", sys.modules)
+
 
 class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
     @classmethod
@@ -1170,21 +1326,28 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
                 overlay_cancel_evs: list = []
                 overlay_started = threading.Event()
 
-                class _FakeOverlay:
-                    def __init__(self, _mon, _frame, initial_hwnd=0) -> None:
-                        self.initial_hwnd = initial_hwnd
-
-                    def run(self, cancel_event=None, timeout_s=30.0) -> dict:
-                        overlay_cancel_evs.append(cancel_event)
-                        overlay_started.set()
-                        if mode == "cancel":
-                            if cancel_event is not None:
-                                cancel_event.wait(timeout=2.0)
-                            return {"cancelled": True, "reason": "escape", "points": []}
-                        return {
-                            "cancelled": False,
-                            "points": [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)],
-                        }
+                def _fake_overlay_subprocess(
+                    _mon,
+                    _frame,
+                    *,
+                    initial_hwnd=0,
+                    cancel_event=None,
+                    release_event=None,
+                    timeout_s=30.0,
+                    python_exe=None,
+                ) -> dict:
+                    del initial_hwnd, release_event, timeout_s, python_exe
+                    overlay_cancel_evs.append(cancel_event)
+                    overlay_started.set()
+                    if mode == "cancel":
+                        if cancel_event is not None:
+                            cancel_event.wait(timeout=2.0)
+                        return {"cancelled": True, "reason": "escape", "points": []}
+                    return {
+                        "cancelled": False,
+                        "reason": "released",
+                        "points": [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)],
+                    }
 
                 orig_log_dir = self.gw.LOG_DIR
                 orig_runtime = self.gw.RUNTIME_ROOT
@@ -1239,7 +1402,7 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
                         mock.patch.object(ca, "monitor_for_point", return_value=monitor),
                         mock.patch.object(ca, "get_foreground_hwnd", return_value=555),
                         mock.patch.object(ca, "capture_monitor_image", return_value=clean_frame),
-                        mock.patch.object(ca, "CircleTrailOverlay", _FakeOverlay),
+                        mock.patch.object(ca, "run_overlay_subprocess", side_effect=_fake_overlay_subprocess),
                     ):
                         stack.enter_context(ctx)
                     try:

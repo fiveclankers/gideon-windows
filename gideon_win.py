@@ -8421,7 +8421,8 @@ class GideonWindows:
             ctx["handled_by"] = "decision1"
             ctx["intent"] = intent
             ctx["confidence"] = round(float(conf), 3)
-            logger.info("Decision 1 -> %s (%.2f): %s", intent, conf, raw)
+            decision_model = getattr(self.decision, "last_model", None) or getattr(self.decision, "model", "gemini-decision-2")
+            logger.info("Decision (%s) -> %s (%.2f): %s", decision_model, intent, conf, raw)
 
             if intent == "agy_status":
                 if effective_speak:
@@ -11452,7 +11453,6 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     ) -> None:
         capture_released = not owns_capture
         clean_frame: Any = None
-        overlay: Any = None
         try:
             with circle_state_lock:
                 if gen != circle_active_gen_ref[0]:
@@ -11484,12 +11484,13 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 clean_frame = None
                 return
             daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
-            overlay = circle_ask_win.CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
-            try:
-                gesture = overlay.run(cancel_event=cancel_ev, release_event=release_ev)
-            except TypeError:
-                gesture = overlay.run(cancel_event=cancel_ev)
-            overlay = None
+            gesture = circle_ask_win.run_overlay_subprocess(
+                monitor,
+                clean_frame,
+                initial_hwnd=initial_hwnd,
+                cancel_event=cancel_ev,
+                release_event=release_ev,
+            )
             if cancel_ev.is_set() or gesture.get("cancelled"):
                 clean_frame = None
                 daemon.cancel_circle_ask()
@@ -11546,7 +11547,6 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         except Exception as exc:
             logger.warning("[CircleAsk] Worker failed: %s", exc)
         finally:
-            overlay = None
             clean_frame = None
             if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
                 daemon.bus.set_state("idle")

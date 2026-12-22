@@ -266,6 +266,45 @@ class ProviderRolesTests(unittest.TestCase):
             self.assertEqual(file_report["roles"]["transcription"]["actual_active_model"], "gemini-transcribe-live-1")
             self.assertEqual(file_report["roles"]["live"]["selection_source"], "default")
 
+    def test_reasoning_and_routing_defaults_with_gemini(self) -> None:
+        for router_val in ("", "decision", "auto", "default"):
+            env = {"GIDEON_TIER1_ROUTER": router_val} if router_val else {}
+            report = tray_menu_win.inspect_provider_roles(environ=env, gemini_key_count=2)
+            routing = report["roles"]["routing"]
+            self.assertEqual(routing["actual_active_model"], "gemini-decision-2")
+            self.assertIsNone(routing["manual_selection"])
+            self.assertEqual(routing["selection_source"], "default")
+            self.assertEqual(routing["automatic_fallback"], ["gemini-decision-1", "local-reflex"])
+
+            reasoning = report["roles"]["reasoning"]
+            self.assertEqual(reasoning["provider"], "gemini")
+            self.assertEqual(reasoning["actual_active_model"], "gemini-helium")
+            self.assertEqual(reasoning["selection_source"], "default")
+            self.assertEqual(
+                reasoning["automatic_fallback"],
+                ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gpt-6.1-terra"],
+            )
+
+        # Explicit GIDEON_REASONING_PROVIDER=codex promotes codex model to primary.
+        codex_report = tray_menu_win.inspect_provider_roles(
+            environ={"GIDEON_REASONING_PROVIDER": "codex"},
+            gemini_key_count=2,
+        )
+        codex_reasoning = codex_report["roles"]["reasoning"]
+        self.assertEqual(codex_reasoning["provider"], "codex")
+        self.assertEqual(codex_reasoning["actual_active_model"], "gpt-6.1-terra")
+        self.assertEqual(codex_reasoning["automatic_fallback"][0], "gemini-helium")
+        self.assertIn("gemini-4-hydrogen", codex_reasoning["automatic_fallback"])
+
+        # Explicit non-alias GIDEON_TIER1_ROUTER remains manual.
+        manual_routing = tray_menu_win.inspect_provider_roles(
+            environ={"GIDEON_TIER1_ROUTER": "gemini-decision-1"},
+            gemini_key_count=2,
+        )["roles"]["routing"]
+        self.assertEqual(manual_routing["manual_selection"], "gemini-decision-1")
+        self.assertEqual(manual_routing["actual_active_model"], "gemini-decision-1")
+        self.assertEqual(manual_routing["selection_source"], "manual")
+
 
 class OptionalServicesTests(unittest.TestCase):
     def test_omits_uninstalled_and_reports_warm_idle_timer(self) -> None:
@@ -398,9 +437,91 @@ class CleanRestartTests(unittest.TestCase):
             cmd = launched_cmds[0]
             self.assertIn("-WindowStyle", cmd)
             self.assertIn("Hidden", cmd)
-            self.assertIn("-Action", cmd)
-            self.assertIn("restart", cmd)
-            self.assertIn(str(script), cmd)
+            self.assertIn("-Command", cmd)
+            ps_script = cmd[cmd.index("-Command") + 1]
+            self.assertIn("Start-Sleep -Milliseconds 600", ps_script)
+            self.assertIn("-Action restart", ps_script)
+            self.assertIn(str(script), ps_script)
+            self.assertIn("restart.log", ps_script)
+
+    def test_trigger_clean_restart_creation_flags_and_breakaway_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "manage_gideon.ps1"
+            script.write_text("# mock", encoding="utf-8")
+
+            # Primary launch attempts CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            # and never combines DETACHED_PROCESS with CREATE_NO_WINDOW.
+            seen_flags: list[int] = []
+            stop_event = threading.Event()
+
+            def fake_popen_ok(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+                flags = int(kwargs["creationflags"])
+                self.assertFalse(stop_event.is_set())
+                self.assertFalse(
+                    bool(flags & tray_menu_win._DETACHED_PROCESS)
+                    and bool(flags & tray_menu_win._CREATE_NO_WINDOW)
+                )
+                seen_flags.append(flags)
+                return SimpleNamespace(pid=5150)
+
+            with patch.object(tray_menu_win.os, "name", "nt"), patch.object(
+                tray_menu_win.subprocess, "Popen", side_effect=fake_popen_ok
+            ):
+                res = tray_menu_win.trigger_clean_restart(stop_event, manage_script=script)
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["stop_signaled"])
+            self.assertTrue(stop_event.is_set())
+            self.assertEqual(res["pid"], 5150)
+            self.assertEqual(
+                seen_flags,
+                [
+                    tray_menu_win._CREATE_BREAKAWAY_FROM_JOB
+                    | tray_menu_win._CREATE_NEW_PROCESS_GROUP
+                    | tray_menu_win._CREATE_NO_WINDOW
+                ],
+            )
+
+            # Fallback on PermissionError / OSError strips CREATE_BREAKAWAY_FROM_JOB.
+            seen_flags_fb: list[int] = []
+            stop_event_fb = threading.Event()
+
+            def fake_popen_fallback(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+                flags = int(kwargs["creationflags"])
+                seen_flags_fb.append(flags)
+                if len(seen_flags_fb) == 1:
+                    raise PermissionError("job object disallows breakaway")
+                return SimpleNamespace(pid=6262)
+
+            with patch.object(tray_menu_win.os, "name", "nt"), patch.object(
+                tray_menu_win.subprocess, "Popen", side_effect=fake_popen_fallback
+            ):
+                res_fb = tray_menu_win.trigger_clean_restart(stop_event_fb, manage_script=script)
+
+            self.assertTrue(res_fb["ok"])
+            self.assertTrue(res_fb["stop_signaled"])
+            self.assertTrue(stop_event_fb.is_set())
+            self.assertEqual(res_fb["pid"], 6262)
+            self.assertEqual(
+                seen_flags_fb,
+                [
+                    tray_menu_win._CREATE_BREAKAWAY_FROM_JOB
+                    | tray_menu_win._CREATE_NEW_PROCESS_GROUP
+                    | tray_menu_win._CREATE_NO_WINDOW,
+                    tray_menu_win._CREATE_NEW_PROCESS_GROUP | tray_menu_win._CREATE_NO_WINDOW,
+                ],
+            )
+
+            # If both primary and fallback fail, stop_event must NOT be signaled.
+            stop_event_fail = threading.Event()
+            with patch.object(tray_menu_win.os, "name", "nt"), patch.object(
+                tray_menu_win.subprocess, "Popen", side_effect=OSError("spawn blocked")
+            ):
+                res_fail = tray_menu_win.trigger_clean_restart(stop_event_fail, manage_script=script)
+
+            self.assertFalse(res_fail["ok"])
+            self.assertFalse(res_fail["stop_signaled"])
+            self.assertFalse(stop_event_fail.is_set())
 
     def test_trigger_clean_restart_does_not_stop_if_launch_fails(self) -> None:
         stop_event = threading.Event()

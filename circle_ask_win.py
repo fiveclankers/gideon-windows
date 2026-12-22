@@ -20,7 +20,11 @@ import io
 import json
 import math
 import os
+from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -973,6 +977,258 @@ class CircleTrailOverlay:
         return result or self.state.cancel("closed")
 
 
+def _parse_overlay_stdout(raw_stdout: str) -> Optional[dict[str, Any]]:
+    """Parse the JSON result line emitted by ``--overlay-session``."""
+    if not raw_stdout:
+        return None
+    for line in reversed(raw_stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        raw_pts = obj.get("points")
+        pts: list[tuple[float, float]] = []
+        if isinstance(raw_pts, list):
+            for p in raw_pts:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    try:
+                        fx, fy = float(p[0]), float(p[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fx) and math.isfinite(fy):
+                        pts.append((fx, fy))
+        return {
+            "points": pts,
+            "cancelled": bool(obj.get("cancelled", False)),
+            "reason": str(obj.get("reason") or ""),
+        }
+    return None
+
+
+def _write_stdin_line(proc: Any, line: str) -> None:
+    stream = getattr(proc, "stdin", None)
+    if stream is None:
+        return
+    try:
+        stream.write(line)
+        stream.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+
+
+def _safe_terminate(proc: Any, wait_s: float = 0.5) -> None:
+    try:
+        proc.terminate()
+    except Exception:
+        return
+    try:
+        proc.wait(timeout=wait_s)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
+def run_overlay_subprocess(
+    monitor: MonitorRect,
+    clean_frame: Any,
+    *,
+    initial_hwnd: int = 0,
+    cancel_event: Optional[threading.Event] = None,
+    release_event: Optional[threading.Event] = None,
+    timeout_s: float = 30.0,
+    python_exe: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run :class:`CircleTrailOverlay` in an isolated subprocess (Tk main thread).
+
+    Prevents ``tkinter`` / ``tcl86t.dll`` from ever being imported inside the
+    daemon process. Temporary frame and config files are created strictly in
+    ``tempfile.gettempdir()`` and deleted unconditionally in ``finally``.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return {"points": [], "cancelled": True, "reason": "escape"}
+    if release_event is not None and release_event.is_set():
+        return {"points": [], "cancelled": False, "reason": "release"}
+
+    png_path: Optional[Path] = None
+    cfg_path: Optional[Path] = None
+    proc: Any = None
+    try:
+        tmp_dir = tempfile.gettempdir()
+        fd_png, raw_png = tempfile.mkstemp(prefix="gideon_circle_", suffix=".png", dir=tmp_dir)
+        os.close(fd_png)
+        png_path = Path(raw_png)
+
+        frame_img = _coerce_pil_image(clean_frame)
+        frame_img.save(png_path, format="PNG")
+
+        fd_cfg, raw_cfg = tempfile.mkstemp(prefix="gideon_circle_", suffix=".json", dir=tmp_dir)
+        os.close(fd_cfg)
+        cfg_path = Path(raw_cfg)
+
+        session_cfg = {
+            "monitor": monitor.to_dict(),
+            "image_path": str(png_path),
+            "initial_hwnd": int(initial_hwnd or 0),
+            "timeout_s": float(timeout_s),
+        }
+        cfg_path.write_text(json.dumps(session_cfg), encoding="utf-8")
+
+        cmd = [
+            python_exe or sys.executable,
+            str(Path(__file__).resolve()),
+            "--overlay-session",
+            str(cfg_path),
+        ]
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+        hard_deadline = time.monotonic() + max(0.1, float(timeout_s)) + 3.0
+        cancel_sent = False
+        cancel_deadline = 0.0
+        release_sent = False
+        aborted = False
+
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            now = time.monotonic()
+            if cancel_event is not None and cancel_event.is_set():
+                if not cancel_sent:
+                    _write_stdin_line(proc, "cancel\n")
+                    cancel_sent = True
+                    cancel_deadline = now + 1.5
+                elif now >= cancel_deadline:
+                    _safe_terminate(proc)
+                    aborted = True
+                    break
+            elif release_event is not None and release_event.is_set() and not release_sent:
+                _write_stdin_line(proc, "release\n")
+                release_sent = True
+            if now >= hard_deadline:
+                _safe_terminate(proc)
+                aborted = True
+                break
+            time.sleep(0.02)
+
+        rc = proc.poll()
+        raw_stdout = ""
+        if getattr(proc, "stdout", None) is not None:
+            try:
+                raw_stdout = proc.stdout.read() or ""
+            except Exception:
+                raw_stdout = ""
+
+        if aborted or rc != 0:
+            return {"points": [], "cancelled": True, "reason": "overlay_error"}
+        parsed = _parse_overlay_stdout(raw_stdout)
+        if parsed is None:
+            return {"points": [], "cancelled": True, "reason": "overlay_error"}
+        return parsed
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            _safe_terminate(proc)
+        return {"points": [], "cancelled": True, "reason": "overlay_error"}
+    finally:
+        if proc is not None:
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        if png_path is not None:
+            try:
+                png_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        if cfg_path is not None:
+            try:
+                cfg_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _run_overlay_session(cfg_path: str) -> int:
+    """Entry point for ``circle_ask_win.py --overlay-session <cfg.json>``."""
+    from PIL import Image
+
+    enable_per_monitor_dpi_awareness()
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    mon_d = cfg["monitor"]
+    monitor = MonitorRect(
+        left=int(mon_d["left"]),
+        top=int(mon_d["top"]),
+        right=int(mon_d["right"]),
+        bottom=int(mon_d["bottom"]),
+        scale_x=float(mon_d.get("scale_x", 1.0)),
+        scale_y=float(mon_d.get("scale_y", 1.0)),
+        index=int(mon_d.get("index", 0)),
+        is_primary=bool(mon_d.get("is_primary", False)),
+    )
+    with Image.open(cfg["image_path"]) as im:
+        clean_frame = im.convert("RGB").copy()
+
+    initial_hwnd = int(cfg.get("initial_hwnd", 0) or 0)
+    timeout_s = float(cfg.get("timeout_s", 30.0))
+
+    cancel_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _stdin_reader() -> None:
+        try:
+            for line in sys.stdin:
+                cmd = line.strip().lower()
+                if cmd == "cancel":
+                    cancel_ev.set()
+                    return
+                if cmd == "release":
+                    release_ev.set()
+            if not release_ev.is_set():
+                cancel_ev.set()
+        except Exception:
+            if not release_ev.is_set():
+                cancel_ev.set()
+
+    reader = threading.Thread(target=_stdin_reader, name="circle-overlay-stdin", daemon=True)
+    reader.start()
+
+    try:
+        overlay = CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
+        raw_res = overlay.run(cancel_event=cancel_ev, release_event=release_ev, timeout_s=timeout_s)
+    finally:
+        clean_frame = None
+
+    payload = {
+        "points": [[float(p[0]), float(p[1])] for p in (raw_res.get("points") or [])],
+        "cancelled": bool(raw_res.get("cancelled", False)),
+        "reason": str(raw_res.get("reason") or ""),
+    }
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # 5. Vision Prompt Builder, Math-Friendly Parser & Cancellable Controller
 # ---------------------------------------------------------------------------
@@ -1509,5 +1765,12 @@ __all__ = [
     "map_point_to_monitor",
     "monitor_for_point",
     "parse_circle_ask_response",
+    "run_overlay_subprocess",
     "validate_circle_hotkey",
 ]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--overlay-session":
+        raise SystemExit(_run_overlay_session(sys.argv[2]))
+    raise SystemExit(2)

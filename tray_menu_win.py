@@ -101,9 +101,12 @@ _FALLBACK_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 # Windows process creation flags for a clean detached restart helper.
+# Note: DETACHED_PROCESS (0x08) and CREATE_NO_WINDOW (0x08000000) are mutually
+# exclusive on Windows and must never be combined.
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 # uxtheme.dll undocumented ordinals (Windows 10 1903+ / Windows 11).
 _UXTHEME_SET_PREFERRED_APP_MODE = 135
@@ -758,7 +761,8 @@ def inspect_provider_roles(
     )
 
     # --- 3. Routing ---
-    routing_manual = _safe_non_secret_model(env.get("GIDEON_TIER1_ROUTER"), known_secrets=known_secrets) or None
+    routing_raw = _safe_non_secret_model(env.get("GIDEON_TIER1_ROUTER"), known_secrets=known_secrets)
+    routing_manual = None if routing_raw.lower() in {"", "decision", "auto", "default"} else routing_raw
     routing_fallbacks = ["gemini-decision-1", "local-reflex"] if has_gemini else ["local-reflex"]
     routing = _resolve_role(
         role="routing",
@@ -774,29 +778,53 @@ def inspect_provider_roles(
     )
 
     # --- 4. Reasoning ---
-    codex_model = _safe_non_secret_model(env.get("GIDEON_CODEX_MODEL"), known_secrets=known_secrets) or "gpt-6.1-terra"
-    hydrogen_model = _safe_non_secret_model(env.get("GIDEON_HYDROGEN_MODEL"), known_secrets=known_secrets) or "gemini-helium"
-    reasoning_manual = (
-        _safe_non_secret_model(env.get("GIDEON_CODEX_MODEL"), known_secrets=known_secrets)
-        or _safe_non_secret_model(env.get("GIDEON_HYDROGEN_MODEL"), known_secrets=known_secrets)
-        or None
+    codex_env_model = _safe_non_secret_model(env.get("GIDEON_CODEX_MODEL"), known_secrets=known_secrets)
+    codex_model = codex_env_model or "gpt-6.1-terra"
+    hydrogen_env_model = _safe_non_secret_model(env.get("GIDEON_HYDROGEN_MODEL"), known_secrets=known_secrets)
+    hydrogen_model = hydrogen_env_model or "gemini-helium"
+    reasoning_provider_env = (
+        _safe_non_secret_model(env.get("GIDEON_REASONING_PROVIDER"), known_secrets=known_secrets).lower()
     )
     raw_h_fb = _safe_non_secret_model(env.get("GIDEON_HYDROGEN_FALLBACK_MODELS"), known_secrets=known_secrets)
     if raw_h_fb:
         h_fallbacks = [m.strip() for m in raw_h_fb.split(",") if m.strip()]
     else:
         h_fallbacks = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
-    reasoning_fallbacks = [hydrogen_model, *[m for m in h_fallbacks if m != hydrogen_model]]
+
+    def _dedupe(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+    if reasoning_provider_env == "codex" or (not has_gemini and not hydrogen_env_model):
+        reasoning_provider = "codex"
+        reasoning_default = codex_model
+        reasoning_manual = codex_env_model or None
+        reasoning_fallbacks = _dedupe([hydrogen_model, *h_fallbacks])
+        reasoning_options = _dedupe([codex_model, hydrogen_model, *h_fallbacks])
+    else:
+        reasoning_provider = "gemini"
+        reasoning_default = hydrogen_model
+        reasoning_manual = hydrogen_env_model or None
+        reasoning_fallbacks = _dedupe(
+            [m for m in [*h_fallbacks, codex_model] if m != hydrogen_model]
+        )
+        reasoning_options = _dedupe([hydrogen_model, *h_fallbacks, codex_model])
+
     reasoning = _resolve_role(
         role="reasoning",
         label="Reasoning",
-        provider="codex",
+        provider=reasoning_provider,
         cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt", "OPENAI_API_KEY"),
         any_present=has_gemini or cred_present["OPENAI_API_KEY"],
         manual_env=reasoning_manual,
-        default_model=codex_model,
+        default_model=reasoning_default,
         fallback_chain=reasoning_fallbacks,
-        options=[codex_model, *reasoning_fallbacks],
+        options=reasoning_options,
         allow_local_without_key=True,  # Codex CLI manages its own session login
     )
 
@@ -1337,6 +1365,10 @@ def run_quick_health_summary(
 # ---------------------------------------------------------------------------
 
 
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def trigger_clean_restart(
     stop_event: Any,
     *,
@@ -1349,8 +1381,24 @@ def trigger_clean_restart(
     Signaling ``stop_event.set()`` only after spawning the restart helper lets
     the current daemon release its single-instance mutex cleanly before the new
     process finishes binding hotkeys and creating its single tray icon.
+
+    On Windows, this avoids combining ``DETACHED_PROCESS`` with
+    ``CREATE_NO_WINDOW`` (mutually exclusive), attempts
+    ``CREATE_BREAKAWAY_FROM_JOB`` so Task Scheduler's Job Object termination
+    does not kill the restart helper mid-restart, and logs output to
+    ``%LOCALAPPDATA%\\gideon-win\\logs\\restart.log``.
     """
     script_path = Path(manage_script) if manage_script is not None else DEFAULT_MANAGE_SCRIPT
+    local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    log_path = local_app_data / "gideon-win" / "logs" / "restart.log"
+    ps_script = (
+        f"$log = {_ps_single_quote(str(log_path))}; "
+        "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null; "
+        f"try {{ \"$(Get-Date -Format o) Starting restart...\" | Out-File -FilePath $log -Append -Encoding utf8; "
+        "Start-Sleep -Milliseconds 600; "
+        f"& {_ps_single_quote(str(script_path))} -Action restart *>&1 | Out-File -FilePath $log -Append -Encoding utf8 }} "
+        "catch { (\"$(Get-Date -Format o) RESTART ERROR: \" + ($_ | Out-String)) | Out-File -FilePath $log -Append -Encoding utf8; exit 1 }"
+    )
     cmd = [
         str(powershell_exe or "powershell"),
         "-NoProfile",
@@ -1358,10 +1406,8 @@ def trigger_clean_restart(
         "Bypass",
         "-WindowStyle",
         "Hidden",
-        "-File",
-        str(script_path),
-        "-Action",
-        "restart",
+        "-Command",
+        ps_script,
     ]
 
     if launcher is None and not script_path.is_file():
@@ -1385,12 +1431,19 @@ def trigger_clean_restart(
                 "close_fds": True,
             }
             if os.name == "nt":
-                popen_kwargs["creationflags"] = (
-                    _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+                primary_flags = (
+                    _CREATE_BREAKAWAY_FROM_JOB
+                    | _CREATE_NEW_PROCESS_GROUP
+                    | _CREATE_NO_WINDOW
                 )
+                fallback_flags = _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+                try:
+                    proc = subprocess.Popen(cmd, creationflags=primary_flags, **popen_kwargs)
+                except OSError:
+                    proc = subprocess.Popen(cmd, creationflags=fallback_flags, **popen_kwargs)
             else:
                 popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+                proc = subprocess.Popen(cmd, **popen_kwargs)
     except Exception as exc:
         return {
             "ok": False,

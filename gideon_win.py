@@ -17,6 +17,7 @@ import wave
 import uuid
 import asyncio
 from collections import deque
+import concurrent.futures
 import contextvars
 import ctypes
 from ctypes import wintypes
@@ -266,6 +267,7 @@ from engines_win import (  # noqa: E402
     WinGeminiAPIEngine,
 )
 import answer_view_win  # noqa: E402
+import circle_ask_win  # noqa: E402
 import lastfm_win  # noqa: E402
 from hud_status_win import (  # noqa: E402
     HudActivity,
@@ -1107,6 +1109,29 @@ class WinCmdPipeServer:
                 "reply": f"Live voice set to {new_voice}.",
             }
 
+        if cmd == "circle_followup":
+            question = str(req.get("question") or req.get("text") or "").strip()
+            if not question:
+                return {"ok": False, "error": "Empty question"}
+            res = self.daemon.ask_circle_followup(question, loop=self.loop)
+            status = str(res.get("status") or "")
+            ok = status in {"ok", "fallback_text"}
+            out: dict[str, Any] = {
+                "ok": ok,
+                "status": status,
+                "reply": str(res.get("speech_summary") or res.get("short_answer") or ""),
+                "result": res,
+            }
+            if not ok:
+                out["error"] = str(res.get("short_answer") or status or "circle_followup_failed")
+            return out
+        if cmd == "circle_cancel":
+            res = self.daemon.cancel_circle_ask()
+            return {"ok": True, "status": str(res.get("status") or "cancelled"), "result": res}
+        if cmd == "circle_dismiss":
+            res = self.daemon.dismiss_circle_ask()
+            return {"ok": True, "status": str(res.get("status") or "dismissed"), "result": res}
+
         if "text" in req:
             text = str(req.get("text") or "").strip()
             if not text:
@@ -1823,8 +1848,36 @@ _DICTATION_DOUBLE_TAP_WINDOW_S = 0.45
 _TAP_MAX_HELD_S = 0.35
 
 
+def _parse_circle_chord_spec(spec: str) -> Optional[list[frozenset[int]]]:
+    """Parse a validated Circle-and-Ask hotkey spec into per-token VK groups."""
+    tokens, status = circle_ask_win._parse_hotkey_tokens(spec)
+    if tokens is None or status != "ok":
+        return None
+    groups: list[frozenset[int]] = []
+    for tok in tokens:
+        if tok in _SIDED_MODIFIER_VKS:
+            groups.append(frozenset({_SIDED_MODIFIER_VKS[tok]}))
+        elif tok in _MODIFIER_VKS:
+            groups.append(frozenset(_MODIFIER_VKS[tok]))
+        elif tok == "space":
+            groups.append(frozenset({0x20}))
+        elif tok == "escape":
+            groups.append(frozenset({_VK_ESCAPE}))
+        elif len(tok) == 1 and tok.isalnum():
+            groups.append(frozenset({ord(tok.upper())}))
+        elif tok.startswith("f") and tok[1:].isdigit():
+            fn = int(tok[1:])
+            if 1 <= fn <= 24:
+                groups.append(frozenset({0x70 + (fn - 1)}))
+            else:
+                return None
+        else:
+            return None
+    return groups if groups else None
+
+
 class WinHotkeyListener:
-    """Listens for Push-to-Talk + Dictation chord + double-tap hands-free lock + media keys via WH_KEYBOARD_LL."""
+    """Listens for Push-to-Talk + Dictation chord + Circle-and-Ask + double-tap lock + media keys via WH_KEYBOARD_LL."""
 
     def __init__(
         self,
@@ -1840,6 +1893,10 @@ class WinHotkeyListener:
         on_ptt_lock: Any = None,
         on_dictation_lock: Any = None,
         on_lock_cancel: Any = None,
+        circle_hotkey: str = "",
+        on_circle_press: Any = None,
+        on_circle_release: Any = None,
+        on_circle_cancel: Any = None,
         double_tap_window_s: float = _PTT_DOUBLE_TAP_WINDOW_S,
         dictation_double_tap_window_s: float = _DICTATION_DOUBLE_TAP_WINDOW_S,
     ) -> None:
@@ -1855,6 +1912,41 @@ class WinHotkeyListener:
         self.on_ptt_lock = on_ptt_lock
         self.on_dictation_lock = on_dictation_lock
         self.on_lock_cancel = on_lock_cancel
+        self.on_circle_press = on_circle_press
+        self.on_circle_release = on_circle_release
+        self.on_circle_cancel = on_circle_cancel
+        self._circle_spec: str = ""
+        self._circle_enabled: bool = False
+        self._circle_disabled_reason: str = ""
+        self._circle_groups: list[frozenset[int]] = []
+        self._circle_all_vks: frozenset[int] = frozenset()
+        self._circle_vks_down: set[int] = set()
+        self._swallowed_circle_vks: set[int] = set()
+        self._circle_active: bool = False
+        self._circle_press_ts: float = 0.0
+        raw_circle = str(circle_hotkey or "").strip().lower()
+        if raw_circle:
+            ok, reason = circle_ask_win.validate_circle_hotkey(raw_circle, ptt_hotkey=self.spec)
+            if not ok:
+                self._circle_disabled_reason = reason
+                logger.warning(
+                    "[Hotkey] Invalid or conflicting circle_hotkey %r (%s); Circle-and-Ask hotkey disabled.",
+                    raw_circle,
+                    reason,
+                )
+            else:
+                groups = _parse_circle_chord_spec(raw_circle)
+                if not groups:
+                    self._circle_disabled_reason = "unparseable_chord"
+                    logger.warning(
+                        "[Hotkey] Unsupported circle_hotkey %r; Circle-and-Ask hotkey disabled.",
+                        raw_circle,
+                    )
+                else:
+                    self._circle_spec = raw_circle
+                    self._circle_groups = groups
+                    self._circle_all_vks = frozenset().union(*groups)
+                    self._circle_enabled = True
         self._double_tap_window_s = max(0.05, float(double_tap_window_s))
         self._dictation_double_tap_window_s = max(0.05, float(dictation_double_tap_window_s))
         self._mouse_listener: Any = None
@@ -2074,10 +2166,14 @@ class WinHotkeyListener:
         swallowed_on_down: Optional[bool] = self._phys_keys_down.pop(vk, None) if is_up else None
 
         if vk == _VK_ESCAPE:
-            if is_down and (self._ptt_locked or self._dictation_locked):
+            if is_down and (self._ptt_locked or self._dictation_locked or self._circle_active):
                 self._swallowed_esc_down = True
-                # Cancel logical recording/lock state ONLY; preserve _phys_keys_down so any
+                # Cancel logical recording/lock/circle state ONLY; preserve _phys_keys_down so any
                 # physically held modifier/trigger key releases symmetrically.
+                if self._circle_active:
+                    self._circle_active = False
+                    self._log_async(logging.INFO, "[CircleAsk] %s cancelled via Esc", self._circle_spec)
+                    self._enqueue_event("circle_cancel", "escape")
                 if self._dictation_locked:
                     self._dictation_locked = False
                     self._dictation_unlock_pending = False
@@ -2149,6 +2245,10 @@ class WinHotkeyListener:
                 )
                 if both_down:
                     if not self._dictation_active:
+                        if self._circle_active:
+                            self._circle_active = False
+                            self._log_async(logging.INFO, "[CircleAsk] Preempted by dictation chord")
+                            self._enqueue_event("circle_cancel", "dictation_preempt")
                         if self._active or self._ptt_locked:
                             self._active = False
                             self._ptt_locked = False
@@ -2214,7 +2314,45 @@ class WinHotkeyListener:
                         self._mods_down.discard(vk)
                     return _finish_up(swallowed_on_down)
 
-        if self._is_mouse_spec or self._dictation_active or self._dictation_locked:
+        if self._circle_enabled and vk in self._circle_all_vks:
+            if is_up:
+                self._circle_vks_down.discard(vk)
+                if self._circle_active:
+                    self._circle_active = False
+                    held = time.monotonic() - self._circle_press_ts
+                    self._log_async(logging.INFO, "[CircleAsk] %s UP (held=%.2fs)", self._circle_spec, held)
+                    self._enqueue_event("circle_release", held)
+                    if vk in self._required_mod_vks:
+                        self._mods_down.discard(vk)
+                    self._swallowed_circle_vks.discard(vk)
+                    return _finish_up(swallowed_on_down)
+                if vk in self._swallowed_circle_vks:
+                    self._swallowed_circle_vks.discard(vk)
+                    if vk in self._required_mod_vks:
+                        self._mods_down.discard(vk)
+                    return _finish_up(swallowed_on_down)
+            elif is_down and self.on_circle_press is not None and not (
+                self._dictation_active or self._dictation_locked or self._active or self._ptt_locked
+            ):
+                self._circle_vks_down.add(vk)
+                all_down = all(
+                    any(
+                        cvk in self._circle_vks_down
+                        or (is_async_down is not None and is_async_down(cvk))
+                        for cvk in group
+                    )
+                    for group in self._circle_groups
+                )
+                if all_down:
+                    if not self._circle_active:
+                        self._circle_active = True
+                        self._circle_press_ts = time.monotonic()
+                        self._log_async(logging.INFO, "[CircleAsk] %s DOWN", self._circle_spec)
+                        self._enqueue_event("circle_press")
+                    self._swallowed_circle_vks.add(vk)
+                    return _finish_down(True)
+
+        if self._is_mouse_spec or self._dictation_active or self._dictation_locked or self._circle_active:
             if is_down:
                 return _finish_down(False)
             if is_up:
@@ -2316,7 +2454,15 @@ class WinHotkeyListener:
             pass
         # Never silently lose release/cancel/stop events when the queue overflows,
         # and never evict an earlier critical event when making room.
-        critical_kinds = {"release", "dictation_release", "dictation_cancel", "lock_cancel", "stop"}
+        critical_kinds = {
+            "release",
+            "dictation_release",
+            "dictation_cancel",
+            "circle_release",
+            "circle_cancel",
+            "lock_cancel",
+            "stop",
+        }
         critical = kind in critical_kinds
         self._log_async(logging.WARNING, "[Hotkey] Callback queue full (kind=%s critical=%s)", kind, critical)
         if critical:
@@ -2377,6 +2523,12 @@ class WinHotkeyListener:
                     self.on_dictation_lock()
                 elif kind == "lock_cancel" and self.on_lock_cancel:
                     self.on_lock_cancel(payload)
+                elif kind == "circle_press" and self.on_circle_press:
+                    self.on_circle_press()
+                elif kind == "circle_release" and self.on_circle_release:
+                    self.on_circle_release(payload)
+                elif kind == "circle_cancel" and self.on_circle_cancel:
+                    self.on_circle_cancel(payload)
                 elif kind == "media" and self.on_media_key:
                     self.on_media_key(payload)
             except Exception:
@@ -3942,6 +4094,12 @@ class GideonWindows:
         self._last_hydrogen_dispatch: dict[str, Any] = {}
         self._hud_pid: Optional[int] = None
         self._answer_view_proc: Optional[subprocess.Popen[Any]] = None
+        self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
+        self._circle_loop_local = threading.local()
+        self.circle_ask = circle_ask_win.CircleAskController(
+            vision_fn=self.build_circle_vision_fn(),
+            provider_destination="Gemini",
+        )
         self._barge_in_gen: int = 0
         self._codex_quota_until: float = 0.0
         self._ducker: Any = None
@@ -6898,6 +7056,138 @@ class GideonWindows:
             logger.warning("[AnswerView] Could not launch answer_view_win.py: %s", exc)
             return None
 
+    def _ensure_circle_vision_engine(self) -> WinGeminiAPIEngine:
+        """Return a dedicated Gemini vision engine isolated from main self.hydrogen."""
+        eng = getattr(self, "_circle_vision_engine", None)
+        if eng is None:
+            eng = WinGeminiAPIEngine(None, None)
+            self._circle_vision_engine = eng
+        return eng
+
+    def build_circle_vision_fn(
+        self,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+    ) -> Callable[[str, bytes, threading.Event], str]:
+        """Bridge CircleAskController's sync vision callback to the dedicated async engine."""
+        def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> str:
+            target_loop = (
+                loop
+                or getattr(self._circle_loop_local, "loop", None)
+                or getattr(self, "_daemon_loop", None)
+            )
+            if target_loop is None or target_loop.is_closed():
+                raise RuntimeError("No running asyncio loop available for Circle-and-Ask vision request.")
+            engine = self._ensure_circle_vision_engine()
+            fut = asyncio.run_coroutine_threadsafe(
+                engine.ask_with_ephemeral_image(
+                    prompt,
+                    png_bytes,
+                    mime_type="image/png",
+                    cancel_event=cancel_event,
+                ),
+                target_loop,
+            )
+            while not fut.done():
+                if cancel_event.is_set():
+                    fut.cancel()
+                    break
+                try:
+                    return str(fut.result(timeout=0.05) or "")
+                except concurrent.futures.TimeoutError:
+                    continue
+            if cancel_event.is_set():
+                if not fut.done():
+                    fut.cancel()
+                try:
+                    fut.result(timeout=0.5)
+                except (concurrent.futures.CancelledError, concurrent.futures.TimeoutError, Exception):
+                    pass
+                return ""
+            return str(fut.result() or "")
+
+        return _vision_fn
+
+    def _publish_circle_answer(self, result: dict[str, Any]) -> bool:
+        """Persist a Circle-and-Ask result to Answer View state with attachment disclosure."""
+        try:
+            payload = dict(result)
+            att = payload.get("attachment")
+            if isinstance(att, dict):
+                att_copy = dict(att)
+                label = str(att_copy.get("label") or "").strip()
+                provider = str(att_copy.get("provider") or payload.get("provider") or "").strip()
+                if label and provider and provider.lower() not in label.lower():
+                    att_copy["label"] = f"{label} · {provider}"
+                payload["attachment"] = att_copy
+            answer_view_win.write_answer_state(payload)
+            self._launch_answer_view_if_enabled()
+            return True
+        except Exception as exc:
+            logger.warning("[CircleAsk] Failed to publish Answer View state: %s", exc)
+            return False
+
+    def submit_circle_question(
+        self,
+        points: Sequence[tuple[float, float]],
+        question: str = "",
+        *,
+        monitor: Optional[circle_ask_win.MonitorRect] = None,
+        clean_frame: Any = None,
+        initial_hwnd: Optional[int] = None,
+        cancelled: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        publish_answer: bool = True,
+    ) -> dict[str, Any]:
+        """Crop the clean pre-trail region ephemerally, query vision, and publish to Answer View."""
+        prev_loop = getattr(self._circle_loop_local, "loop", None)
+        if loop is not None:
+            self._circle_loop_local.loop = loop
+        try:
+            result = self.circle_ask.submit_gesture(
+                points,
+                question=question,
+                monitor=monitor,
+                clean_frame=clean_frame,
+                initial_hwnd=initial_hwnd,
+                cancelled=cancelled,
+                cancel_event=cancel_event,
+            )
+        finally:
+            self._circle_loop_local.loop = prev_loop
+        if publish_answer and result.get("status") in {"ok", "fallback_text", "error"}:
+            self._publish_circle_answer(result)
+        return result
+
+    def ask_circle_followup(
+        self,
+        question: str,
+        *,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        cancel_event: Optional[threading.Event] = None,
+        publish_answer: bool = True,
+    ) -> dict[str, Any]:
+        """Ask a spoken or typed follow-up against the active ephemeral circle crop."""
+        q = str(question or "").strip()
+        prev_loop = getattr(self._circle_loop_local, "loop", None)
+        if loop is not None:
+            self._circle_loop_local.loop = loop
+        try:
+            result = self.circle_ask.ask_followup(q, cancel_event=cancel_event)
+        finally:
+            self._circle_loop_local.loop = prev_loop
+        if publish_answer and result.get("status") in {"ok", "fallback_text", "crop_expired", "error"}:
+            self._publish_circle_answer(result)
+        return result
+
+    def cancel_circle_ask(self) -> dict[str, Any]:
+        """Cancel any armed gesture or in-flight Circle-and-Ask vision request."""
+        return self.circle_ask.cancel()
+
+    def dismiss_circle_ask(self) -> dict[str, Any]:
+        """Cancel active Circle-and-Ask work and immediately release in-memory crop bytes."""
+        return self.circle_ask.dismiss()
+
     def _finish_turn_bus(
         self,
         *,
@@ -6995,13 +7285,16 @@ class GideonWindows:
             t.cancel()
         if pending_bg:
             await asyncio.gather(*pending_bg, return_exceptions=True)
-        await asyncio.gather(
+        self.circle_ask.dismiss()
+        shutdown_coros: list[Any] = [
             self.agy.shutdown(),
             self.codex.shutdown(),
             self.hydrogen.shutdown(),
             self.live.shutdown(),
-            return_exceptions=True,
-        )
+        ]
+        if self._circle_vision_engine is not None:
+            shutdown_coros.append(self._circle_vision_engine.shutdown())
+        await asyncio.gather(*shutdown_coros, return_exceptions=True)
         # Re-arm a fresh lazy player so subsequent Live turns after dismiss still play audio.
         if getattr(getattr(self.live, "_audio_player", None), "_closed", False):
             self.live._audio_player = LiveAudioPlayer(speak_enabled=self.speak_enabled)
@@ -8525,13 +8818,16 @@ class GideonWindows:
         if pending_bg:
             await asyncio.gather(*pending_bg, return_exceptions=True)
         await self.tts.close()
-        await asyncio.gather(
+        self.circle_ask.dismiss()
+        shutdown_coros: list[Any] = [
             self.agy.shutdown(),
             self.codex.shutdown(),
             self.hydrogen.shutdown(),
             self.live.shutdown(),
-            return_exceptions=True,
-        )
+        ]
+        if self._circle_vision_engine is not None:
+            shutdown_coros.append(self._circle_vision_engine.shutdown())
+        await asyncio.gather(*shutdown_coros, return_exceptions=True)
         self.decision.close()
         self.stt.close()
 
@@ -10230,7 +10526,103 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         else:
             on_ptt_release(0.0)
 
+    circle_job_q: queue.Queue[Optional[tuple[str, int]]] = queue.Queue(maxsize=16)
+    circle_state_lock = threading.Lock()
+    circle_cancel_evt_ref: list[threading.Event] = [threading.Event()]
+    circle_active_gen_ref = [0]
+
+    def _run_circle_worker() -> None:
+        while not stop_event.is_set():
+            try:
+                job = circle_job_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if job is None:
+                break
+            kind, gen = job
+            if kind != "start":
+                continue
+            with circle_state_lock:
+                if gen != circle_active_gen_ref[0]:
+                    continue
+                cancel_ev = circle_cancel_evt_ref[0]
+            if cancel_ev.is_set():
+                continue
+            if _is_headless_test_env():
+                logger.info("[CircleAsk] Headless env detected; skipping Tk overlay.")
+                continue
+            try:
+                circle_ask_win.enable_per_monitor_dpi_awareness()
+                monitors = circle_ask_win.enumerate_monitors()
+                if not monitors:
+                    logger.warning("[CircleAsk] No monitors enumerated.")
+                    continue
+                cx, cy = 0.0, 0.0
+                if os.name == "nt":
+                    try:
+                        pt = wintypes.POINT()
+                        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                            cx, cy = float(pt.x), float(pt.y)
+                    except Exception:
+                        pass
+                monitor = circle_ask_win.monitor_for_point(cx, cy, monitors)
+                if monitor is None:
+                    continue
+                initial_hwnd = circle_ask_win.get_foreground_hwnd()
+                clean_frame = circle_ask_win.capture_monitor_image(monitor)
+                if cancel_ev.is_set():
+                    continue
+                daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
+                overlay = circle_ask_win.CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
+                gesture = overlay.run()
+                if cancel_ev.is_set() or gesture.get("cancelled"):
+                    daemon.cancel_circle_ask()
+                    continue
+                pts = list(gesture.get("points") or [])
+                res = daemon.submit_circle_question(
+                    pts,
+                    question="",
+                    monitor=monitor,
+                    clean_frame=clean_frame,
+                    initial_hwnd=initial_hwnd,
+                    cancel_event=cancel_ev,
+                    loop=loop,
+                )
+                speech = str(res.get("speech_summary") or "").strip()
+                if speech and res.get("status") in {"ok", "fallback_text"} and daemon.speak_enabled:
+                    daemon.tts.queue_sentence(speech)
+            except Exception as exc:
+                logger.warning("[CircleAsk] Worker failed: %s", exc)
+
+    circle_worker_thread = threading.Thread(
+        target=_run_circle_worker,
+        name="gideon-circle-worker",
+        daemon=True,
+    )
+    circle_worker_thread.start()
+
+    def on_circle_press() -> None:
+        with circle_state_lock:
+            circle_active_gen_ref[0] += 1
+            gen = circle_active_gen_ref[0]
+            circle_cancel_evt_ref[0] = threading.Event()
+        try:
+            circle_job_q.put_nowait(("start", gen))
+        except queue.Full:
+            logger.warning("[CircleAsk] Job queue full; dropping press event.")
+
+    def on_circle_release(_held_s: float = 0.0) -> None:
+        return
+
+    def on_circle_cancel(reason: str = "escape") -> None:
+        with circle_state_lock:
+            circle_active_gen_ref[0] += 1
+            circle_cancel_evt_ref[0].set()
+        daemon.cancel_circle_ask()
+        logger.debug("[CircleAsk] Cancelled via hotkey (%s)", reason)
+
     hotkey_spec = os.environ.get("GIDEON_PTT_HOTKEY", "alt+space")
+    circle_hotkey_spec = circle_ask_win.get_configured_circle_hotkey()
     hotkeys = WinHotkeyListener(
         hotkey_spec,
         on_ptt_press,
@@ -10243,6 +10635,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         on_ptt_lock=on_ptt_lock,
         on_dictation_lock=on_dictation_lock,
         on_lock_cancel=on_lock_cancel,
+        circle_hotkey=circle_hotkey_spec,
+        on_circle_press=on_circle_press,
+        on_circle_release=on_circle_release,
+        on_circle_cancel=on_circle_cancel,
     )
     hotkeys.start()
     tray = _start_tray(loop, daemon, capture, stop_event)
@@ -10773,6 +11169,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         dictation_job_q.put(None)
         if dictation_worker_thread.is_alive():
             await asyncio.to_thread(dictation_worker_thread.join, 2.0)
+        circle_job_q.put(None)
+        if circle_worker_thread.is_alive():
+            await asyncio.to_thread(circle_worker_thread.join, 1.5)
         cmd_pipe.stop()
         daemon.bus.stop_ui_pipe()
         if lastfm_scrobbler is not None:

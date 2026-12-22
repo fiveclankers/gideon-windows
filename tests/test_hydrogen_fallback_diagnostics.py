@@ -1,13 +1,15 @@
 import asyncio
+import base64
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
@@ -262,6 +264,225 @@ class TestBoundedHydrogenFallbackAndDiagnostics(unittest.TestCase):
             finally:
                 gideon_win.LOG_DIR = orig_log_dir
                 gideon_win.MAX_RECENT_TURNS = orig_max
+
+
+class TestHydrogenEphemeralInlineImages(unittest.TestCase):
+    @staticmethod
+    def _ok_stream_client(captured_payloads: list[dict], reply_text: str = "Looks like a sine wave."):
+        class _OkResp:
+            status_code = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def aiter_lines(self):
+                chunk = json.dumps({"candidates": [{"content": {"parts": [{"text": reply_text}]}}]})
+                yield f"data: {chunk}"
+
+        class _Client:
+            def stream(self, method, url, headers=None, json=None, timeout=None):
+                captured_payloads.append(json)
+                return _OkResp()
+
+        return _Client()
+
+    def test_image_bytes_and_ask_with_ephemeral_image_send_exact_inline_data_without_disk_writes(self):
+        fake_png = b"\x89PNG\r\n\x1a\nFAKE_SECRET_CROP_BYTES_12345"
+        expected_b64 = base64.b64encode(fake_png).decode("ascii")
+        captured: list[dict] = []
+        tts = _TTS()
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            tts,
+            api_keys=("k1",),
+            client=self._ok_stream_client(captured, "That's a parabola."),
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(Path, "write_bytes", side_effect=AssertionError("Must not write bytes to disk")),
+            patch.object(Path, "write_text", side_effect=AssertionError("Must not write text to disk")),
+            self.assertLogs("gideon.win.engines", level="DEBUG") as log_cm,
+        ):
+            before_files = list(Path(tmpdir).iterdir())
+            reply = asyncio.run(
+                eng.ask_with_ephemeral_image("What curve is this?", fake_png, mime_type="image/png")
+            )
+            after_files = list(Path(tmpdir).iterdir())
+
+        self.assertEqual(reply, "That's a parabola.")
+        self.assertEqual(before_files, [])
+        self.assertEqual(after_files, [])
+        self.assertEqual(tts.queued, [])
+        self.assertEqual(eng._history, [])  # stateless=True by default
+        self.assertEqual(len(captured), 1)
+        parts = captured[0]["contents"][0]["parts"]
+        self.assertEqual(parts[0], {"text": "What curve is this?"})
+        self.assertEqual(
+            parts[1],
+            {"inlineData": {"mimeType": "image/png", "data": expected_b64}},
+        )
+
+        joined_logs = "\n".join(log_cm.output)
+        self.assertIn(f"image/png:{len(fake_png)}B", joined_logs)
+        self.assertNotIn(expected_b64, joined_logs)
+        self.assertNotIn("FAKE_SECRET_CROP_BYTES_12345", joined_logs)
+        self.assertNotIn(expected_b64, json.dumps(eng.last_call_meta))
+
+    def test_inline_images_multiple_and_skips_empty_payloads(self):
+        img_a = b"PNG_ONE"
+        img_b = b"WEBP_TWO"
+        captured: list[dict] = []
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            api_keys=("k1",),
+            client=self._ok_stream_client(captured, "Two images received."),
+        )
+
+        reply = asyncio.run(
+            eng.send_prompt(
+                "Compare these",
+                speak=False,
+                stateless=True,
+                image_bytes=b"",
+                inline_images=[(img_a, "image/png"), (b"", "image/jpeg"), (img_b, "image/webp")],
+            )
+        )
+        self.assertEqual(reply, "Two images received.")
+        parts = captured[0]["contents"][0]["parts"]
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(
+            parts[1],
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(img_a).decode("ascii")}},
+        )
+        self.assertEqual(
+            parts[2],
+            {"inlineData": {"mimeType": "image/webp", "data": base64.b64encode(img_b).decode("ascii")}},
+        )
+
+    def test_existing_image_paths_unchanged(self):
+        raw_jpg = b"\xff\xd8\xff\xe0FAKEJPEG"
+        expected_b64 = base64.b64encode(raw_jpg).decode("ascii")
+        captured: list[dict] = []
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            api_keys=("k1",),
+            client=self._ok_stream_client(captured, "Got the jpeg."),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "shot.jpg"
+            img_path.write_bytes(raw_jpg)
+            reply = asyncio.run(
+                eng.send_prompt("Describe this", speak=False, image_paths=[str(img_path)])
+            )
+
+        self.assertEqual(reply, "Got the jpeg.")
+        parts = captured[0]["contents"][0]["parts"]
+        self.assertEqual(parts[0], {"text": "Describe this"})
+        self.assertEqual(
+            parts[1],
+            {"inlineData": {"mimeType": "image/jpeg", "data": expected_b64}},
+        )
+        # Non-stateless call still records screenshot marker in history
+        self.assertEqual(eng._history[0]["parts"][0]["text"], "[Screenshot attached] Describe this")
+
+    def test_cancel_event_aborts_precancelled_and_midstream_without_hanging_or_leaking_logs(self):
+        secret_png = b"\x89PNG\r\n\x1a\nSENSITIVE_CANCEL_BYTES"
+        secret_b64 = base64.b64encode(secret_png).decode("ascii")
+
+        # 1. Pre-cancelled event never hits HTTP client
+        class _NeverCallClient:
+            def __init__(self):
+                self.calls = 0
+
+            def stream(self, *args, **kwargs):
+                self.calls += 1
+                raise AssertionError("HTTP client must not be called when pre-cancelled")
+
+        never_client = _NeverCallClient()
+        eng_pre = engines_win.WinGeminiAPIEngine(
+            _Bus(), _TTS(), api_keys=("k1",), client=never_client
+        )
+        pre_ev = threading.Event()
+        pre_ev.set()
+        out_pre = asyncio.run(
+            eng_pre.ask_with_ephemeral_image("Skip me", secret_png, cancel_event=pre_ev)
+        )
+        self.assertEqual(out_pre, "")
+        self.assertEqual(never_client.calls, 0)
+        self.assertEqual(eng_pre.last_call_meta.get("error"), "interrupted")
+
+        # 2. Mid-stream cancel aborts promptly and closes stream context cleanly
+        closed = {"flag": False}
+
+        class _HangingResp:
+            status_code = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                closed["flag"] = True
+                return False
+
+            async def aiter_lines(self):
+                await asyncio.sleep(5.0)
+                yield ""
+
+        class _HangClient:
+            def __init__(self):
+                self.calls = 0
+
+            def stream(self, *args, **kwargs):
+                self.calls += 1
+                return _HangingResp()
+
+        hang_client = _HangClient()
+        eng_mid = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            api_keys=("k1", "k2"),
+            initial_timeout_s=5.0,
+            stream_timeout_s=5.0,
+            client=hang_client,
+        )
+        cancel_ev = threading.Event()
+
+        async def _run_cancel():
+            timer = threading.Timer(0.08, cancel_ev.set)
+            timer.start()
+            try:
+                t0 = time.monotonic()
+                res = await eng_mid.ask_with_ephemeral_image(
+                    "Explain this crop",
+                    secret_png,
+                    cancel_event=cancel_ev,
+                )
+                return res, time.monotonic() - t0
+            finally:
+                timer.cancel()
+
+        with self.assertLogs("gideon.win.engines", level="DEBUG") as log_cm:
+            out_mid, elapsed = asyncio.run(_run_cancel())
+
+        self.assertEqual(out_mid, "")
+        self.assertLess(elapsed, 0.8)
+        self.assertTrue(closed["flag"])
+        self.assertEqual(hang_client.calls, 1)  # must not retry on k2 after cancel
+        self.assertEqual(eng_mid.last_call_meta.get("error"), "interrupted")
+
+        joined_logs = "\n".join(log_cm.output)
+        self.assertIn(f"image/png:{len(secret_png)}B", joined_logs)
+        self.assertNotIn(secret_b64, joined_logs)
+        self.assertNotIn("SENSITIVE_CANCEL_BYTES", joined_logs)
 
 
 if __name__ == "__main__":

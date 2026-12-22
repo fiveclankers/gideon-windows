@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import httpx
 
@@ -1938,6 +1938,67 @@ class WinGeminiAPIEngine:
             return True
         return fail_reason.startswith("HTTP 5") and len(fail_reason) == 8
 
+    @staticmethod
+    def _build_user_parts(
+        outgoing_text: str,
+        *,
+        image_paths: Optional[Sequence[str]] = None,
+        image_bytes: Optional[bytes] = None,
+        image_mime: str = "image/png",
+        inline_images: Optional[Sequence[tuple[bytes, str]]] = None,
+    ) -> tuple[list[dict[str, Any]], bool, list[tuple[str, int]]]:
+        """Build Gemini ``parts`` list from text, optional file paths, and ephemeral bytes.
+
+        Returns ``(user_parts, attached_image, inline_image_meta)`` where
+        ``inline_image_meta`` contains only ``(mime_type, byte_len)`` pairs for safe logging.
+        """
+        user_parts: list[dict[str, Any]] = [{"text": outgoing_text}]
+        attached_image = False
+        inline_image_meta: list[tuple[str, int]] = []
+
+        for p in image_paths or ():
+            if not p:
+                continue
+            resolved = Path(p)
+            if resolved.is_file():
+                b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
+                user_parts.append(
+                    {
+                        "inlineData": {
+                            "mimeType": _mime_type_for_image(resolved),
+                            "data": b64,
+                        }
+                    }
+                )
+                attached_image = True
+
+        ephemeral_items: list[tuple[bytes, str]] = []
+        if image_bytes:
+            ephemeral_items.append((bytes(image_bytes), image_mime))
+        if inline_images:
+            for item in inline_images:
+                if not item:
+                    continue
+                raw_item, mime_item = item
+                if raw_item:
+                    ephemeral_items.append((bytes(raw_item), mime_item))
+
+        for raw, mime in ephemeral_items:
+            mime_clean = str(mime or "image/png").strip() or "image/png"
+            b64 = base64.b64encode(raw).decode("ascii")
+            user_parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": mime_clean,
+                        "data": b64,
+                    }
+                }
+            )
+            inline_image_meta.append((mime_clean, len(raw)))
+            attached_image = True
+
+        return user_parts, attached_image, inline_image_meta
+
     async def send_prompt(
         self,
         text: str,
@@ -1945,13 +2006,31 @@ class WinGeminiAPIEngine:
         speak: bool = True,
         timeout_s: Optional[float] = None,
         initial_timeout_s: Optional[float] = None,
-        image_paths: Optional[list[str]] = None,
+        image_paths: Optional[Sequence[str]] = None,
+        image_bytes: Optional[bytes] = None,
+        image_mime: str = "image/png",
+        inline_images: Optional[Sequence[tuple[bytes, str]]] = None,
         use_search: bool = False,
         thinking_level: Optional[str] = None,
         stateless: bool = False,
         context_prefix: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         if not text.strip():
+            return ""
+        lvl_pre = (thinking_level or "").strip().lower()
+        resolved_level_pre = lvl_pre if lvl_pre in HYDROGEN_THINKING_LEVELS else self.thinking_level
+        if cancel_event is not None and cancel_event.is_set():
+            self.last_call_meta = {
+                "model": self.model,
+                "thinking_level": resolved_level_pre,
+                "use_search": bool(use_search),
+                "attempts": 0,
+                "first_token_s": None,
+                "elapsed_s": 0.0,
+                "partial": False,
+                "error": "interrupted",
+            }
             return ""
         speech_gen = _tts_current_gen(self.tts) if speak else None
         self._refresh_keys()
@@ -1982,6 +2061,9 @@ class WinGeminiAPIEngine:
         self._interrupted = False
         self.last_used_ts = start_ts
 
+        def _is_cancelled() -> bool:
+            return self._interrupted or (cancel_event is not None and cancel_event.is_set())
+
         all_models = [self.model, *self.fallback_models]
         if self.fallback_models:
             candidate_models = [
@@ -1997,23 +2079,24 @@ class WinGeminiAPIEngine:
 
         prefix_clean = str(context_prefix).strip() if context_prefix else ""
         outgoing_text = f"{prefix_clean}\n\n{text}" if prefix_clean else text
-        user_parts: list[dict[str, Any]] = [{"text": outgoing_text}]
-        attached_image = False
-        for p in image_paths or ():
-            if not p:
-                continue
-            resolved = Path(p)
-            if resolved.is_file():
-                b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
-                user_parts.append(
-                    {
-                        "inlineData": {
-                            "mimeType": _mime_type_for_image(resolved),
-                            "data": b64,
-                        }
-                    }
-                )
-                attached_image = True
+        user_parts, attached_image, inline_image_meta = self._build_user_parts(
+            outgoing_text,
+            image_paths=image_paths,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            inline_images=inline_images,
+        )
+        inline_log_summary = (
+            f" inline_images={','.join(f'{m}:{n}B' for m, n in inline_image_meta)}"
+            if inline_image_meta
+            else ""
+        )
+        if inline_image_meta:
+            logger.debug(
+                "[Hydrogen] attached %d ephemeral inline image(s): %s",
+                len(inline_image_meta),
+                ",".join(f"{m}:{n}B" for m, n in inline_image_meta),
+            )
 
         lvl = (thinking_level or "").strip().lower()
         resolved_level = lvl if lvl in HYDROGEN_THINKING_LEVELS else self.thinking_level
@@ -2026,6 +2109,25 @@ class WinGeminiAPIEngine:
         sticky_key: Optional[str] = None
 
         for model_idx, target_model in enumerate(candidate_models):
+            if _is_cancelled():
+                self.last_call_meta = {
+                    "model": target_model,
+                    "thinking_level": resolved_level,
+                    "use_search": bool(use_search),
+                    "attempts": total_attempts,
+                    "first_token_s": None,
+                    "elapsed_s": round(time.monotonic() - start_ts, 3),
+                    "partial": False,
+                    "error": "interrupted",
+                }
+                if inline_image_meta:
+                    logger.info(
+                        "[Hydrogen] model=%s cancelled after %.2fs%s",
+                        target_model,
+                        time.monotonic() - start_ts,
+                        inline_log_summary,
+                    )
+                return ""
             now_model = time.monotonic()
             total_rem = overall_deadline - now_model
             if total_rem <= 0:
@@ -2055,6 +2157,25 @@ class WinGeminiAPIEngine:
             saw_model_failover = False
 
             for attempt_idx in range(total_keys):
+                if _is_cancelled():
+                    self.last_call_meta = {
+                        "model": target_model,
+                        "thinking_level": resolved_level,
+                        "use_search": bool(use_search),
+                        "attempts": total_attempts,
+                        "first_token_s": None,
+                        "elapsed_s": round(time.monotonic() - start_ts, 3),
+                        "partial": False,
+                        "error": "interrupted",
+                    }
+                    if inline_image_meta:
+                        logger.info(
+                            "[Hydrogen] model=%s cancelled after %.2fs%s",
+                            target_model,
+                            time.monotonic() - start_ts,
+                            inline_log_summary,
+                        )
+                    return ""
                 rem_initial = model_initial_deadline - time.monotonic()
                 if rem_initial <= 0 or (
                     attempt_idx > 0 and rem_initial < min(_MIN_HYDROGEN_RETRY_BUDGET_S, model_init_budget * 0.25)
@@ -2097,10 +2218,21 @@ class WinGeminiAPIEngine:
                     )
                 )
                 self._active_task = task
+                cancel_watcher: Optional[asyncio.Task[None]] = None
+                if cancel_event is not None:
+
+                    async def _watch_cancel(target_task: asyncio.Task[Any], ev: threading.Event) -> None:
+                        while not target_task.done():
+                            if ev.is_set():
+                                target_task.cancel()
+                                return
+                            await asyncio.sleep(0.02)
+
+                    cancel_watcher = asyncio.create_task(_watch_cancel(task, cancel_event))
                 try:
                     final_reply, emitted_audio, fail_reason, has_visible_output, first_token_ts = await task
                 except asyncio.CancelledError:
-                    if self._interrupted:
+                    if _is_cancelled():
                         self.last_call_meta = {
                             "model": target_model,
                             "thinking_level": resolved_level,
@@ -2111,6 +2243,13 @@ class WinGeminiAPIEngine:
                             "partial": False,
                             "error": "interrupted",
                         }
+                        if inline_image_meta:
+                            logger.info(
+                                "[Hydrogen] model=%s cancelled after %.2fs%s",
+                                target_model,
+                                time.monotonic() - start_ts,
+                                inline_log_summary,
+                            )
                         return ""
                     raise
                 except (httpx.HTTPError, TimeoutError, OSError) as exc:
@@ -2121,7 +2260,7 @@ class WinGeminiAPIEngine:
                         model_name=(target_model if has_fallback_chain else None),
                     )
                     logger.warning(
-                        "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, thinking=%s, search=%s)",
+                        "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, thinking=%s, search=%s%s)",
                         target_model,
                         len(attempted),
                         total_keys,
@@ -2129,11 +2268,39 @@ class WinGeminiAPIEngine:
                         time.monotonic() - attempt_start,
                         resolved_level,
                         use_search,
+                        inline_log_summary,
                     )
                     continue
                 finally:
+                    if cancel_watcher is not None:
+                        cancel_watcher.cancel()
+                        try:
+                            await cancel_watcher
+                        except asyncio.CancelledError:
+                            if not cancel_watcher.cancelled():
+                                raise
                     if self._active_task is task:
                         self._active_task = None
+
+                if cancel_event is not None and cancel_event.is_set():
+                    self.last_call_meta = {
+                        "model": target_model,
+                        "thinking_level": resolved_level,
+                        "use_search": bool(use_search),
+                        "attempts": total_attempts,
+                        "first_token_s": None,
+                        "elapsed_s": round(time.monotonic() - start_ts, 3),
+                        "partial": False,
+                        "error": "interrupted",
+                    }
+                    if inline_image_meta:
+                        logger.info(
+                            "[Hydrogen] model=%s cancelled after %.2fs%s",
+                            target_model,
+                            time.monotonic() - start_ts,
+                            inline_log_summary,
+                        )
+                    return ""
 
                 now_done = time.monotonic()
                 elapsed_total = now_done - start_ts
@@ -2159,7 +2326,7 @@ class WinGeminiAPIEngine:
                     }
                     if target_model != self.model:
                         logger.info(
-                            "[Hydrogen] model=%s (fallback from %s) thinking=%s search=%s attempts=%d first_token=%.2fs elapsed=%.2fs chars=%d",
+                            "[Hydrogen] model=%s (fallback from %s) thinking=%s search=%s attempts=%d first_token=%.2fs elapsed=%.2fs chars=%d%s",
                             target_model,
                             self.model,
                             resolved_level,
@@ -2168,10 +2335,11 @@ class WinGeminiAPIEngine:
                             first_token_s if first_token_s is not None else elapsed_total,
                             elapsed_total,
                             len(final_reply),
+                            inline_log_summary,
                         )
                     else:
                         logger.info(
-                            "[Hydrogen] model=%s thinking=%s search=%s attempts=%d first_token=%.2fs elapsed=%.2fs chars=%d",
+                            "[Hydrogen] model=%s thinking=%s search=%s attempts=%d first_token=%.2fs elapsed=%.2fs chars=%d%s",
                             target_model,
                             resolved_level,
                             use_search,
@@ -2179,6 +2347,7 @@ class WinGeminiAPIEngine:
                             first_token_s if first_token_s is not None else elapsed_total,
                             elapsed_total,
                             len(final_reply),
+                            inline_log_summary,
                         )
                     return final_reply
 
@@ -2200,13 +2369,14 @@ class WinGeminiAPIEngine:
                         "error": fail_reason,
                     }
                     logger.warning(
-                        "[Hydrogen] partial response preserved after %s (model=%s thinking=%s first_token=%.2fs elapsed=%.2fs chars=%d; no fallback)",
+                        "[Hydrogen] partial response preserved after %s (model=%s thinking=%s first_token=%.2fs elapsed=%.2fs chars=%d%s; no fallback)",
                         fail_reason,
                         target_model,
                         resolved_level,
                         first_token_s if first_token_s is not None else elapsed_total,
                         elapsed_total,
                         len(final_reply),
+                        inline_log_summary,
                     )
                     return final_reply
 
@@ -2219,7 +2389,7 @@ class WinGeminiAPIEngine:
                         model_name=(target_model if has_fallback_chain else None),
                     )
                 logger.warning(
-                    "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, remaining_init=%.2fs, thinking=%s, search=%s)",
+                    "[Hydrogen] model=%s attempt %d/%d failed (%s, elapsed=%.2fs, remaining_init=%.2fs, thinking=%s, search=%s%s)",
                     target_model,
                     len(attempted),
                     total_keys,
@@ -2228,6 +2398,7 @@ class WinGeminiAPIEngine:
                     max(0.0, model_initial_deadline - now_done),
                     resolved_level,
                     use_search,
+                    inline_log_summary,
                 )
                 if is_model_fail:
                     self._mark_model_cooldown(target_model, fail_reason, now_done, use_search=bool(use_search))
@@ -2266,6 +2437,36 @@ class WinGeminiAPIEngine:
             "error": last_reason,
         }
         raise HydrogenUnavailableError(f"Hydrogen unavailable ({last_reason})")
+
+    async def ask_with_ephemeral_image(
+        self,
+        prompt: str,
+        png_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        cancel_event: Optional[threading.Event] = None,
+        speak: bool = False,
+        timeout_s: Optional[float] = None,
+        initial_timeout_s: Optional[float] = None,
+        use_search: bool = False,
+        thinking_level: Optional[str] = None,
+        stateless: bool = True,
+        context_prefix: Optional[str] = None,
+    ) -> str:
+        """Submit an ephemeral in-memory image crop without writing any file to disk."""
+        return await self.send_prompt(
+            prompt,
+            speak=speak,
+            timeout_s=timeout_s,
+            initial_timeout_s=initial_timeout_s,
+            image_bytes=png_bytes,
+            image_mime=mime_type,
+            use_search=use_search,
+            thinking_level=thinking_level,
+            stateless=stateless,
+            context_prefix=context_prefix,
+            cancel_event=cancel_event,
+        )
 
     async def interrupt(self) -> None:
         self._interrupted = True

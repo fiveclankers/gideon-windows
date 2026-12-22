@@ -12,7 +12,7 @@ import array
 import asyncio
 import base64
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from difflib import SequenceMatcher
 import inspect
@@ -580,6 +580,7 @@ class DictationResult:
     backend: str
     sessions: tuple[LiveSessionResult, ...]
     fallback_reason: str = ""
+    timing: dict[str, Any] = field(default_factory=dict)
 
 
 class GeminiTranscribeLiveSession:
@@ -1396,7 +1397,22 @@ class ContinuousLiveTranscriber:
 
     def resolve(self, pcm: bytes, fallback: Callable[[], str], backend: str) -> DictationResult:
         if self.cancelled:
-            return DictationResult("", "", (), "cancelled")
+            return DictationResult("", "", (), "cancelled", {
+                "live_final_ms": None,
+                "live_completed": False,
+                "batch_started": False,
+                "batch_parallel": False,
+                "batch_start_offset_ms": None,
+                "batch_duration_ms": None,
+                "batch_finish_offset_ms": None,
+                "hedge_delay_ms": 0.0,
+                "hedge_cutover_ms": 0.0,
+                "hedge_early_win": False,
+                "resolve_total_ms": 0.0,
+                "rollovers": max(0, len(self.pending) - 1),
+                "winning_backend": "",
+                "fallback_reason": "cancelled",
+            })
         self._resolved = True
         if self.next_session:
             self.next_session.cancel()
@@ -1421,17 +1437,63 @@ class ContinuousLiveTranscriber:
         except ValueError:
             hedge_cutover_s = 1.35
 
-        t_resolve = time.monotonic()
+        t_resolve_perf = time.perf_counter()
+        timing_lock = threading.Lock()
+        timing_state: dict[str, Any] = {
+            "live_final_ms": None,
+            "live_completed": False,
+            "batch_started": False,
+            "batch_parallel": False,
+            "batch_start_offset_ms": None,
+            "batch_duration_ms": None,
+            "batch_finish_offset_ms": None,
+            "hedge_delay_ms": round(max(0.0, hedge_delay_s) * 1000.0, 1),
+            "hedge_cutover_ms": round(max(0.0, hedge_cutover_s) * 1000.0, 1),
+            "hedge_early_win": False,
+            "resolve_total_ms": 0.0,
+            "rollovers": max(0, len(self.pending) - 1),
+            "winning_backend": "",
+            "fallback_reason": "",
+        }
+
+        def _snapshot_timing(*, winning_backend: str, fallback_reason: str, early_win: bool) -> dict[str, Any]:
+            with timing_lock:
+                snap = dict(timing_state)
+            snap["hedge_early_win"] = bool(early_win)
+            snap["resolve_total_ms"] = round((time.perf_counter() - t_resolve_perf) * 1000.0, 1)
+            snap["winning_backend"] = winning_backend
+            snap["fallback_reason"] = fallback_reason
+            return snap
+
+        def _run_fallback_timed(parallel: bool) -> str:
+            t_start = time.perf_counter()
+            start_offset_ms = round((t_start - t_resolve_perf) * 1000.0, 1)
+            with timing_lock:
+                timing_state["batch_started"] = True
+                timing_state["batch_parallel"] = bool(parallel)
+                timing_state["batch_start_offset_ms"] = start_offset_ms
+            try:
+                return fallback()
+            finally:
+                t_end = time.perf_counter()
+                with timing_lock:
+                    timing_state["batch_duration_ms"] = round((t_end - t_start) * 1000.0, 1)
+                    timing_state["batch_finish_offset_ms"] = round((t_end - t_resolve_perf) * 1000.0, 1)
+
         if futures and pcm and hedge_delay_s > 0.0:
             _done, not_done = wait_futures(futures, timeout=hedge_delay_s)
-            if not_done:
+            if not not_done:
+                with timing_lock:
+                    timing_state["live_final_ms"] = round((time.perf_counter() - t_resolve_perf) * 1000.0, 1)
+                    timing_state["live_completed"] = True
+            else:
                 # Start hedged batch fallback in parallel so a stalled Gemini tail
                 # doesn't incur a full serial 3.5s timeout + Groq upload delay.
                 hedge_future = Future()
 
                 def _run_hedge() -> None:
                     try:
-                        hedge_future.set_result(fallback())
+                        hedge_future.set_result(_run_fallback_timed(parallel=True))
                     except BaseException as exc:
                         hedge_future.set_exception(exc)
                     finally:
@@ -1439,7 +1501,7 @@ class ContinuousLiveTranscriber:
 
                 threading.Thread(target=_run_hedge, name="dict-hedge", daemon=True).start()
                 while not_done:
-                    elapsed = time.monotonic() - t_resolve
+                    elapsed = time.perf_counter() - t_resolve_perf
                     if hedge_done_ev.is_set() and elapsed >= hedge_cutover_s:
                         # Gemini is still stuck well past normal completion and Groq returned usable text.
                         try:
@@ -1453,17 +1515,29 @@ class ContinuousLiveTranscriber:
                             break
                     step = 0.05
                     _d2, not_done = wait_futures(list(not_done), timeout=step)
+                if not not_done and not hedge_early_win:
+                    with timing_lock:
+                        timing_state["live_final_ms"] = round((time.perf_counter() - t_resolve_perf) * 1000.0, 1)
+                        timing_state["live_completed"] = True
 
         self.pool.shutdown(wait=not hedge_early_win)
+        if not hedge_early_win and futures:
+            with timing_lock:
+                if timing_state["live_final_ms"] is None:
+                    timing_state["live_final_ms"] = round((time.perf_counter() - t_resolve_perf) * 1000.0, 1)
+                    timing_state["live_completed"] = True
+
         if hedge_early_win and hedge_future is not None:
             logger.warning(
                 "[Dictation] rollovers=%d fallback=tail_timeout (hedged cutover at %.2fs)",
                 max(0, len(self.pending) - 1),
-                time.monotonic() - t_resolve,
+                time.perf_counter() - t_resolve_perf,
             )
             if self.on_recovering:
                 self.on_recovering()
-            self.result = DictationResult(hedge_future.result(), backend, (), "tail_timeout")
+            fb_text = hedge_future.result()
+            timing = _snapshot_timing(winning_backend=backend, fallback_reason="tail_timeout", early_win=True)
+            self.result = DictationResult(fb_text, backend, (), "tail_timeout", timing)
             return self.result
 
         sessions = tuple(f.result() for _, f in self.pending)
@@ -1494,10 +1568,12 @@ class ContinuousLiveTranscriber:
             logger.warning("[Dictation] rollovers=%d fallback=%s", max(0, len(sessions)-1), reason)
             if self.on_recovering:
                 self.on_recovering()
-            fb_text = hedge_future.result() if hedge_future is not None else fallback()
-            self.result = DictationResult(fb_text, backend, sessions, reason)
+            fb_text = hedge_future.result() if hedge_future is not None else _run_fallback_timed(parallel=False)
+            timing = _snapshot_timing(winning_backend=backend, fallback_reason=reason, early_win=False)
+            self.result = DictationResult(fb_text, backend, sessions, reason, timing)
         else:
-            self.result = DictationResult(text, "gemini_transcribe_live", sessions)
+            timing = _snapshot_timing(winning_backend="gemini_transcribe_live", fallback_reason="", early_win=False)
+            self.result = DictationResult(text, "gemini_transcribe_live", sessions, "", timing)
         return self.result
 
 
@@ -1510,6 +1586,7 @@ class WinSTT:
         self._live_key_lock = threading.Lock()
         self._live_key_index = 0
         self._live_key_cooldowns: dict[str, float] = {}
+        self.last_dictation_timing: dict[str, Any] = {}
 
     def close(self) -> None:
         if self._http is not None:
@@ -1650,10 +1727,14 @@ class WinSTT:
             result = live_session.resolve(
                 fallback_pcm, lambda: self.transcribe_pcm(fallback_pcm, sample_rate=sample_rate, channels=channels),
                 self._batch_backend())
+            self.last_dictation_timing = dict(result.timing)
             return result.text, result.backend
+        t0 = time.perf_counter()
+        live_final_ms: Optional[float] = None
         if live_session is not None:
             wait_s = 3.5 if getattr(live_session, "_continuous", False) else 2.5
             live_text = live_session.finish(timeout_s=wait_s)
+            live_final_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if live_text and not is_hallucination(live_text):
                 if not self._live_transcript_looks_truncated(
                     live_session,
@@ -1662,9 +1743,39 @@ class WinSTT:
                     sample_rate=sample_rate,
                     channels=channels,
                 ):
+                    self.last_dictation_timing = {
+                        "live_final_ms": live_final_ms,
+                        "live_completed": True,
+                        "batch_started": False,
+                        "batch_parallel": False,
+                        "batch_start_offset_ms": None,
+                        "batch_duration_ms": None,
+                        "batch_finish_offset_ms": None,
+                        "hedge_early_win": False,
+                        "resolve_total_ms": live_final_ms,
+                        "rollovers": 0,
+                        "winning_backend": "gemini_transcribe_live",
+                        "fallback_reason": "",
+                    }
                     return live_text.strip(), "gemini_transcribe_live"
+        t_fb = time.perf_counter()
         fallback_text = self.transcribe_pcm(fallback_pcm, sample_rate=sample_rate, channels=channels)
+        t_end = time.perf_counter()
         fallback_backend = self._batch_backend() if self.backend == "live" else self.active_backend()
+        self.last_dictation_timing = {
+            "live_final_ms": live_final_ms,
+            "live_completed": live_session is not None,
+            "batch_started": True,
+            "batch_parallel": False,
+            "batch_start_offset_ms": round((t_fb - t0) * 1000.0, 1),
+            "batch_duration_ms": round((t_end - t_fb) * 1000.0, 1),
+            "batch_finish_offset_ms": round((t_end - t0) * 1000.0, 1),
+            "hedge_early_win": False,
+            "resolve_total_ms": round((t_end - t0) * 1000.0, 1),
+            "rollovers": 0,
+            "winning_backend": fallback_backend,
+            "fallback_reason": f"live_stt_fallback:{fallback_backend}" if live_session is not None else "",
+        }
         return fallback_text, fallback_backend
 
     def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1) -> str:

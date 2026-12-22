@@ -165,18 +165,18 @@ def record_diagnostic_event(
         def _redact(text: str) -> str:  # type: ignore[misc]
             return text
 
-    def _clean(val: Any, limit: int = 240) -> Any:
+    def _clean(val: Any, limit: int = 240, max_keys: int = 8) -> Any:
         if val is None or isinstance(val, (bool, int, float)):
             return val
         if isinstance(val, (bytes, bytearray)):
             return f"<{len(val)} bytes>"
         if isinstance(val, dict):
             out: dict[str, Any] = {}
-            for k, v in list(val.items())[:8]:
+            for k, v in list(val.items())[:max_keys]:
                 if str(k).startswith("_image_"):
                     out[str(k)] = f"<{len(v) if isinstance(v, (bytes, bytearray)) else 0} bytes>"
                 else:
-                    out[str(k)] = _clean(v, limit=120)
+                    out[str(k)] = _clean(v, limit=120, max_keys=8)
             return out
         return _redact(" ".join(str(val).split()))[:limit]
 
@@ -200,7 +200,7 @@ def record_diagnostic_event(
     if elapsed_ms is not None:
         entry["elapsed_ms"] = round(float(elapsed_ms), 1)
     if args:
-        entry["args"] = _clean(args)
+        entry["args"] = _clean(args, max_keys=24 if event == "dictation_timing" else 8)
     if detail:
         entry["detail"] = _clean(detail, limit=240)
     if error:
@@ -549,6 +549,7 @@ class WinSignalBus:
         self.active_model: str = ""
         self.activity: Optional[dict[str, Any]] = None
         self.background_job: dict[str, Any] = {}
+        self.elapsed_s: Optional[float] = None
         self.background_job_provider: Optional[Callable[[], Optional[dict[str, Any]]]] = None
         self.codex_activity_observer: Optional[Callable[[str, Optional[dict[str, Any]]], None]] = None
         self.hot_mic_until = 0.0
@@ -595,6 +596,8 @@ class WinSignalBus:
                 "ts": round(time.time(), 3),
                 "pid": os.getpid(),
             }
+            if self.elapsed_s is not None:
+                snap["elapsed_s"] = round(max(0.0, float(self.elapsed_s)), 1)
             if self.background_job:
                 snap["background_job_active"] = bool(self.background_job.get("background_job_active"))
                 snap["elapsed_s"] = float(self.background_job.get("elapsed_s") or 0.0)
@@ -813,6 +816,7 @@ class WinSignalBus:
         heartbeat: Optional[dict] = None,
         activity: Optional[dict[str, Any]] = None,
         background_job: Optional[dict[str, Any]] = None,
+        elapsed_s: Optional[float] = None,
     ) -> None:
         if engine == "codex" and state == "thinking" and self.codex_activity_observer is not None:
             try:
@@ -869,6 +873,12 @@ class WinSignalBus:
 
             if heartbeat is not None or state != "transcribing" or engine == "dictation":
                 self.recording = heartbeat or {}
+            if elapsed_s is not None:
+                self.elapsed_s = max(0.0, float(elapsed_s))
+            elif heartbeat is not None and "elapsed_s" in heartbeat:
+                self.elapsed_s = None
+            elif state == "idle" or (engine is not None and engine != "dictation"):
+                self.elapsed_s = None
             self.state = state
             if state == "idle" and (
                 not detail
@@ -1177,6 +1187,7 @@ class DictationRecording:
         self.frames: list[bytes] = []
         self.samples = self.overflows = self.seq = 0
         self.last_frame = time.monotonic()
+        self.created_mono = self.last_frame
         self.created_perf = time.perf_counter()
         self.first_frame_perf: Optional[float] = None
         self.release_perf: Optional[float] = None
@@ -1237,13 +1248,15 @@ class DictationRecording:
     def heartbeat(self, now):
         self.seq += 1
         age = max(0, round((now - self.last_frame) * 1000))
+        elapsed_s = round(max(0.0, now - self.created_mono), 1)
         health = "Mic stalled" if age > 1750 else "healthy"
         stream = getattr(self.session, "health", "healthy") if self.session else "Local audio"
         if not isinstance(stream, str):
             stream = "healthy"
         return dict(recording_id=self.recording_id, recording_active=not self.closed, locked=self.locked,
                     capture_health=health, stream_health=stream, captured_samples=self.samples,
-                    last_frame_age_ms=age, heartbeat_seq=self.seq, overflows=self.overflows)
+                    last_frame_age_ms=age, heartbeat_seq=self.seq, overflows=self.overflows,
+                    elapsed_s=elapsed_s)
 
     def _write(self):
         try:
@@ -1297,6 +1310,11 @@ class DictationRecording:
     def retain(self):
         self.writer.join()
         if self.write_failed or not self.path.exists():
+            return False
+        try:
+            if self.path.stat().st_size <= 44:
+                return False
+        except OSError:
             return False
         for stale in sorted(self.path.parent.glob("*.wav"), reverse=True)[10:]:
             try:
@@ -8982,6 +9000,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     recording_ref: list[Optional[DictationRecording]] = [None]
     dictation_job_q: queue.Queue[Optional[DictationRecording]] = queue.Queue()
     finishing = [None]
+    finishing_start_mono = [0.0]
 
     async def _capture_heartbeat():
         while True:
@@ -8991,29 +9010,27 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 rec = recording_ref[0]
                 if rec and rec.epoch == ptt_epoch_ref[0] and not rec.closed:
                     beat = rec.heartbeat(time.monotonic())
-                    detail = beat["capture_health"]
-                    if detail == "healthy":
-                        detail = beat["stream_health"]
-                    if detail == "healthy":
-                        detail = "Transcribing (Locked)" if rec.locked else "Transcribing"
-                    health_map = {
-                        "Mic stalled": ("error", "mic_stalled", "mic_stalled", "error"),
-                        "Live stalled": ("recovery", "live_stalled", "live_stalled", "retrying"),
-                        "Retrying": ("recovery", "retrying", "retrying", "retrying"),
-                        "Local audio": ("recovery", "local_audio", "degraded", "retrying"),
-                    }
-                    if detail in health_map:
-                        dom, act_name, h_val, ph_val = health_map[detail]
+                    cap_health = beat["capture_health"]
+                    stream_health = beat["stream_health"]
+                    if cap_health == "Mic stalled":
+                        detail = "Mic stalled"
                         hb_act = HudActivity(
                             operation_id=rec.recording_id,
                             mode="dictation",
-                            domain=dom,
-                            action=act_name,
-                            phase=ph_val,
+                            domain="error",
+                            action="mic_stalled",
+                            phase="error",
                             locked=bool(rec.locked),
-                            health=h_val,
+                            health="mic_stalled",
                         ).to_dict()
                     else:
+                        detail = "Transcribing (Locked)" if rec.locked else "Transcribing"
+                        if stream_health in {"Live stalled", "Retrying"}:
+                            sub_status = "Reconnecting"
+                        elif stream_health == "Local audio":
+                            sub_status = "Recording locally"
+                        else:
+                            sub_status = ""
                         hb_act = HudActivity(
                             operation_id=rec.recording_id,
                             mode="dictation",
@@ -9021,10 +9038,31 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                             action="recording",
                             phase="running",
                             locked=bool(rec.locked),
+                            target=sub_status,
+                            health="healthy",
                         ).to_dict()
                     hb_state_call = ("transcribing", {"detail": detail, "heartbeat": beat, "activity": hb_act})
-                elif finishing[0] == ptt_epoch_ref[0] and daemon.bus.detail in {"Finalizing", "Recovering"}:
-                    hb_state_call = ("transcribing", {"detail": daemon.bus.detail, "engine": "dictation"})
+                elif finishing[0] == ptt_epoch_ref[0] and daemon.bus.detail in {
+                    "Finalizing",
+                    "Finalizing Live",
+                    "Recovering",
+                    "Transcribing recorded audio",
+                }:
+                    post_elapsed = (
+                        round(max(0.0, time.monotonic() - finishing_start_mono[0]), 1)
+                        if finishing_start_mono[0] > 0.0
+                        else 0.0
+                    )
+                    keep_act = dict(daemon.bus.activity) if daemon.bus.activity else None
+                    hb_state_call = (
+                        "transcribing",
+                        {
+                            "detail": daemon.bus.detail,
+                            "engine": "dictation",
+                            "activity": keep_act,
+                            "elapsed_s": post_elapsed,
+                        },
+                    )
             # Publish HUD heartbeat OUTSIDE ptt_state_lock so hotkey callbacks never wait on state I/O.
             if hb_state_call is not None:
                 daemon.bus.set_state(hb_state_call[0], **hb_state_call[1])
@@ -9055,7 +9093,34 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     logger.exception("[Dictation] Failed recording %s", rec.recording_id)
                     saved = rec.retain()
                     if rec.epoch == ptt_epoch_ref[0]:
-                        daemon.bus.set_state("transcribing", detail="Audio saved" if saved else "Audio failed", engine="dictation")
+                        if saved:
+                            daemon.bus.set_state(
+                                "transcribing",
+                                detail="Audio saved",
+                                engine="dictation",
+                                activity=HudActivity(
+                                    operation_id=rec.recording_id,
+                                    mode="dictation",
+                                    domain="recovery",
+                                    action="audio_saved",
+                                    phase="recovering",
+                                    health="degraded",
+                                ).to_dict(),
+                            )
+                        else:
+                            daemon.bus.set_state(
+                                "error",
+                                detail="Audio failed",
+                                engine="dictation",
+                                activity=HudActivity(
+                                    operation_id=rec.recording_id,
+                                    mode="dictation",
+                                    domain="error",
+                                    action="audio_failed",
+                                    phase="error",
+                                    health="error",
+                                ).to_dict(),
+                            )
                         time.sleep(2.0)
                         if rec.epoch == ptt_epoch_ref[0]:
                             daemon.bus.set_state("idle")
@@ -9118,17 +9183,18 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
 
         def recovering():
             if rec.epoch == ptt_epoch_ref[0]:
+                finishing_start_mono[0] = time.monotonic()
                 daemon.bus.set_state(
                     "transcribing",
-                    detail="Recovering",
+                    detail="Transcribing recorded audio",
                     engine="dictation",
+                    elapsed_s=0.0,
                     activity=HudActivity(
                         operation_id=rec.recording_id,
                         mode="dictation",
-                        domain="recovery",
-                        action="recovering",
-                        phase="recovering",
-                        health="retrying",
+                        domain="dictation",
+                        action="transcribing_audio",
+                        phase="finalizing",
                     ).to_dict(),
                 )
 
@@ -9140,6 +9206,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             if stt_session is not None
             else daemon.stt.active_backend()
         )
+        stt_timing: dict[str, Any] = {}
         if stt_session is not None:
             raw_text, used_backend = daemon.stt.transcribe_with_live_fallback(
                 stt_session,
@@ -9147,11 +9214,32 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 sample_rate=capture.sample_rate,
                 channels=1,
             )
+            if isinstance(stt_session, ContinuousLiveTranscriber) and stt_session.result is not None:
+                stt_timing = dict(stt_session.result.timing or {})
+            elif isinstance(getattr(daemon.stt, "last_dictation_timing", None), dict):
+                stt_timing = dict(daemon.stt.last_dictation_timing)
             logger.info("[Dictation] Transcribed %.2fs clip via %s", dur_s, used_backend)
         else:
             used_backend = daemon.stt.active_backend()
+            recovering()
             logger.info("[Dictation] Transcribing %.2fs clip via %s", dur_s, used_backend)
+            t_batch = time.perf_counter()
             raw_text = daemon.stt.transcribe_pcm(pcm, sample_rate=capture.sample_rate, channels=1)
+            batch_ms = round((time.perf_counter() - t_batch) * 1000.0, 1)
+            stt_timing = {
+                "live_final_ms": None,
+                "live_completed": False,
+                "batch_started": True,
+                "batch_parallel": False,
+                "batch_start_offset_ms": 0.0,
+                "batch_duration_ms": batch_ms,
+                "batch_finish_offset_ms": batch_ms,
+                "hedge_early_win": False,
+                "resolve_total_ms": batch_ms,
+                "rollovers": 0,
+                "winning_backend": used_backend,
+                "fallback_reason": "",
+            }
         stt_s = time.monotonic() - t_stt
         text = str(raw_text or "").strip()
         if not text:
@@ -9172,6 +9260,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             logger.warning("[Dictation] Snippet lookup failed: %s", exc)
         text_to_paste = str(snippet_match["value"]) if snippet_match is not None else text
         trailing_space = snippet_match is None
+        t_paste = time.perf_counter()
         try:
             paste_res = win_tools.paste_text(
                 text_to_paste,
@@ -9180,6 +9269,13 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             )
         except Exception as exc:
             paste_res = {"ok": False, "error": str(exc)}
+        t_paste_done = time.perf_counter()
+        paste_ms = round((t_paste_done - t_paste) * 1000.0, 1)
+        stop_to_paste_ms = (
+            round((t_paste_done - rec.release_perf) * 1000.0, 1)
+            if rec.release_perf is not None
+            else None
+        )
         snippet_tag = f"snippet:{snippet_match['trigger']}" if snippet_match is not None else ""
         if isinstance(paste_res, dict) and paste_res.get("ok"):
             rec.writer.join()
@@ -9203,6 +9299,68 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
 
         if outcome != "ok":
             rec.retain()
+        fallback_reason = (
+            stt_session.result.fallback_reason
+            if isinstance(stt_session, ContinuousLiveTranscriber) and stt_session.result
+            else (
+                str(stt_timing.get("fallback_reason") or f"live_stt_fallback:{used_backend}")
+                if stt_session is not None and used_backend != "gemini_transcribe_live"
+                else str(stt_timing.get("fallback_reason") or "")
+            )
+        )
+        timing_payload: dict[str, Any] = {
+            "recording_id": rec.recording_id,
+            "outcome": outcome,
+            "winning_backend": used_backend,
+            "fallback_reason": fallback_reason,
+            "captured_s": round(dur_s, 2),
+            "active_s": round(active_s, 2),
+            "overflows": rec.overflows,
+            "rollovers": int(stt_timing.get("rollovers") or 0),
+            "up_to_start_ms": up_to_start_ms,
+            "live_completed": bool(stt_timing.get("live_completed", False)),
+            "live_final_ms": stt_timing.get("live_final_ms"),
+            "batch_started": bool(stt_timing.get("batch_started", False)),
+            "batch_parallel": bool(stt_timing.get("batch_parallel", False)),
+            "batch_start_offset_ms": stt_timing.get("batch_start_offset_ms"),
+            "batch_duration_ms": stt_timing.get("batch_duration_ms"),
+            "batch_finish_offset_ms": stt_timing.get("batch_finish_offset_ms"),
+            "hedge_delay_ms": stt_timing.get("hedge_delay_ms"),
+            "hedge_cutover_ms": stt_timing.get("hedge_cutover_ms"),
+            "hedge_early_win": bool(stt_timing.get("hedge_early_win", False)),
+            "resolve_total_ms": stt_timing.get("resolve_total_ms"),
+            "paste_ms": paste_ms,
+            "stop_to_paste_ms": stop_to_paste_ms,
+        }
+        logger.info(
+            "[DictationTiming] id=%s outcome=%s backend=%s fallback=%s "
+            "captured=%.2fs active=%.2fs overflows=%d rollovers=%d "
+            "live_ms=%s batch_parallel=%s batch_start_ms=%s batch_ms=%s "
+            "hedge_early=%s resolve_ms=%s paste_ms=%.1f stop_to_paste_ms=%s",
+            rec.recording_id,
+            outcome,
+            used_backend,
+            fallback_reason or "-",
+            dur_s,
+            active_s,
+            rec.overflows,
+            timing_payload["rollovers"],
+            timing_payload["live_final_ms"],
+            timing_payload["batch_parallel"],
+            timing_payload["batch_start_offset_ms"],
+            timing_payload["batch_duration_ms"],
+            timing_payload["hedge_early_win"],
+            timing_payload["resolve_total_ms"],
+            paste_ms,
+            stop_to_paste_ms,
+        )
+        record_diagnostic_event(
+            "dictation_timing",
+            component="dictation",
+            ok=(outcome == "ok"),
+            elapsed_ms=stop_to_paste_ms if stop_to_paste_ms is not None else stt_s * 1000.0,
+            args=timing_payload,
+        )
         if snippet_match is not None:
             logger.info("[Dictation] (%s, %.2fs) -> snippet:%r (mode=%s)", detail, stt_s, snippet_match["trigger"], snippet_match.get("mode", ""))
         else:
@@ -9381,6 +9539,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             reply="",
             engine=stt_engine,
             model=stt_model,
+            heartbeat=rec.heartbeat(time.monotonic()),
             activity=HudActivity(
                 operation_id=str(recording_id or f"dict-{dict_epoch}"),
                 mode="dictation",
@@ -9388,6 +9547,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 action="recording",
                 phase="running",
                 locked=False,
+                health="healthy",
             ).to_dict(),
         )
 
@@ -9447,14 +9607,32 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 ptt_epoch_ref[0] == dict_epoch
                 and capture._ptt_active.is_set()
                 and dictation_turn_active_ref[0]
-                and daemon.bus.detail != "Finalizing"
+                and daemon.bus.detail not in {"Finalizing", "Finalizing Live", "Transcribing recorded audio"}
             ):
+                barge_rec = recording_ref[0]
+                barge_locked = bool(dictation_locked_ref[0])
+                barge_hb = barge_rec.heartbeat(time.monotonic()) if barge_rec is not None and not barge_rec.closed else None
+                barge_act = (
+                    HudActivity(
+                        operation_id=barge_rec.recording_id,
+                        mode="dictation",
+                        domain="dictation",
+                        action="recording",
+                        phase="running",
+                        locked=barge_locked,
+                        health="healthy",
+                    ).to_dict()
+                    if barge_rec is not None and not barge_rec.closed
+                    else None
+                )
                 daemon.bus.set_state(
                     "transcribing",
-                    detail="Transcribing (Locked)" if dictation_locked_ref[0] else "Transcribing",
+                    detail="Transcribing (Locked)" if barge_locked else "Transcribing",
                     reply="",
                     engine=stt_engine,
                     model=stt_model,
+                    heartbeat=barge_hb,
+                    activity=barge_act,
                 )
 
         def _schedule_dictation_barge_in() -> None:
@@ -9486,6 +9664,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             reply="",
             engine="gemini_transcribe_live" if live_stt_enabled else daemon.stt.active_backend(),
             model="gemini-transcribe-live-1" if live_stt_enabled else daemon.stt.active_backend(),
+            heartbeat=rec.heartbeat(time.monotonic()),
             activity=HudActivity(
                 operation_id=rec.recording_id,
                 mode="dictation",
@@ -9493,6 +9672,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 action="recording",
                 phase="running",
                 locked=True,
+                health="healthy",
             ).to_dict(),
         )
 
@@ -9521,18 +9701,21 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         live_stt_enabled = bool(daemon.stt.live_streaming_enabled())
         stt_model = "gemini-transcribe-live-1" if live_stt_enabled else daemon.stt.active_backend()
         if capture._ptt_active.is_set():
+            release_detail = "Finalizing" if live_stt_enabled else "Transcribing recorded audio"
+            release_action = "finalizing" if live_stt_enabled else "transcribing_audio"
             daemon.bus.set_state(
                 "transcribing",
-                detail="Finalizing",
+                detail=release_detail,
                 transcript="",
                 reply="",
                 engine="dictation",
                 model=stt_model,
+                elapsed_s=0.0,
                 activity=HudActivity(
                     operation_id=rec.recording_id,
                     mode="dictation",
                     domain="dictation",
-                    action="finalizing",
+                    action=release_action,
                     phase="finalizing",
                 ).to_dict(),
             )
@@ -9565,6 +9748,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             else:
                 rec.close(discard=False)
                 finishing[0] = rec.epoch
+                finishing_start_mono[0] = time.monotonic()
                 dictation_job_q.put_nowait(rec)
         else:
             rec.close(discard=True)

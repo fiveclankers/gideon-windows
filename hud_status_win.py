@@ -68,8 +68,17 @@ _TOOL_DOMAINS: frozenset[str] = frozenset({
 
 _ERROR_HEALTHS: frozenset[str] = frozenset({"error", "fatal", "mic_stalled", "offline"})
 _RECOVERY_HEALTHS: frozenset[str] = frozenset({"retrying", "stalled", "live_stalled", "degraded"})
-_DICTATION_ERROR_DETAILS: frozenset[str] = frozenset({"mic stalled", "copy failed", "audio failed"})
+_DICTATION_ERROR_DETAILS: frozenset[str] = frozenset({"mic stalled", "copy failed", "audio failed", "needs attention"})
 _DICTATION_RECOVERY_DETAILS: frozenset[str] = frozenset({"live stalled", "retrying", "local audio", "recovering", "audio saved"})
+
+
+def format_capture_elapsed(elapsed_s: float) -> str:
+    """Format elapsed capture duration as ``M:SS`` once at least 1s has passed."""
+    total = int(max(0.0, float(elapsed_s or 0.0)))
+    if total < 1:
+        return ""
+    mins, secs = divmod(total, 60)
+    return f"{mins}:{secs:02d}"
 
 
 def _clean_str(value: Any, *, max_len: int = 120) -> str:
@@ -445,6 +454,8 @@ def resolve_activity_status(
             label = "Copy failed"
         elif activity.action == "audio_failed" or detail_lc == "audio failed":
             label = "Audio failed"
+        elif activity.action == "needs_attention" or detail_lc == "needs attention":
+            label = "Needs attention"
         else:
             label = activity.target or detail or reply or "Voice pipeline error"
         return HudResolvedStatus(label, DOMAIN_ACCENTS["error"], "error", "error", 1)
@@ -466,7 +477,12 @@ def resolve_activity_status(
         return HudResolvedStatus(label, DOMAIN_ACCENTS["confirmation"], "confirm", "approval", 2)
 
     # 3. Recovery and retry
-    if (
+    is_active_healthy_dictation = (
+        activity.domain == "dictation"
+        and activity.action == "recording"
+        and activity.health not in _ERROR_HEALTHS
+    )
+    if not is_active_healthy_dictation and (
         activity.phase in {"recovering", "retrying"}
         or activity.domain == "recovery"
         or activity.health in _RECOVERY_HEALTHS
@@ -494,14 +510,20 @@ def resolve_activity_status(
 
     # 5. Dictation lifecycle
     if state_lc == "transcribing" or activity.domain == "dictation" or activity.mode == "dictation":
-        if activity.action in {"stopping", "finalizing"} or activity.phase == "finalizing" or detail_lc == "finalizing":
-            return HudResolvedStatus("Finishing", DOMAIN_ACCENTS["dictation"], "mic", "silence", 5)
+        if activity.action == "transcribing_audio" or detail_lc == "transcribing recorded audio":
+            return HudResolvedStatus("Transcribing recorded audio", DOMAIN_ACCENTS["dictation"], "mic", "silence", 5)
+        if activity.action in {"stopping", "finalizing", "finalizing_live"} or activity.phase == "finalizing" or detail_lc in {"finalizing", "finalizing live"}:
+            return HudResolvedStatus("Finalizing Live", DOMAIN_ACCENTS["dictation"], "mic", "silence", 5)
         if activity.action == "pasting" or detail_lc in {"stopping", "pasting..."}:
             return HudResolvedStatus("Pasting...", DOMAIN_ACCENTS["dictation"], "mic", "silence", 5)
         if activity.action == "pasted" or detail_lc == "pasted":
             return HudResolvedStatus("Pasted", DOMAIN_ACCENTS["dictation"], "check", "silence", 5)
         if activity.action == "copied" or detail_lc == "copied":
             return HudResolvedStatus("Copied", DOMAIN_ACCENTS["dictation"], "clipboard", "silence", 5)
+        if activity.action == "recording" and activity.domain == "dictation":
+            glyph = "lock" if activity.locked else "mic"
+            label = "Recording · Locked" if activity.locked else "Recording"
+            return HudResolvedStatus(label, DOMAIN_ACCENTS["dictation"], glyph, "dictation", 5)
         glyph = "lock" if activity.locked else "mic"
         return HudResolvedStatus("", DOMAIN_ACCENTS["dictation"], glyph, "dictation", 5)
 

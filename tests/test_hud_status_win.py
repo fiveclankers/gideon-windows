@@ -190,6 +190,94 @@ class TestHudStatusRegistry(unittest.TestCase):
         self.assertEqual(ok_res.precedence, 7)
         self.assertEqual(ok_res.accent_hex, "#34D399")
 
+    def test_healthy_capture_stays_purple_during_network_retries(self) -> None:
+        # Active healthy capture with retry/local sub-status keeps calm dictation purple & primary label
+        for sub_status in ("", "Reconnecting", "Recording locally"):
+            res = hs.resolve_activity_status(
+                hs.HudActivity(
+                    operation_id="rec-1",
+                    mode="dictation",
+                    domain="dictation",
+                    action="recording",
+                    phase="running",
+                    target=sub_status,
+                    locked=True,
+                    health="healthy",
+                ),
+                state="transcribing",
+            )
+            self.assertEqual(res.precedence, 5)
+            self.assertEqual(res.accent_hex, "#9B72CF")
+            self.assertEqual(res.primary_label, "Recording · Locked")
+            self.assertEqual(res.glyph_kind, "lock")
+
+        # Even if a caller passes retrying health on an active recording, non-fatal retry stays purple
+        res_retry_flag = hs.resolve_activity_status(
+            hs.HudActivity(
+                operation_id="rec-1",
+                mode="dictation",
+                domain="dictation",
+                action="recording",
+                phase="running",
+                locked=True,
+                health="retrying",
+            ),
+            state="transcribing",
+        )
+        self.assertEqual(res_retry_flag.accent_hex, "#9B72CF")
+
+        # Actual capture failure (mic_stalled) escalates to precedence 1 error red
+        res_stall = hs.resolve_activity_status(
+            hs.HudActivity(
+                operation_id="rec-1",
+                mode="dictation",
+                domain="dictation",
+                action="recording",
+                phase="running",
+                locked=True,
+                health="mic_stalled",
+            ),
+            state="transcribing",
+        )
+        self.assertEqual(res_stall.precedence, 1)
+        self.assertEqual(res_stall.accent_hex, "#FB7185")
+        self.assertEqual(res_stall.primary_label, "Mic stalled")
+
+        # Non-active-capture recovery domain remains precedence 3 yellow
+        res_non_cap = hs.resolve_activity_status(
+            hs.HudActivity(
+                operation_id="rec-1",
+                mode="dictation",
+                domain="recovery",
+                action="retrying",
+                phase="retrying",
+                health="retrying",
+            ),
+            state="transcribing",
+        )
+        self.assertEqual(res_non_cap.precedence, 3)
+        self.assertEqual(res_non_cap.accent_hex, "#FBBF24")
+
+        # Post-stop distinct labels
+        self.assertEqual(
+            hs.resolve_activity_status(
+                hs.HudActivity(domain="dictation", action="finalizing", phase="finalizing")
+            ).primary_label,
+            "Finalizing Live",
+        )
+        self.assertEqual(
+            hs.resolve_activity_status(
+                hs.HudActivity(domain="dictation", action="transcribing_audio", phase="finalizing")
+            ).primary_label,
+            "Transcribing recorded audio",
+        )
+        needs_attn = hs.resolve_activity_status(
+            hs.HudActivity(domain="error", action="needs_attention", phase="error", health="error")
+        )
+        self.assertEqual(needs_attn.precedence, 1)
+        self.assertEqual(needs_attn.accent_hex, "#FB7185")
+        self.assertEqual(needs_attn.primary_label, "Needs attention")
+
 
 class TestHudOwnershipBadgesAndRenderingParity(unittest.TestCase):
     def test_active_recording_retains_ownership_against_late_tool_callbacks(self) -> None:

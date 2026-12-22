@@ -718,6 +718,13 @@ class TestWinSTTLiveIntegration(unittest.TestCase):
         session._thread.join(timeout=2)
         self.assertTrue(ws.closed)
 
+    def test_dictation_result_backwards_compat_positional_and_timing_default(self) -> None:
+        res = stt_win.DictationResult("hello", "gemini_transcribe_live", (), "")
+        self.assertEqual(res.text, "hello")
+        self.assertEqual(res.backend, "gemini_transcribe_live")
+        self.assertEqual(res.fallback_reason, "")
+        self.assertEqual(res.timing, {})
+
 
 if __name__ == "__main__":
     unittest.main()

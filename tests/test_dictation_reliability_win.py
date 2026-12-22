@@ -1242,15 +1242,18 @@ class TestDictationHudHeartbeatAndRendering(unittest.TestCase):
             rec.writer.join(timeout=2.0)
 
     def test_hud_dictation_status_states_controller_and_pillow_rendering(self) -> None:
-        """Finishing, Live stalled, Retrying, Mic stalled, Recovering, Audio saved, Copy failed render cleanly."""
+        """Finalizing Live, Transcribing recorded audio, Live stalled, Retrying, Mic stalled, Recovering, Audio saved, Copy failed, Needs attention render cleanly."""
         cases = [
-            ("Finalizing", "dictation", "stopping", "Finishing", "#9B72CF"),
+            ("Finalizing", "dictation", "stopping", "Finalizing Live", "#9B72CF"),
+            ("Transcribing recorded audio", "groq", "stopping", "Transcribing recorded audio", "#9B72CF"),
             ("Live stalled", "gemini_transcribe_live", "live stalled", "Live stalled", "#FBBF24"),
             ("Retrying", "gemini_transcribe_live", "retrying", "Retrying", "#FBBF24"),
             ("Mic stalled", "gemini_transcribe_live", "mic stalled", "Mic stalled", "#FB7185"),
             ("Recovering", "dictation", "recovering", "Recovering", "#FBBF24"),
             ("Audio saved", "dictation", "audio saved", "Audio saved", "#FBBF24"),
             ("Copy failed", "dictation", "copy failed", "Copy failed", "#FB7185"),
+            ("Audio failed", "dictation", "audio failed", "Audio failed", "#FB7185"),
+            ("Needs attention", "dictation", "needs attention", "Needs attention", "#FB7185"),
         ]
         screen = (0, 0, 1920, 1080)
         renderer = hud_win._PillowRenderer()
@@ -1523,6 +1526,281 @@ class TestDictationLatencyAndTailTimeoutFixes(unittest.TestCase):
             os.environ.pop("FISH_REF_ID", None)
             self.assertEqual(tts_win.FISH_MODEL, "s3-pro-free")
             self.assertEqual(tts_win.FISH_REF_ID, "7e9fe06681074145b0227d3685b3b570")
+
+    def test_post_stop_elapsed_and_healthy_capture_retry_display(self) -> None:
+        """Healthy capture keeps Recording · Locked + elapsed M:SS + purple through retries; post-stop shows Ns without %."""
+        screen = (0, 0, 1920, 1080)
+        for stream_h, exp_badge in (
+            ("healthy", "LIVE STT"),
+            ("Live stalled", "RECONNECTING"),
+            ("Retrying", "RECONNECTING"),
+            ("Local audio", "RECORDING LOCALLY"),
+        ):
+            ctrl = hud_win.HudStateController(
+                dynamic_island_active=True,
+                hide_in_fullscreen=False,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+            )
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Transcribing (Locked)",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "recording_id": "rec-retry",
+                "recording_active": True,
+                "capture_health": "healthy",
+                "stream_health": stream_h,
+                "elapsed_s": 72.4,
+                "heartbeat_seq": 72,
+                "ts": time.time(),
+                "pid": 100,
+            })
+            m = ctrl.step()
+            self.assertEqual(m.accent_hex, "#9B72CF")
+            self.assertEqual(m.primary_text, "Recording · Locked · 1:12")
+            self.assertEqual(m.secondary_text, exp_badge)
+            self.assertEqual(m.dictation_mode, "locked")
+            self.assertNotIn("%", m.primary_text)
+            geom = hud_win.compute_pill_geometry(m, screen)
+            rgba = hud_win.render_rgba_image(m, geom.width, geom.height)
+            self.assertEqual(rgba.size, (geom.width, geom.height))
+
+        # At 0s elapsed: no trailing timestamp
+        ctrl0 = hud_win.HudStateController(
+            dynamic_island_active=True,
+            fullscreen_checker=lambda: False,
+            pid_alive_checker=lambda _pid: True,
+        )
+        ctrl0.ingest_payload({
+            "state": "transcribing",
+            "detail": "Transcribing",
+            "engine": "gemini_transcribe_live",
+            "model": "gemini-transcribe-live-1",
+            "recording_id": "rec-0",
+            "recording_active": True,
+            "capture_health": "healthy",
+            "stream_health": "healthy",
+            "elapsed_s": 0.2,
+            "heartbeat_seq": 1,
+            "ts": time.time(),
+            "pid": 100,
+        })
+        m0 = ctrl0.step()
+        self.assertEqual(m0.primary_text, "Recording")
+        self.assertEqual(m0.accent_hex, "#9B72CF")
+
+        # Post-stop slow steps show elapsed seconds without invented percentages
+        for raw_detail, exp_prefix, act_name in (
+            ("Finalizing", "Finalizing Live · 3s", "finalizing"),
+            ("Transcribing recorded audio", "Transcribing recorded audio · 5s", "transcribing_audio"),
+        ):
+            ctrl_p = hud_win.HudStateController(
+                dynamic_island_active=True,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+            )
+            ctrl_p.ingest_payload({
+                "state": "transcribing",
+                "detail": raw_detail,
+                "engine": "dictation",
+                "model": "groq" if act_name == "transcribing_audio" else "gemini-transcribe-live-1",
+                "elapsed_s": 3.4 if act_name == "finalizing" else 5.8,
+                "activity": hud_win.HudActivity(
+                    operation_id="rec-p",
+                    mode="dictation",
+                    domain="dictation",
+                    action=act_name,
+                    phase="finalizing",
+                ).to_dict(),
+                "ts": time.time(),
+                "pid": 100,
+            })
+            mp = ctrl_p.step()
+            self.assertEqual(mp.primary_text, exp_prefix)
+            self.assertNotIn("%", mp.primary_text)
+            self.assertEqual(mp.accent_hex, "#9B72CF")
+
+    def test_retain_rejects_missing_or_empty_wav_and_emits_audio_failed(self) -> None:
+        """rec.retain() returns False for missing/write-failed/header-only WAV; failure path never emits Audio saved."""
+        with patch.object(gideon_win, "RUNTIME_ROOT", Path(self._tmp.name) / "gideon-win"):
+            # Missing WAV (no frames pushed)
+            rec_empty = gideon_win.DictationRecording(epoch=1, rate=16000, recording_id="empty-wav")
+            rec_empty.close(discard=False)
+            self.assertFalse(rec_empty.retain())
+
+            # Header-only 44-byte WAV
+            rec_hdr = gideon_win.DictationRecording(epoch=2, rate=16000, recording_id="hdr-wav")
+            rec_hdr.path.parent.mkdir(parents=True, exist_ok=True)
+            rec_hdr.path.write_bytes(b"\x00" * 44)
+            rec_hdr.close(discard=False)
+            self.assertFalse(rec_hdr.retain())
+
+            # write_failed flag set
+            rec_wf = gideon_win.DictationRecording(epoch=3, rate=16000, recording_id="wf-wav")
+            rec_wf.push_pcm(_make_speech_pcm(0.2))
+            rec_wf.write_failed = True
+            rec_wf.close(discard=False)
+            self.assertFalse(rec_wf.retain())
+
+            # Real substantial WAV passes retain()
+            rec_ok = gideon_win.DictationRecording(epoch=4, rate=16000, recording_id="ok-wav")
+            rec_ok.push_pcm(_make_speech_pcm(0.3))
+            rec_ok.close(discard=False)
+            self.assertTrue(rec_ok.retain())
+            self.assertGreater(rec_ok.path.stat().st_size, 44)
+            rec_ok.delete()
+
+        # Daemon path: when rec.retain() returns False on substantial clip failure, emit Audio failed (red), never Audio saved
+        bus_history: list[tuple[str, str]] = []
+        orig_retain = gideon_win.DictationRecording.retain
+
+        def _fail_retain(self_rec):
+            orig_retain(self_rec)
+            return False
+
+        async def _driver(daemon, _fake_cap, pcm_cb_holder, callbacks, _stop_file):
+            daemon.stt.transcribe_pcm = MagicMock(return_value="")
+            orig_set_state = daemon.bus.set_state
+
+            def _spy_set_state(state, detail="", **kw):
+                bus_history.append((state, detail))
+                return orig_set_state(state, detail, **kw)
+
+            daemon.bus.set_state = _spy_set_state
+            while "dict_press" not in callbacks:
+                await asyncio.sleep(0.01)
+            callbacks["dict_press"]("retain-fail-1")
+            pcm_cb_holder[0](_make_speech_pcm(5.2))
+            callbacks["dict_release"](5.2, "retain-fail-1")
+            deadline = time.monotonic() + 3.0
+            while not any(d == "Audio failed" for _s, d in bus_history) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+
+        with patch.object(gideon_win.DictationRecording, "retain", _fail_retain):
+            TestDictationDaemonAndHotkeyReliability()._run_daemon_driver(_driver)
+        self.assertTrue(any(st == "error" and d == "Audio failed" for st, d in bus_history))
+        self.assertFalse(any(d == "Audio saved" for _s, d in bus_history))
+
+    def test_hedged_parallel_gemini_win_records_timing_and_never_calls_on_recovering(self) -> None:
+        """When parallel hedge starts after hedge_delay_s and Gemini still wins, timing separates both and on_recovering is skipped."""
+        hedge_started = threading.Event()
+        release_live = threading.Event()
+
+        class DelayedFinishWebSocket(ScriptedLiveWebSocket):
+            async def send(self, raw: str) -> None:
+                payload = json.loads(raw)
+                rt = payload.get("realtimeInput") or {}
+                if rt.get("audioStreamEnd"):
+                    self.sent_payloads.append(payload)
+
+                    async def _delayed_final() -> None:
+                        await asyncio.sleep(0.28)
+                        self.push_server({
+                            "serverContent": {
+                                "inputTranscription": {"text": "Gemini won after hedge started."},
+                                "generationComplete": True,
+                            }
+                        })
+
+                    asyncio.create_task(_delayed_final())
+                    return
+                await super().send(raw)
+
+        ws = DelayedFinishWebSocket()
+        sess = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: ws, continuous=True
+        )
+        t = stt_win.ContinuousLiveTranscriber(lambda: sess, rate=16000)
+        t.start_preconnect()
+        pcm = _make_speech_pcm(1.0)
+        t.push_pcm(pcm)
+        time.sleep(0.05)
+
+        recovering_called: list[bool] = []
+        t.on_recovering = lambda: recovering_called.append(True)
+
+        def slow_groq() -> str:
+            hedge_started.set()
+            release_live.wait(timeout=1.0)
+            return "Slow Groq text that should not win."
+
+        with patch.dict(os.environ, {"GIDEON_STT_HEDGE_DELAY_S": "0.10", "GIDEON_STT_HEDGE_CUTOVER_S": "0.80"}):
+            res = t.resolve(pcm, slow_groq, "groq")
+        release_live.set()
+
+        self.assertTrue(hedge_started.is_set(), "Parallel hedge should have started before Gemini completed")
+        self.assertEqual(res.backend, "gemini_transcribe_live")
+        self.assertEqual(res.text, "Gemini won after hedge started.")
+        self.assertFalse(recovering_called, "on_recovering MUST NOT fire when Gemini wins")
+        self.assertTrue(res.timing["batch_started"])
+        self.assertTrue(res.timing["batch_parallel"])
+        self.assertTrue(res.timing["live_completed"])
+        self.assertFalse(res.timing["hedge_early_win"])
+        self.assertEqual(res.timing["winning_backend"], "gemini_transcribe_live")
+        self.assertIsNotNone(res.timing["live_final_ms"])
+        self.assertIsNotNone(res.timing["batch_start_offset_ms"])
+        self.assertGreaterEqual(res.timing["live_final_ms"], res.timing["batch_start_offset_ms"])
+
+    def test_dictation_timing_diagnostic_event_zero_content_leakage(self) -> None:
+        """record_diagnostic_event('dictation_timing', ...) and [DictationTiming] log contain zero transcript words."""
+        secret_phrase = "zxqsecretphrase uniqueword99"
+        events: list[tuple[str, dict[str, object]]] = []
+        orig_rec = gideon_win.record_diagnostic_event
+
+        def _spy_diag(event_name, **kwargs):
+            if event_name == "dictation_timing":
+                events.append((event_name, dict(kwargs)))
+            return orig_rec(event_name, **kwargs)
+
+        async def _driver(daemon, _fake_cap, pcm_cb_holder, callbacks, _stop_file):
+            daemon.stt.transcribe_pcm = MagicMock(return_value=f"Please keep {secret_phrase} private.")
+            while "dict_press" not in callbacks:
+                await asyncio.sleep(0.01)
+            callbacks["dict_press"]("timing-leak-1")
+            pcm_cb_holder[0](_make_speech_pcm(0.4))
+            callbacks["dict_release"](0.4, "timing-leak-1")
+            deadline = time.monotonic() + 3.0
+            while not events and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+
+        with patch.object(gideon_win, "record_diagnostic_event", _spy_diag):
+            with self.assertLogs("gideon.win", level="INFO") as log_cm:
+                TestDictationDaemonAndHotkeyReliability()._run_daemon_driver(_driver)
+
+        self.assertEqual(len(events), 1)
+        _ev, kw = events[0]
+        args = kw["args"]
+        serialized = json.dumps(kw)
+        self.assertNotIn("zxqsecretphrase", serialized)
+        self.assertNotIn("uniqueword99", serialized)
+        for key in (
+            "recording_id",
+            "outcome",
+            "winning_backend",
+            "fallback_reason",
+            "captured_s",
+            "active_s",
+            "overflows",
+            "rollovers",
+            "live_completed",
+            "live_final_ms",
+            "batch_started",
+            "batch_parallel",
+            "batch_start_offset_ms",
+            "batch_duration_ms",
+            "batch_finish_offset_ms",
+            "hedge_early_win",
+            "resolve_total_ms",
+            "paste_ms",
+            "stop_to_paste_ms",
+        ):
+            self.assertIn(key, args)
+        timing_logs = [m for m in log_cm.output if "[DictationTiming]" in m]
+        self.assertTrue(timing_logs)
+        for line in timing_logs:
+            self.assertNotIn("zxqsecretphrase", line)
+            self.assertNotIn("uniqueword99", line)
 
 
 if __name__ == "__main__":

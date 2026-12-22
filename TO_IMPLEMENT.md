@@ -1,12 +1,16 @@
-# Windows implementation status
+# GIDEON Windows roadmap and implementation status
 
 Reviewed 22 December 2026. This is the current backlog. Update it in the same commit whenever a capability ships, changes or is retired. Record what was tested separately from what exists in code. Keep private URLs, message content and runtime logs outside Git.
+
+## Start here for the next implementation session
+
+Read [Open work](#open-work) and the [December field notes](docs/field-notes-2026-12-22.md). Priority 1 (locked dictation feedback, retry-resilient capture status, post-stop phases and content-free stop-to-paste timing instrumentation) shipped with automated test coverage (87/87 in dictation/HUD/STT suites); live microphone and desk-distance visual checks remain marked below. Existing Gemini streaming and Groq/local WAV recovery paths are preserved without altering default hedge thresholds (`0.9s` / `1.35s`).
 
 ## Implemented
 
 | Area | Current behaviour | Verification still worth doing |
 | --- | --- | --- |
-| Voice | Live, local reflexes, Decision routing, Ask Gideon, Codex delegation and cancellation, locked dictation and focus-aware paste | Long pauses, revised transcripts, interruption and audio restoration on real devices |
+| Voice | Live, local reflexes, Decision routing, Ask Gideon, Codex delegation and cancellation, locked dictation with elapsed capture timer, responsive plasma orb, retry-resilient capture status (`Reconnecting` / `Recording locally` sub-status while mic capture stays primary in purple, red reserved for `Mic stalled` / confirmed failure), distinct post-stop phases (`Finalizing Live`, `Transcribing recorded audio`, `Pasted`, `Copied`, `Needs attention`, confirmed `Audio saved`), content-free `[DictationTiming]` telemetry, and focus-aware paste | Live microphone check at desk distance (quiet speech, silence, disconnected mic), live network interruption during a long locked draft, real stop-to-paste timing samples before tuning thresholds, interruption and audio restoration on real devices |
 | Desktop | Win32 control, snippets, workspace bookmarks, native HUD and Windhawk pill | Check focus after switching from a game or elevated window |
 | Music | Local shuffle, online playback, queue, Last.fm, synced lyrics and mpv controls | Distinguish stopped playback from an exited process |
 | Files | Everything search, recent downloads, contextual references and opening files | Check ambiguous results and a stopped indexer |
@@ -23,10 +27,48 @@ Reviewed 22 December 2026. This is the current backlog. Update it in the same co
 
 ## Open work
 
+### Implementation order
+
+Planning only. See the [December field notes](docs/field-notes-2026-12-22.md) for the VoiceOS examples, open questions and checks.
+
+1. **Shipped (automated tests passing; live mic/desk-distance check pending):** Locked dictation UX, responsive dictation plasma orb, retry-resilient primary capture status (`Recording · Locked · M:SS` + quieter `Reconnecting`/`Recording locally` sub-status), distinct post-stop phases with elapsed seconds, confirmed-only `Audio saved`, and content-free stop-to-paste timing instrumentation (`[DictationTiming]` + `dictation_timing` diagnostic event). Default hedge thresholds (`0.9s` / `1.35s`) and Gemini/Groq/WAV recovery paths preserved.
+2. Pair readable text with an adaptive spoken summary from Live. Use the [PDF walkthrough](#pdf-walkthrough) as the first end-to-end test.
+3. Use that answer view for hold-to-circle screen questions, including scrollable explanations with typeset mathematics. No spoken setup command required.
+4. Evaluate optional transcript cleanup and a Wispr Flow–style bottom pill. Keep raw dictation and the existing HUD selectable.
+5. For lyrics, start with the existing Windhawk integration and Dynamic Island for Windows 1.4.0. No new island host or migration planned.
+6. Once the controls are known, update the ordinary Windows tray menu. Add restart, health, provider and mode controls, replace the portrait and prefer dark styling where supported.
+
+### PDF walkthrough
+
+The user endorsed this interaction. The following names and sizes are illustrative test data.
+
+**User:** “GIDEON, what PDFs did I download yesterday?”
+
+**Live:** “You downloaded four PDFs yesterday. Two look like physics assignments, one’s an invoice and one’s a research paper. I’ve put them on screen.”
+
+| # | Yesterday’s downloads | Size |
+| --- | --- | --- |
+| 1 | Electrostatics Assignment.pdf | 2.4 MB |
+| 2 | Gauss Law Solutions.pdf | 840 KB |
+| 3 | December Invoice.pdf | 186 KB |
+| 4 | Research Paper.pdf | 4.1 MB |
+
+Keep the list visible after speech ends. Exercise these follow-ups against the same displayed results.
+
+- “Open the second one” opens Gauss Law Solutions.
+- “Send the first two to my phone” selects exactly rows 1 and 2. Respect NectarLink approvals and report each outcome, including partial success. Use simulated transfers in automated tests.
+- “What does the fourth one talk about?” refers to Research Paper. Only summarize contents if they can be read. Document reading can follow the initial open/send workflow.
+
+Use yesterday’s full local calendar day in Downloads. Test both midnight boundaries, more than three matches, no matches and a non-PDF. Explain the limits of filesystem timestamps when download history is uncertain. Generate the display and Live summary from one tool result. Preserve ordered file references even when a newer download arrives. If the list expires or a selected file disappears or is replaced, ask before substituting anything.
+
+Start with [local file references](local_files_win.py), [Live tools](live_engine_win.py), [daemon routing](gideon_win.py) and [phone transfer](phone_transfer_win.py). Extend the existing [ordinal and download tests](tests/test_local_files_win.py) and [workflow tests](tests/test_daily_driver_workflows_win.py). Verify the spoken path as well as direct tool calls. The general card framework can stay parked.
+
+### Later or independent work
+
 - Recheck attachment handling, sender identity and tool boundaries from the Windows audit before expanding write actions.
-- Evaluate screen guidance against real controls, DPI changes and ambiguous targets. Prefer accessibility bounds when available. Keep annotations click-through, temporary and fullscreen-aware.
-- Prototype a cached Doctor health card and local voice reflex after the [overlay feasibility checks](docs/SPEC-visual-overlay-and-phone-transfer.md). File actions follow if the host passes.
-- Deferred ideas include contextual follow-up switching, explicit keyboard injection with safeguards and an optional native orb. Existing dictation, Groq support and mouse hotkey configuration already ship.
+- GIDEON pointing out controls is a separate, later experiment. Prefer accessibility bounds when available. Keep annotations click-through, temporary and fullscreen-aware.
+- [Companion cards](docs/SPEC-visual-overlay-and-phone-transfer.md), including the possible Windhawk Doctor display, are parked. History remains exploratory. Wake detection is deferred indefinitely. Push-to-talk is sufficient.
+- Deferred ideas include broader contextual follow-up switching and explicit keyboard injection with safeguards. The native plasma HUD, dictation, Groq support and mouse hotkey configuration already ship.
 - Keep model comparisons as experiments until latency and correctness are measured on the same requests.
 
 For removed Linux components see [the cleanup record](docs/LEFTOVERS.md).

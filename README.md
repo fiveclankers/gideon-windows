@@ -1,8 +1,8 @@
 # Gideon for Windows
 
-Gideon is a local-first Windows voice companion. She listens on a push-to-talk hotkey, routes short commands without a model, and hands real conversation to a live voice model and two coding agents. She speaks through Fish Audio and shows state in a native HUD and a Windhawk Dynamic Island.
+Gideon is a local-first Windows voice companion. She listens on a push-to-talk hotkey, routes short commands without a model, and hands real conversation to a live voice model and two coding agents. She speaks through Fish Audio and shows state in a native HUD. A separate Windhawk voice pill is optional.
 
-See [implementation status and verification](TO_IMPLEMENT.md) and the [companion design questions](docs/SPEC-visual-overlay-and-phone-transfer.md).
+See [implementation status and verification](TO_IMPLEMENT.md) and [dictation and screen question notes](docs/field-notes-2026-12-22.md).
 
 ## Features
 
@@ -15,7 +15,7 @@ See [implementation status and verification](TO_IMPLEMENT.md) and the [companion
 - **Local files.** Everything index search, working-memory context, and safe opening.
 - **Phone bridge.** NectarLink notifications, ring, file and photo pull to desktop, and PC-to-phone transfer. A Baileys WhatsApp courier supports inbox lookup, document retrieval and sending to allowlisted contacts.
 - **Desktop tools.** App launcher, audio and mic control, per-session ducking, screenshots, window control, workspace bookmarks, snippets, and dictation lock.
-- **HUD.** Native Win32 click-through pill HUD, Windhawk Dynamic Island, and a shared semantic status registry.
+- **HUD.** Native Win32 click-through pill and a shared status registry. The optional GIDEON Voice Island mod displays voice status. The separate community Dynamic Island for Windows mod displays synced lyrics.
 - **Doctor.** `doctor_win.py` probes services, keys, audio, and engines, then prints a redacted report.
 
 ## Setup

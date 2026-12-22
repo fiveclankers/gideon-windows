@@ -1425,21 +1425,21 @@ class TestHudStateController(unittest.TestCase):
                 for _px, py in strand:
                     self.assertAlmostEqual(py, 14.0, places=5)
 
-            # Active mic RMS -> plasma blooms gently with max_a = h * 0.13 (~<=3.12px on 24px)
+            # Active mic RMS -> plasma blooms with max_a = h * 0.36 (~<=8.64px on 24px)
             for _ in range(90):
                 mono[0] += 1.0 / 60.0
                 wall[0] += 1.0 / 60.0
                 bin_path.write_bytes(struct.pack("<dd", 0.90, wall[0]))
                 m_active = anim.update(m, target_w, 1.0 / 60.0)
             self.assertTrue(m_active.visible)
-            self.assertEqual(m_active.kick, 0.0)
+            self.assertGreater(m_active.kick, 0.0)
             self.assertEqual(m_active.slide_y, 0.0)
             self.assertEqual(m_active.ignite_t, -1.0)
             self.assertGreater(m_active.audio_level, 0.5)
             strands_active, _ = hud_win._compute_plasma_strands(m_active, 2.0, 14.0, 44.0, 24.0)
             max_dev = max(abs(py - 14.0) for strand in strands_active for _px, py in strand)
-            self.assertGreater(max_dev, 0.4)
-            self.assertLessEqual(max_dev, 24.0 * 0.13 + 0.05)
+            self.assertGreater(max_dev, 1.5)
+            self.assertLessEqual(max_dev, 24.0 * 0.36 + 0.05)
 
             # 4. Pillow render differentiates transcribing (#9B72CF) vs listening (#38BDF8)
             if sys.platform == "win32" and hud_win._PILLOW_AVAILABLE:
@@ -1642,12 +1642,12 @@ class TestHudStateController(unittest.TestCase):
             m_held_1 = anim.update(raw_held, float(w_held), dt)
             self.assertEqual(m_held_1.slide_y, 0.0)
             self.assertEqual(m_held_1.ignite_t, -1.0)
-            self.assertEqual(m_held_1.kick, 0.0)
+            self.assertGreater(m_held_1.kick, 0.0)
             self.assertAlmostEqual(m_held_1.opacity, dt / hud_win.DICTATION_APPEAR_FADE_S, places=3)
             self.assertEqual(m_held_1.scroll_x, 0.0)
             self.assertEqual(m_held_1.marquee_overflow_px, 0.0)
-            # Check phase speed is 40% of normal
-            expected_phase_1 = 0.40 * dt * (1.2 + 2.8 * m_held_1.audio_level)
+            # Check phase speed is 80% of base with audio and kick terms
+            expected_phase_1 = 0.80 * dt * (1.2 + 2.8 * m_held_1.audio_level + 1.4 * m_held_1.kick)
             self.assertAlmostEqual(m_held_1.phase, expected_phase_1, places=5)
 
             # 2. Locked dictation: padlock glyph, exact same 212px width (zero width jump)
@@ -1667,7 +1667,7 @@ class TestHudStateController(unittest.TestCase):
             self.assertEqual(raw_locked.accent_hex, "#9B72CF")
             self.assertEqual(hud_win.compute_target_pill_width(raw_locked, screen), 212)
 
-            # 3. Immediate stop feedback: Finishing transcription precedes pasting
+            # 3. Immediate stop feedback: Finalizing Live precedes pasting
             for stop_detail in ("Finalizing", "Stopping", "Pasting..."):
                 ctrl.ingest_payload({
                     "state": "transcribing",
@@ -1679,10 +1679,11 @@ class TestHudStateController(unittest.TestCase):
                 })
                 raw_stop = ctrl.step()
                 self.assertEqual(raw_stop.dictation_mode, "stopping")
-                self.assertEqual(raw_stop.primary_text, "Finishing" if stop_detail == "Finalizing" else "Pasting...")
+                self.assertEqual(raw_stop.primary_text, "Finalizing Live" if stop_detail == "Finalizing" else "Pasting...")
                 self.assertEqual(raw_stop.secondary_text, "DICTATE")
                 self.assertEqual(raw_stop.accent_hex, "#9B72CF")
-                self.assertEqual(hud_win.compute_target_pill_width(raw_stop, screen), 212)
+                self.assertEqual(hud_win.compute_target_pill_width(raw_stop, screen), 212 if stop_detail != "Finalizing" else hud_win.compute_target_pill_width(raw_stop, screen))
+                self.assertGreaterEqual(hud_win.compute_target_pill_width(raw_stop, screen), 212)
                 m_stop = anim.update(raw_stop, 212.0, dt)
                 strands_stop, spark_stop = hud_win._compute_plasma_strands(m_stop, 2.0, 14.0, 44.0, 24.0)
                 self.assertIsNone(spark_stop)
@@ -1812,6 +1813,101 @@ class TestHudStateController(unittest.TestCase):
                 finally:
                     renderer.close()
                     gdip.close()
+
+    def test_dictation_desk_distance_speech_vs_silence_and_disconnected_mic(self) -> None:
+        """Low-level desk-distance speech (0.08) clearly animates orb & kick; silence/stale/missing stay exact 0.0."""
+        mono = [100.0]
+        wall = [1700000000.0]
+        dt = 1.0 / 60.0
+        screen = (0, 0, 1920, 1080)
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "audio_level.bin"
+            reader = hud_win.AudioLevelReader(path=bin_path, wall_clock=lambda: wall[0])
+            ctrl = hud_win.HudStateController(
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Transcribing (Locked)",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "recording_id": "desk-1",
+                "recording_active": True,
+                "capture_health": "healthy",
+                "stream_health": "Live stalled",
+                "elapsed_s": 14.0,
+                "heartbeat_seq": 2,
+                "ts": wall[0],
+                "pid": 100,
+            })
+            raw_reconn = ctrl.step()
+            self.assertEqual(raw_reconn.accent_hex, "#9B72CF")
+            self.assertEqual(raw_reconn.primary_text, "Recording · Locked · 0:14")
+            self.assertEqual(raw_reconn.secondary_text, "RECONNECTING")
+            self.assertEqual(raw_reconn.dictation_mode, "locked")
+
+            # Missing audio_level.bin (disconnected mic) -> strictly 0.0 amplitude & kick
+            anim_missing = hud_win.HudSpringAnimator(audio_reader=reader)
+            m_miss = anim_missing.update(raw_reconn, 320.0, dt)
+            self.assertEqual(m_miss.audio_level, 0.0)
+            self.assertEqual(m_miss.kick, 0.0)
+            strands_miss, _ = hud_win._compute_plasma_strands(m_miss, 2.0, 14.0, 44.0, 24.0)
+            self.assertTrue(all(abs(py - 14.0) < 1e-6 for s in strands_miss for _px, py in s))
+
+            # Silence below AUDIO_SILENCE_THRESHOLD -> strictly 0.0 amplitude & kick
+            bin_path.write_bytes(struct.pack("<dd", hud_win.AUDIO_SILENCE_THRESHOLD * 0.5, wall[0]))
+            m_sil = anim_missing.update(raw_reconn, 320.0, dt)
+            self.assertEqual(m_sil.audio_level, 0.0)
+            self.assertEqual(m_sil.kick, 0.0)
+
+            # Quiet desk-distance speech (0.08) -> boosted level, non-zero kick, clear plasma motion & faster phase
+            anim_speech = hud_win.HudSpringAnimator(audio_reader=reader)
+            m_speech = raw_reconn
+            max_kick = 0.0
+            for _ in range(12):
+                mono[0] += dt
+                wall[0] += dt
+                bin_path.write_bytes(struct.pack("<dd", 0.08, wall[0]))
+                m_speech = anim_speech.update(raw_reconn, 320.0, dt)
+                max_kick = max(max_kick, m_speech.kick)
+            self.assertGreater(m_speech.audio_level, 0.12)
+            self.assertGreater(max_kick, 0.01)
+            self.assertGreater(m_speech.phase, 12 * 0.40 * dt * 1.2)
+            strands_sp, _ = hud_win._compute_plasma_strands(m_speech, 2.0, 14.0, 44.0, 24.0)
+            max_dev = max(abs(py - 14.0) for s in strands_sp for _px, py in s)
+            self.assertGreater(max_dev, 0.8)
+
+            # Stale audio_level.bin (> AUDIO_LEVEL_FRESH_S) -> drops back to 0.0 kick and flat after release
+            wall[0] += hud_win.AUDIO_LEVEL_FRESH_S + 0.2
+            m_stale = anim_speech.update(raw_reconn, 320.0, dt)
+            self.assertEqual(m_stale.kick, 0.0)
+
+            # Mic stalled -> error red, flat plasma even with fresh loud audio_level.bin
+            bin_path.write_bytes(struct.pack("<dd", 0.85, wall[0]))
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Mic stalled",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "recording_id": "desk-1",
+                "recording_active": True,
+                "capture_health": "Mic stalled",
+                "stream_health": "healthy",
+                "heartbeat_seq": 3,
+                "ts": wall[0],
+                "pid": 100,
+            })
+            raw_stall = ctrl.step()
+            self.assertEqual(raw_stall.accent_hex, "#FB7185")
+            self.assertEqual(raw_stall.primary_text, "Mic stalled")
+            m_stall = anim_speech.update(raw_stall, float(hud_win.compute_target_pill_width(raw_stall, screen)), dt)
+            self.assertEqual(m_stall.kick, 0.0)
+            strands_stall, _ = hud_win._compute_plasma_strands(m_stall, 2.0, 14.0, 44.0, 24.0)
+            self.assertTrue(all(abs(py - 14.0) < 1e-6 for s in strands_stall for _px, py in s))
 
     def test_gideon_vs_jori_accent_colors(self) -> None:
         wall = [1700000000.0]

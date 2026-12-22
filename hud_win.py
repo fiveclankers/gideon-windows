@@ -35,6 +35,7 @@ from typing import Any, Callable, Optional
 from hud_status_win import (
     HudActivity,
     HudResolvedStatus,
+    format_capture_elapsed,
     resolve_activity_status,
     should_preserve_recording_ownership,
 )
@@ -317,7 +318,41 @@ def _normalize_hud_state(state_raw: str, detail: str = "") -> str:
 
 
 _DICTATION_WARNINGS = {"live stalled", "retrying", "local audio", "recovering", "mic stalled"}
-_DICTATION_RESULTS = {"audio saved", "copy failed", "audio failed"}
+_DICTATION_RESULTS = {"audio saved", "copy failed", "audio failed", "needs attention"}
+_DICTATION_SILENT_MODES = frozenset({
+    "stopping",
+    "pasted",
+    "copied",
+    "audio saved",
+    "copy failed",
+    "audio failed",
+    "needs attention",
+    "mic stalled",
+    "recovering",
+})
+
+
+def _is_active_healthy_capture(snap: "HudSnapshot") -> bool:
+    return bool(
+        snap.state == "transcribing"
+        and snap.recording_active
+        and snap.capture_health.strip().lower() == "healthy"
+    )
+
+
+def _dictation_stream_substatus(snap: "HudSnapshot") -> str:
+    stream_lc = snap.stream_health.strip().lower()
+    if stream_lc in {"live stalled", "retrying", "reconnecting"}:
+        return "Reconnecting"
+    if stream_lc in {"local audio", "recording locally"}:
+        return "Recording locally"
+    if snap.activity is not None and snap.activity.domain == "dictation" and snap.activity.action == "recording":
+        tgt_lc = snap.activity.target.strip().lower()
+        if tgt_lc == "reconnecting":
+            return "Reconnecting"
+        if tgt_lc == "recording locally":
+            return "Recording locally"
+    return ""
 
 
 def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> str:
@@ -332,6 +367,8 @@ def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> s
         return detail_lc
     if (state_lc == "transcribing" or engine_lc == "dictation") and detail_lc in {
         "finalizing",
+        "finalizing live",
+        "transcribing recorded audio",
         "stopping",
         "pasting...",
     }:
@@ -345,6 +382,8 @@ def _resolve_dictation_mode(state: str, detail: str = "", engine: str = "") -> s
 
 def _resolve_accent_hex(snap: "HudSnapshot", effective_state: str, dictation_mode: str = "") -> str:
     """Resolve pill accent hex, preferring structured :class:`HudActivity` semantics when present."""
+    if _is_active_healthy_capture(snap):
+        return STATE_ACCENT_HEX["transcribing"]
     if snap.activity is not None:
         return resolve_activity_status(
             snap.activity,
@@ -354,7 +393,7 @@ def _resolve_accent_hex(snap: "HudSnapshot", effective_state: str, dictation_mod
             reply=snap.reply,
             engine=snap.engine,
         ).accent_hex
-    if dictation_mode in {"mic stalled", "copy failed", "audio failed"}:
+    if dictation_mode in {"mic stalled", "copy failed", "audio failed", "needs attention"}:
         return "#FB7185"
     if dictation_mode in _DICTATION_WARNINGS or dictation_mode == "audio saved":
         return "#FBBF24"
@@ -545,6 +584,8 @@ class HudSnapshot:
     activity: Optional[HudActivity] = None
     background_job_active: bool = False
     elapsed_s: float = 0.0
+    capture_health: str = ""
+    stream_health: str = ""
 
     @classmethod
     def from_payload(cls, raw: dict[str, Any]) -> "HudSnapshot":
@@ -581,6 +622,8 @@ class HudSnapshot:
             activity=activity,
             background_job_active=bool(raw.get("background_job_active", False)),
             elapsed_s=elapsed_s,
+            capture_health=str(raw.get("capture_health", "") or "").strip(),
+            stream_health=str(raw.get("stream_health", "") or "").strip(),
             state=state,
             detail=detail,
             transcript=transcript,
@@ -847,7 +890,7 @@ class HudSpringAnimator:
                     self.ignite_t = -1.0
 
             active_state = base.state
-            is_dict_silent = _effective_dictation_mode(base) in ("stopping", "pasted", "copied", "audio saved", "copy failed", "audio failed", "mic stalled", "recovering")
+            is_dict_silent = _effective_dictation_mode(base) in _DICTATION_SILENT_MODES
             if is_dict_silent:
                 target_level = 0.0
             elif active_state in ("listening", "transcribing", "speaking"):
@@ -855,8 +898,11 @@ class HudSpringAnimator:
             else:
                 target_level = 0.0
 
+            if is_dictation and target_level > 0.0:
+                target_level = min(1.0, math.pow(target_level, 0.72))
+
             if is_dictation:
-                attack_or_release = 0.13 if target_level >= self.audio_level else 0.07
+                attack_or_release = 0.24 if target_level >= self.audio_level else 0.12
             else:
                 attack_or_release = 0.28 if target_level >= self.audio_level else 0.14
             alpha = 1.0 - ((1.0 - attack_or_release) ** max(0.25, dt * 60.0))
@@ -865,9 +911,13 @@ class HudSpringAnimator:
                 self.audio_level = 0.0
 
             if is_dictation:
-                self.audio_slow = self.audio_level
-                self.kick = 0.0
-                self.plasma_phase += 0.40 * dt * (1.2 + 2.8 * self.audio_level)
+                self.audio_slow += (self.audio_level - self.audio_slow) * (1.0 - math.exp(-dt / 0.45))
+                if is_dict_silent or target_level == 0.0:
+                    self.kick = 0.0
+                else:
+                    beat = max(0.0, self.audio_level - self.audio_slow - 0.05)
+                    self.kick = max(self.kick * math.exp(-dt / 0.18), max(0.0, min(1.0, beat * 1.3)))
+                self.plasma_phase += 0.80 * dt * (1.2 + 2.8 * self.audio_level + 1.4 * self.kick)
             else:
                 self.audio_slow += (self.audio_level - self.audio_slow) * (1.0 - math.exp(-dt / 0.45))
                 beat = max(0.0, self.audio_level - self.audio_slow - 0.05)
@@ -1263,8 +1313,12 @@ def compute_target_pill_width(
         fixed_w = int(round(DICTATION_PILL_WIDTH_PX * scale))
         eff_dict_mode = _effective_dictation_mode(model)
         primary_w = _measure_text_width(model.primary_text or "", "primary", DICTATION_TEXT_FONT_SIZE_PX * scale)
-        warn_glyph_w = (19.0 * scale) if eff_dict_mode in _DICTATION_WARNINGS else 0.0
-        min_center_w = max(64.0 * scale, primary_w + warn_glyph_w + (6.0 * scale if primary_w > 0 else 0.0))
+        show_inline_glyph = bool(
+            (eff_dict_mode in _DICTATION_WARNINGS)
+            or (eff_dict_mode in ("held", "locked") and model.primary_text)
+        )
+        glyph_w = (19.0 * scale) if show_inline_glyph else 0.0
+        min_center_w = max(64.0 * scale, primary_w + glyph_w + (6.0 * scale if primary_w > 0 else 0.0))
         needed_w = int(math.ceil(layout.left_w + min_center_w + layout.right_w))
         return max(min_pill_w, min(max_pill_w, max(fixed_w, needed_w)))
 
@@ -1502,6 +1556,17 @@ class HudStateController:
     def _format_display_text(self, snap: HudSnapshot) -> tuple[str, str]:
         state = snap.state
         secondary = format_model_badge(snap.model, snap.engine)
+        if _is_active_healthy_capture(snap):
+            is_locked = bool(
+                (snap.activity is not None and snap.activity.locked)
+                or "locked" in snap.detail.lower()
+            )
+            base_lbl = "Recording · Locked" if is_locked else "Recording"
+            elapsed_txt = format_capture_elapsed(snap.elapsed_s)
+            primary_lbl = f"{base_lbl} · {elapsed_txt}" if elapsed_txt else base_lbl
+            sub = _dictation_stream_substatus(snap)
+            badge = sub.upper() if sub else (secondary or "DICTATE")
+            return (primary_lbl, badge)
         if snap.activity is not None:
             resolved = resolve_activity_status(
                 snap.activity,
@@ -1524,6 +1589,22 @@ class HudStateController:
                 badge = ""
             primary_lbl = resolved.primary_label
             if (
+                snap.activity.domain == "dictation"
+                and snap.activity.action == "recording"
+                and snap.activity.health not in {"error", "fatal", "mic_stalled", "offline"}
+            ):
+                elapsed_txt = format_capture_elapsed(snap.elapsed_s)
+                if elapsed_txt:
+                    primary_lbl = f"{primary_lbl} · {elapsed_txt}"
+                sub = _dictation_stream_substatus(snap)
+                if sub:
+                    badge = sub.upper()
+            elif (
+                snap.activity.action in {"finalizing", "finalizing_live", "transcribing_audio"}
+                or primary_lbl in {"Finalizing Live", "Transcribing recorded audio"}
+            ) and snap.elapsed_s >= 1.0:
+                primary_lbl = f"{primary_lbl} · {int(snap.elapsed_s)}s"
+            elif (
                 snap.background_job_active
                 and snap.elapsed_s >= 1.0
                 and state == "thinking"
@@ -1538,7 +1619,16 @@ class HudStateController:
             if dict_mode in ("held", "locked"):
                 return ("", badge)
             if dict_mode == "stopping":
-                return ("Finishing" if snap.detail.lower() == "finalizing" else "Pasting...", badge)
+                detail_lc = snap.detail.lower()
+                if detail_lc == "transcribing recorded audio":
+                    base_stop = "Transcribing recorded audio"
+                elif detail_lc in {"finalizing", "finalizing live"}:
+                    base_stop = "Finalizing Live"
+                else:
+                    base_stop = "Pasting..."
+                if snap.elapsed_s >= 1.0 and base_stop != "Pasting...":
+                    return (f"{base_stop} · {int(snap.elapsed_s)}s", badge)
+                return (base_stop, badge)
             if dict_mode in _DICTATION_WARNINGS | _DICTATION_RESULTS:
                 return (dict_mode.capitalize(), badge)
             if dict_mode == "pasted":
@@ -1699,7 +1789,15 @@ class HudStateController:
                 effective_state = display_snap.state if display_snap.state != "idle" else "transcribing"
             else:
                 effective_state = snap.state
-            effective_dict_mode = display_dict_mode if visible else ""
+            active_healthy_cap = visible and _is_active_healthy_capture(display_snap)
+            if active_healthy_cap:
+                cap_locked = bool(
+                    (display_snap.activity is not None and display_snap.activity.locked)
+                    or "locked" in display_snap.detail.lower()
+                )
+                effective_dict_mode = "locked" if cap_locked else "held"
+            else:
+                effective_dict_mode = display_dict_mode if visible else ""
             resolved_status: Optional[HudResolvedStatus] = None
             if display_snap.activity is not None:
                 resolved_status = resolve_activity_status(
@@ -1713,18 +1811,26 @@ class HudStateController:
             effective_listen_locked = bool(
                 visible
                 and (
-                    (display_snap.activity is not None and display_snap.activity.locked)
+                    (active_healthy_cap and effective_dict_mode == "locked")
+                    or (display_snap.activity is not None and display_snap.activity.locked)
                     or (effective_state == "listening" and "locked" in display_snap.detail.lower())
                 )
             )
-            accent_hex = (
-                resolved_status.accent_hex
-                if resolved_status is not None
-                else _resolve_accent_hex(display_snap, effective_state, effective_dict_mode)
-            )
+            if active_healthy_cap:
+                accent_hex = DICTATION_ACCENT_HEX
+            else:
+                accent_hex = (
+                    resolved_status.accent_hex
+                    if resolved_status is not None
+                    else _resolve_accent_hex(display_snap, effective_state, effective_dict_mode)
+                )
             primary_text, secondary_text = self._format_display_text(display_snap)
-            glyph_kind = resolved_status.glyph_kind if resolved_status is not None else ""
-            motion_kind = resolved_status.motion_kind if resolved_status is not None else ""
+            if active_healthy_cap:
+                glyph_kind = "lock" if effective_dict_mode == "locked" else "mic"
+                motion_kind = "dictation"
+            else:
+                glyph_kind = resolved_status.glyph_kind if resolved_status is not None else ""
+                motion_kind = resolved_status.motion_kind if resolved_status is not None else ""
             if resolved_status is not None:
                 show_bars = (
                     (effective_state in ("listening", "transcribing", "speaking"))
@@ -1933,15 +2039,14 @@ def _compute_plasma_strands(
     motion = str(getattr(model, "motion_kind", "") or "").strip().lower()
     is_dictation = _is_dictation_model(model)
     is_dict_flat = (
-        _effective_dictation_mode(model)
-        in ("stopping", "pasted", "copied", "audio saved", "copy failed", "audio failed", "mic stalled", "recovering")
+        _effective_dictation_mode(model) in _DICTATION_SILENT_MODES
         or motion in ("silence", "error", "approval", "success")
     )
-    max_a = h * (0.13 if is_dictation else 0.46)
+    max_a = h * (0.36 if is_dictation else 0.46)
     t = -1.0 if is_dictation else float(model.ignite_t)
     phase = float(model.phase)
     raw_level = max(0.0, min(1.0, float(model.audio_level)))
-    raw_kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
+    raw_kick = 0.0 if is_dict_flat else max(0.0, min(1.0, float(model.kick)))
     has_audio = (
         not is_dict_flat
         and model.state in ("listening", "transcribing", "speaking")
@@ -2054,7 +2159,7 @@ def render_plasma_patch(
     hot_r = int(round(ar + (255 - ar) * 0.6))
     hot_g = int(round(ag + (255 - ag) * 0.6))
     hot_b = int(round(ab + (255 - ab) * 0.6))
-    kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
+    kick = 0.0 if _effective_dictation_mode(model) in _DICTATION_SILENT_MODES else max(0.0, min(1.0, float(model.kick)))
 
     margin_x = 1.0 * scale * ss
     draw_w = max(8.0, float(pw2) - 2.0 * margin_x)
@@ -2358,11 +2463,15 @@ def _render_static_shell_image(
 
     if is_dictation:
         center_x = (cursor_x + text_right) * 0.5
-        if eff_dict_mode in ("held", "locked"):
+        if eff_dict_mode in ("held", "locked") and not primary_text:
             _draw_dictation_glyph_pil(fg_draw, center_x, cy, scale * ss, eff_dict_mode)
         elif primary_text:
-            if eff_dict_mode in _DICTATION_WARNINGS:
-                _draw_dictation_glyph_pil(fg_draw, cursor_x + 8 * scale * ss, cy, scale * ss, "locked")
+            if eff_dict_mode in ("held", "locked"):
+                _draw_dictation_glyph_pil(fg_draw, cursor_x + 8 * scale * ss, cy, scale * ss, eff_dict_mode)
+                cursor_x += 19 * scale * ss
+                center_x = (cursor_x + text_right) * .5
+            elif eff_dict_mode in _DICTATION_WARNINGS:
+                _draw_dictation_glyph_pil(fg_draw, cursor_x + 8 * scale * ss, cy, scale * ss, "locked" if listen_locked else "mic")
                 cursor_x += 19 * scale * ss
                 center_x = (cursor_x + text_right) * .5
             avail_w = max(24.0, text_right - cursor_x)
@@ -3215,7 +3324,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
         hot_g = int(round(ag + (255 - ag) * 0.6))
         hot_b = int(round(ab + (255 - ab) * 0.6))
         is_dictation = _is_dictation_model(model)
-        kick = 0.0 if is_dictation else max(0.0, min(1.0, float(model.kick)))
+        kick = 0.0 if _effective_dictation_mode(model) in _DICTATION_SILENT_MODES else max(0.0, min(1.0, float(model.kick)))
         strands, spark = _compute_plasma_strands(model, left_x, cy, w, h, num_pts=34)
 
         def _stroke_path(pts: list[tuple[float, float]], argb_val: int, width_px: float) -> None:
@@ -3507,7 +3616,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
                 text_right = pill_x + pill_w - layout.badge_pad_right
 
             text_w = max(24.0, text_right - cursor_x)
-            if is_dictation and eff_dict_mode in ("held", "locked"):
+            if is_dictation and eff_dict_mode in ("held", "locked") and not model.primary_text:
                 self._draw_dictation_glyph_gdip(
                     graphics,
                     cursor_x + text_w * 0.5,
@@ -3516,8 +3625,12 @@ class _GdiPlusRenderer(_DibLayeredBase):
                     eff_dict_mode,
                 )
             elif is_dictation:
-                if eff_dict_mode in _DICTATION_WARNINGS:
-                    self._draw_dictation_glyph_gdip(graphics, cursor_x + 8 * scale, center_y, scale, "locked")
+                if eff_dict_mode in ("held", "locked"):
+                    self._draw_dictation_glyph_gdip(graphics, cursor_x + 8 * scale, center_y, scale, eff_dict_mode)
+                    cursor_x += 19 * scale
+                    text_w = max(24.0, text_right - cursor_x)
+                elif eff_dict_mode in _DICTATION_WARNINGS:
+                    self._draw_dictation_glyph_gdip(graphics, cursor_x + 8 * scale, center_y, scale, "locked" if model.listen_locked else "mic")
                     cursor_x += 19 * scale
                     text_w = max(24.0, text_right - cursor_x)
                 if model.primary_text:

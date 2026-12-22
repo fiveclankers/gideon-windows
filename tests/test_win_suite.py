@@ -205,11 +205,93 @@ class TestAckClipsAndTTSClean(unittest.TestCase):
             ducker.close()
 
     def test_pcm16_gain_boosts_and_clamps_cleanly(self):
+        import asyncio
         import struct
 
-        pcm = struct.pack("<3h", 1000, -1000, 20000)
-        boosted = struct.unpack("<3h", tts_win.apply_pcm16_gain(pcm, 2.5))
-        self.assertEqual(boosted, (2500, -2500, 32767))
+        # Linear below knee (0.80 FS = 26214), smooth monotonic tanh soft-limit above knee, ceiling 0.95 FS (31130)
+        ceiling = int(round(0.95 * 32768.0))
+        quiet = struct.pack("<2h", 1000, -1000)
+        self.assertEqual(struct.unpack("<2h", tts_win.apply_pcm16_gain(quiet, 0.8)), (800, -800))
+
+        # Unity gain still protects peaks above 0.80 FS without hard clipping to 32767
+        unity_hot = struct.pack("<3h", 26214, 30000, 32767)
+        unity_out = struct.unpack("<3h", tts_win.apply_pcm16_gain(unity_hot, 1.0))
+        self.assertEqual(unity_out[0], 26214)
+        self.assertGreater(unity_out[1], unity_out[0])
+        self.assertGreater(unity_out[2], unity_out[1])
+        self.assertLessEqual(unity_out[2], ceiling)
+        self.assertLess(unity_out[2], 32767)
+
+        # Negative and positive overdrive stay strictly symmetric and under 0.95 ceiling
+        over = struct.pack("<4h", 20000, 32767, -20000, -32767)
+        over_out = struct.unpack("<4h", tts_win.apply_pcm16_gain(over, 2.5))
+        self.assertGreater(over_out[1], over_out[0])
+        self.assertLessEqual(over_out[1], ceiling)
+        self.assertEqual(over_out[2], -over_out[0])
+        self.assertEqual(over_out[3], -over_out[1])
+
+        # _resolve_tts_gain defaults to 0.8 and rejects invalid/NaN/inf/out-of-range values
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIDEON_TTS_GAIN", None)
+            self.assertAlmostEqual(tts_win._resolve_tts_gain(), 0.8)
+        for valid in ("0", "0.0", "0.8", "1.0", "1.5"):
+            self.assertAlmostEqual(tts_win._resolve_tts_gain(valid), float(valid))
+        for bad in ("abc", "nan", "inf", "-inf", "-0.1", "1.51", "2.6"):
+            self.assertAlmostEqual(tts_win._resolve_tts_gain(bad), 0.8)
+
+        # _play_ws_stream prebuffers 80ms (7056 bytes) and writes steady 20ms (1764 byte) blocks
+        written: list[bytes] = []
+
+        class _FakeOutStream:
+            def start(self) -> None:
+                pass
+
+            def write(self, data: bytes) -> bool:
+                written.append(bytes(data))
+                return False
+
+            def stop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def abort(self) -> None:
+                pass
+
+        fake_sd = MagicMock()
+        fake_sd.RawOutputStream.return_value = _FakeOutStream()
+        bus = MagicMock()
+        player = tts_win.WinTTSPlayer(bus)
+        stream = tts_win._FishStream(text="Hello world", speech_gen=player.current_gen)
+
+        async def _run_prebuffer_test() -> None:
+            # 100ms of audio in 20ms chunks + trailing 500-byte fragment + EOS
+            block = b"\x10\x00" * 882  # 1764 bytes = 20ms @ 44.1kHz mono int16
+            play_task = asyncio.create_task(player._play_ws_stream(stream))
+            await stream.chunk_queue.put(block)
+            await stream.chunk_queue.put(block)
+            await stream.chunk_queue.put(block)
+            await asyncio.sleep(0.02)
+            # Only 60ms (5292 bytes) received -> must NOT have written yet
+            self.assertEqual(len(written), 0)
+            await stream.chunk_queue.put(block)  # 80ms -> triggers flush of 4 x 1764
+            await stream.chunk_queue.put(block)  # +20ms
+            await stream.chunk_queue.put(b"\x10\x00" * 250)  # 500-byte tail
+            await stream.chunk_queue.put(None)
+            await play_task
+
+        with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+            asyncio.run(_run_prebuffer_test())
+        self.assertEqual([len(b) for b in written], [1764, 1764, 1764, 1764, 1764, 500])
+        # Verify stream requested blocksize=0 and latency="high"
+        fake_sd.RawOutputStream.assert_called_once_with(
+            samplerate=44100,
+            channels=1,
+            dtype="int16",
+            blocksize=0,
+            latency="high",
+        )
 
     def test_mpv_default_volume_100(self):
         self.assertGreaterEqual(music_win.MPV_VOLUME, 100)

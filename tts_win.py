@@ -14,6 +14,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 import io
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -36,7 +37,43 @@ FISH_WS_URL = os.environ.get("GIDEON_FISH_WS_URL", "wss://api.fish.audio/v1/tts/
 FISH_REF_ID = os.environ.get("FISH_REF_ID", "7e9fe06681074145b0227d3685b3b570")
 FISH_MODEL = os.environ.get("FISH_MODEL", "s3-pro-free")
 WARM_WS_TTL_S = 25.0
-TTS_GAIN = float(os.environ.get("GIDEON_TTS_GAIN", "2.6"))
+DEFAULT_TTS_GAIN = 0.8
+MAX_TTS_GAIN = 1.5
+_PLAYBACK_PREBUFFER_MS = 80
+_PLAYBACK_BLOCK_MS = 20
+
+
+def _resolve_tts_gain(raw: Optional[str] = None) -> float:
+    """Parse GIDEON_TTS_GAIN as a finite float in [0.0, 1.5], falling back to 0.8."""
+    if raw is None:
+        raw = os.environ.get("GIDEON_TTS_GAIN", str(DEFAULT_TTS_GAIN))
+    text = str(raw).strip()
+    if not text:
+        return DEFAULT_TTS_GAIN
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        logger.warning("Invalid GIDEON_TTS_GAIN=%r; falling back to %.2f", raw, DEFAULT_TTS_GAIN)
+        return DEFAULT_TTS_GAIN
+    if not math.isfinite(value) or value < 0.0 or value > MAX_TTS_GAIN:
+        logger.warning(
+            "Out-of-range GIDEON_TTS_GAIN=%r (expected 0.0..%.2f); falling back to %.2f",
+            raw,
+            MAX_TTS_GAIN,
+            DEFAULT_TTS_GAIN,
+        )
+        return DEFAULT_TTS_GAIN
+    return value
+
+
+def _pcm_bytes_for_ms(samplerate: int, channels: int, ms: int) -> int:
+    """Return frame-aligned byte count for signed 16-bit PCM duration in milliseconds."""
+    frame_bytes = max(2, int(channels) * 2)
+    frames = max(1, (int(samplerate) * int(ms)) // 1000)
+    return frames * frame_bytes
+
+
+TTS_GAIN = _resolve_tts_gain()
 
 
 def pcm16_rms(pcm: bytes) -> float:
@@ -178,8 +215,8 @@ def write_audio_level(level: float, *, path: Optional[Path] = None) -> None:
 
 
 def apply_pcm16_gain(pcm: bytes, gain: float) -> bytes:
-    """Apply linear gain to little-endian signed 16-bit PCM with hard clipping."""
-    if not pcm or abs(gain - 1.0) < 1e-3:
+    """Apply linear gain to little-endian signed 16-bit PCM with smooth tanh soft-limiting."""
+    if not pcm:
         return pcm
     even_len = len(pcm) & ~1
     if even_len == 0:
@@ -187,12 +224,16 @@ def apply_pcm16_gain(pcm: bytes, gain: float) -> bytes:
     arr = array.array("h")
     arr.frombytes(pcm[:even_len])
     for i, sample in enumerate(arr):
-        scaled = int(sample * gain)
-        if scaled > 32767:
-            scaled = 32767
-        elif scaled < -32768:
-            scaled = -32768
-        arr[i] = scaled
+        x = sample * gain / 32768.0
+        a = abs(x)
+        if a > 0.80:
+            a = 0.80 + 0.15 * math.tanh((a - 0.80) / 0.15)
+        out = int(round(math.copysign(a, x) * 32768.0))
+        if out > 32767:
+            out = 32767
+        elif out < -32768:
+            out = -32768
+        arr[i] = out
     return arr.tobytes()
 
 
@@ -439,6 +480,7 @@ class WinTTSPlayer:
         self._closed = False
         self._cancel_playback = False
         self._state_lock = threading.Lock()
+        self._stream_write_lock = threading.Lock()
         self._speech_gen: int = 0
         self._sentences_played: int = 0
         self._active_stream: Optional[Any] = None
@@ -559,7 +601,16 @@ class WinTTSPlayer:
             if self._out_stream_sr == samplerate and self._out_stream_ch == channels:
                 return stream
             self._close_output_stream(abort=False)
-        out_stream = sd.RawOutputStream(samplerate=samplerate, channels=channels, dtype="int16")
+        try:
+            out_stream = sd.RawOutputStream(
+                samplerate=samplerate,
+                channels=channels,
+                dtype="int16",
+                blocksize=0,
+                latency="high",
+            )
+        except TypeError:
+            out_stream = sd.RawOutputStream(samplerate=samplerate, channels=channels, dtype="int16")
         out_stream.start()
         self._active_stream = out_stream
         self._out_stream_sr = samplerate
@@ -670,6 +721,7 @@ class WinTTSPlayer:
             "format": "wav",
             "sample_rate": 44100,
             "latency": "low",
+            "prosody": {"speed": 1, "volume": 0, "normalize_loudness": False},
         }
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -800,7 +852,14 @@ class WinTTSPlayer:
                     stream.received_audio = True
                     await stream.chunk_queue.put(combined)
             elif event == "finish":
-                finished = True
+                reason = msg.get("reason")
+                if reason in (None, "", "stop"):
+                    finished = True
+                else:
+                    logger.warning("Fish WS finished with non-reusable reason=%r", reason)
+                    finished = False
+                    if not received_audio and not stream.error:
+                        stream.error = f"finish:{reason}"
                 break
             elif event == "error":
                 stream.error = str(msg.get("message") or msg.get("error") or msg)
@@ -936,29 +995,98 @@ class WinTTSPlayer:
 
         import sounddevice as sd
 
+        samplerate = 44100
+        channels = 1
+        prebuffer_bytes = _pcm_bytes_for_ms(samplerate, channels, _PLAYBACK_PREBUFFER_MS)
+        block_bytes = _pcm_bytes_for_ms(samplerate, channels, _PLAYBACK_BLOCK_MS)
+
         self.acks.stop()
         self._is_speaking = True
         self._bus_set_speaking(clean_text_for_hud(stream.text))
         loop = asyncio.get_running_loop()
-        out_stream = self._ensure_output_stream(sd, samplerate=44100, channels=1)
+        pending = bytearray(first_chunk)
+        eos = False
+        underflows = 0
 
-        def _write_pcm(pcm: bytes) -> None:
-            if not self._cancel_playback:
-                boosted = apply_pcm16_gain(pcm, TTS_GAIN)
-                write_audio_level(min(1.0, pcm16_rms(boosted) / 0.12))
-                out_stream.write(boosted)
+        def _is_cancelled() -> bool:
+            with self._state_lock:
+                return self._cancel_playback or play_gen != self._speech_gen
 
+        def _write_blocks(blocks: list[bytes]) -> int:
+            local_underflows = 0
+            with self._stream_write_lock:
+                for block in blocks:
+                    if _is_cancelled():
+                        return local_underflows
+                    processed = apply_pcm16_gain(block, TTS_GAIN)
+                    write_audio_level(min(1.0, pcm16_rms(processed) / 0.12))
+                    if out_stream.write(processed):
+                        local_underflows += 1
+            return local_underflows
+
+        def _drain_blocks(*, flush_all: bool) -> list[bytes]:
+            blocks: list[bytes] = []
+            while len(pending) >= block_bytes:
+                blocks.append(bytes(pending[:block_bytes]))
+                del pending[:block_bytes]
+            if flush_all and pending:
+                even_len = len(pending) & ~1
+                if even_len > 0:
+                    blocks.append(bytes(pending[:even_len]))
+                pending.clear()
+            return blocks
+
+        out_stream = None
         completed_normally = False
         try:
-            await loop.run_in_executor(None, _write_pcm, first_chunk)
-            while True:
+            # Prebuffer 80ms (or until EOS) before the first output write.
+            while len(pending) < prebuffer_bytes and not eos:
+                if _is_cancelled():
+                    return
                 chunk = await stream.chunk_queue.get()
                 if chunk is None:
-                    completed_normally = not self._cancel_playback
+                    eos = True
                     break
-                if self._cancel_playback:
-                    break
-                await loop.run_in_executor(None, _write_pcm, chunk)
+                if chunk:
+                    pending.extend(chunk)
+
+            if _is_cancelled():
+                return
+
+            out_stream = self._ensure_output_stream(sd, samplerate=samplerate, channels=channels)
+
+            if eos:
+                tail_blocks = _drain_blocks(flush_all=True)
+                if tail_blocks:
+                    underflows += await loop.run_in_executor(None, _write_blocks, tail_blocks)
+                completed_normally = not _is_cancelled()
+            else:
+                init_blocks = _drain_blocks(flush_all=False)
+                if init_blocks:
+                    underflows += await loop.run_in_executor(None, _write_blocks, init_blocks)
+                while True:
+                    chunk = await stream.chunk_queue.get()
+                    if chunk is None:
+                        tail_blocks = _drain_blocks(flush_all=True)
+                        if tail_blocks and not _is_cancelled():
+                            underflows += await loop.run_in_executor(None, _write_blocks, tail_blocks)
+                        completed_normally = not _is_cancelled()
+                        break
+                    if _is_cancelled():
+                        break
+                    if chunk:
+                        pending.extend(chunk)
+                        ready_blocks = _drain_blocks(flush_all=False)
+                        if ready_blocks:
+                            underflows += await loop.run_in_executor(None, _write_blocks, ready_blocks)
+
+            if underflows > 0:
+                logger.warning(
+                    "Fish WS playback reported %d PortAudio underflow(s) (chars=%d)",
+                    underflows,
+                    len(stream.text),
+                )
+
             if completed_normally:
                 with self._state_lock:
                     if not self._cancel_playback and play_gen == self._speech_gen:
@@ -992,29 +1120,48 @@ class WinTTSPlayer:
         import sounddevice as sd
 
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sampwidth = wf.getsampwidth()
+            if sampwidth != 2:
+                logger.warning("Skipping WAV playback: unsupported sample width %s (expected 2)", sampwidth)
+                return
             sr = wf.getframerate() or 44100
             ch = wf.getnchannels() or 1
             pcm = wf.readframes(wf.getnframes())
-        pcm = apply_pcm16_gain(pcm, TTS_GAIN)
+        frame_bytes = max(2, ch * 2)
+        aligned_len = (len(pcm) // frame_bytes) * frame_bytes
+        if aligned_len <= 0:
+            return
+        pcm = apply_pcm16_gain(pcm[:aligned_len], TTS_GAIN)
 
         self.acks.stop()
         self._is_speaking = True
         self._bus_set_speaking(clean_text_for_hud(text))
         loop = asyncio.get_running_loop()
         out_stream = self._ensure_output_stream(sd, samplerate=sr, channels=ch)
+        block_size = _pcm_bytes_for_ms(sr, ch, _PLAYBACK_BLOCK_MS)
 
-        def _play_sync() -> bool:
-            chunk_size = sr * ch * 2 // 10  # 100ms blocks for instant interrupt
-            for idx in range(0, len(pcm), chunk_size):
-                if self._cancel_playback:
-                    return False
-                chunk = pcm[idx : idx + chunk_size]
-                write_audio_level(min(1.0, pcm16_rms(chunk) / 0.12))
-                out_stream.write(chunk)
-            return not self._cancel_playback
+        def _play_sync() -> tuple[bool, int]:
+            local_underflows = 0
+            with self._stream_write_lock:
+                for idx in range(0, len(pcm), block_size):
+                    with self._state_lock:
+                        if self._cancel_playback or play_gen != self._speech_gen:
+                            return False, local_underflows
+                    chunk = pcm[idx : idx + block_size]
+                    write_audio_level(min(1.0, pcm16_rms(chunk) / 0.12))
+                    if out_stream.write(chunk):
+                        local_underflows += 1
+            with self._state_lock:
+                return (not self._cancel_playback and play_gen == self._speech_gen), local_underflows
 
         try:
-            finished = await loop.run_in_executor(None, _play_sync)
+            finished, underflows = await loop.run_in_executor(None, _play_sync)
+            if underflows > 0:
+                logger.warning(
+                    "Fish WAV playback reported %d PortAudio underflow(s) (chars=%d)",
+                    underflows,
+                    len(text),
+                )
             if finished and len(pcm) > 0:
                 with self._state_lock:
                     if not self._cancel_playback and play_gen == self._speech_gen:

@@ -340,5 +340,302 @@ class TestSessionWorkingMemoryAndOpener(unittest.TestCase):
                 m_start.assert_not_called()
 
 
+class TestPdfWalkthroughAndPinnedReferences(unittest.TestCase):
+    def setUp(self) -> None:
+        lf.reset_session_context()
+
+    def _mock_recency_map(self, ts_by_name: dict[str, float]):
+        """Patch _file_record_dict so Windows ctime matches deterministic test timestamps."""
+        orig = lf._file_record_dict
+
+        def fake_record(path: Path, *, in_downloads: bool = False):
+            rec = orig(path, in_downloads=in_downloads)
+            if path.name in ts_by_name:
+                ts = float(ts_by_name[path.name])
+                rec["modified_ts"] = ts
+                rec["created_ts"] = ts
+                rec["recency_ts"] = ts
+            return rec
+
+        return patch.object(lf, "_file_record_dict", side_effect=fake_record)
+
+    def test_yesterday_midnight_boundaries_and_non_pdf_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dl = home / "Downloads"
+            dl.mkdir(parents=True)
+
+            today = datetime.now().date()
+            yday = today - timedelta(days=1)
+            two_days_ago = today - timedelta(days=2)
+
+            ts_two_days_end = datetime(two_days_ago.year, two_days_ago.month, two_days_ago.day, 23, 59, 59).timestamp()
+            ts_yday_exact_start = datetime(yday.year, yday.month, yday.day, 0, 0, 0).timestamp()
+            ts_yday_start_plus1 = datetime(yday.year, yday.month, yday.day, 0, 0, 1).timestamp()
+            ts_yday_mid = datetime(yday.year, yday.month, yday.day, 14, 30, 0).timestamp()
+            ts_yday_end = datetime(yday.year, yday.month, yday.day, 23, 59, 59).timestamp()
+            ts_today_start = datetime(today.year, today.month, today.day, 0, 0, 0).timestamp()
+
+            _write_file(dl / "too_old.pdf", b"%PDF-old")
+            _write_file(dl / "edge_start_00.pdf", b"%PDF-00")
+            _write_file(dl / "edge_start_01.pdf", b"%PDF-01")
+            _write_file(dl / "midday.pdf", b"%PDF-mid")
+            _write_file(dl / "edge_end_59.pdf", b"%PDF-59")
+            _write_file(dl / "today_start.pdf", b"%PDF-today")
+            _write_file(dl / "yesterday_image.png", b"\x89PNG-img")
+            _write_file(dl / "partial.pdf.crdownload", b"part")
+            _write_file(dl / "partial2.part", b"part")
+            _write_file(dl / "temp.tmp", b"tmp")
+            _write_file(dl / "zero.pdf", b"")
+
+            ts_map = {
+                "too_old.pdf": ts_two_days_end,
+                "edge_start_00.pdf": ts_yday_exact_start,
+                "edge_start_01.pdf": ts_yday_start_plus1,
+                "midday.pdf": ts_yday_mid,
+                "edge_end_59.pdf": ts_yday_end,
+                "today_start.pdf": ts_today_start,
+                "yesterday_image.png": ts_yday_mid,
+                "partial.pdf.crdownload": ts_yday_mid,
+                "partial2.part": ts_yday_mid,
+                "temp.tmp": ts_yday_mid,
+                "zero.pdf": ts_yday_mid,
+            }
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                self._mock_recency_map(ts_map),
+            ):
+                res = lf.find_local_files(
+                    "what PDFs did I download yesterday?",
+                    downloads_dir=dl,
+                    screenshot_dirs=[],
+                )
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["date_filter"], yday.isoformat())
+            self.assertTrue(res["full_day"])
+            self.assertEqual(res["count"], 4)  # NOT capped at 3!
+            self.assertEqual(res["total_matching"], 4)
+            names = [f["filename"] for f in res["files"]]
+            self.assertEqual(
+                names,
+                ["edge_end_59.pdf", "midday.pdf", "edge_start_01.pdf", "edge_start_00.pdf"],
+            )
+            self.assertIn("timestamp_caveat", res)
+            self.assertIn("ctime", res["timestamp_caveat"].lower())
+
+            # Direct list_recent_files with explicit date_filter="yesterday" also uncapped
+            with (
+                patch.object(Path, "home", return_value=home),
+                self._mock_recency_map(ts_map),
+            ):
+                res2 = lf.list_recent_files(
+                    "downloads",
+                    date_filter="yesterday",
+                    allowed_exts=frozenset({".pdf"}),
+                    downloads_dir=dl,
+                )
+            self.assertEqual(res2["count"], 4)
+
+            # Hard explicit limit still honored when caller asks for it
+            with (
+                patch.object(Path, "home", return_value=home),
+                self._mock_recency_map(ts_map),
+            ):
+                res_lim = lf.list_recent_files(
+                    "downloads",
+                    date_filter="yesterday",
+                    limit=2,
+                    allowed_exts=frozenset({".pdf"}),
+                    downloads_dir=dl,
+                )
+            self.assertEqual(res_lim["count"], 2)
+            self.assertEqual(res_lim["total_matching"], 4)
+
+    def test_yesterday_zero_matches_never_falls_back_to_today_or_older(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dl = home / "Downloads"
+            dl.mkdir(parents=True)
+
+            today = datetime.now().date()
+            two_days_ago = today - timedelta(days=2)
+            _write_file(dl / "today_doc.pdf", b"%PDF-today")
+            _write_file(dl / "older_doc.pdf", b"%PDF-old")
+            _write_file(dl / "yday_photo.png", b"\x89PNG-yday")
+
+            yday = today - timedelta(days=1)
+            ts_map = {
+                "today_doc.pdf": datetime(today.year, today.month, today.day, 10, 0, 0).timestamp(),
+                "older_doc.pdf": datetime(two_days_ago.year, two_days_ago.month, two_days_ago.day, 10, 0, 0).timestamp(),
+                "yday_photo.png": datetime(yday.year, yday.month, yday.day, 10, 0, 0).timestamp(),
+            }
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                self._mock_recency_map(ts_map),
+            ):
+                res = lf.find_local_files("what PDFs did I download yesterday?", downloads_dir=dl, screenshot_dirs=[])
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], "not_found")
+            self.assertEqual(res["count"], 0)
+            self.assertEqual(res["files"], [])
+            self.assertEqual(res["results"], [])
+
+            ans = lf.build_file_list_answer_payload(res, question="what PDFs did I download yesterday?")
+            self.assertEqual(ans["items"], [])
+            self.assertEqual(ans["status"], "empty")
+            self.assertIn("didn't download any PDFs yesterday", ans["speech_summary"])
+
+    def test_new_download_does_not_shift_pinned_displayed_ordinals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            dl = home / "Downloads"
+            dl.mkdir(parents=True)
+
+            f1 = _write_file(dl / "Electrostatics Assignment.pdf", b"%PDF-1" * 100)
+            f2 = _write_file(dl / "Gauss Law Solutions.pdf", b"%PDF-2" * 50)
+            f3 = _write_file(dl / "December Invoice.pdf", b"%PDF-3" * 20)
+            f4 = _write_file(dl / "Research Paper.pdf", b"%PDF-4" * 200)
+
+            yday = datetime.now().date() - timedelta(days=1)
+            base_ts = datetime(yday.year, yday.month, yday.day, 18, 0, 0).timestamp()
+            ts_map = {
+                f1.name: base_ts - 10,
+                f2.name: base_ts - 20,
+                f3.name: base_ts - 30,
+                f4.name: base_ts - 40,
+            }
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                self._mock_recency_map(ts_map),
+            ):
+                listed = lf.find_local_files(
+                    "what PDFs did I download yesterday?",
+                    downloads_dir=dl,
+                    screenshot_dirs=[],
+                    now_ts=1000.0,
+                    ttl_s=1800.0,
+                )
+
+            self.assertEqual(listed["count"], 4)
+            # Brand-new download lands on disk AFTER list was displayed
+            _write_file(dl / "Brand New Download.pdf", b"%PDF-NEW")
+
+            second = lf.resolve_file_reference("the second one", strict_unchanged=True, now_ts=1100.0)
+            self.assertTrue(second["ok"])
+            self.assertEqual(Path(second["path"]), f2.resolve())
+            self.assertEqual(second["index"], 2)
+
+            first_two = lf.resolve_file_references_multi("send the first two", strict_unchanged=True, now_ts=1100.0)
+            self.assertTrue(first_two["ok"])
+            self.assertEqual([Path(it["path"]) for it in first_two["resolved"]], [f1.resolve(), f2.resolve()])
+
+            # Unified answer payload matches displayed list exactly
+            payload = lf.build_file_list_answer_payload(
+                listed,
+                question="what PDFs did I download yesterday?",
+                group_summary="Two look like physics assignments, one's an invoice and one's a research paper.",
+            )
+            self.assertEqual(len(payload["items"]), 4)
+            self.assertEqual(payload["items"][1]["name"], "Gauss Law Solutions.pdf")
+            self.assertIn("four PDFs yesterday", payload["speech_summary"])
+            self.assertIn("I've put them on screen.", payload["speech_summary"])
+            self.assertIn("timestamps", payload["note"].lower())
+
+    def test_strict_revalidation_missing_modified_and_expired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            f1 = _write_file(tmp_path / "one.pdf", b"%PDF-one")
+            f2 = _write_file(tmp_path / "two.pdf", b"%PDF-two")
+            f3 = _write_file(tmp_path / "three.pdf", b"%PDF-three")
+
+            ctx = lf.get_session_context()
+            ctx.record_file_results([f1, f2, f3], source="recent_downloads", ts=2000.0, ttl_s=60.0)
+
+            # Missing file -> missing_reference
+            f1.unlink()
+            miss = lf.revalidate_displayed_reference(0, ctx=ctx, strict_unchanged=True, now_ts=2010.0)
+            self.assertFalse(miss["ok"])
+            self.assertEqual(miss["status"], "missing_reference")
+
+            # Modified/replaced file -> ok=False, status=modified_since_selected with confirmation prompt
+            f2.write_bytes(b"%PDF-two-REPLACED-WITH-DIFFERENT-CONTENT")
+            mod = lf.revalidate_displayed_reference(1, ctx=ctx, strict_unchanged=True, now_ts=2010.0)
+            self.assertFalse(mod["ok"])
+            self.assertEqual(mod["status"], "modified_since_selected")
+            self.assertTrue(mod["needs_confirmation"])
+            self.assertIn("modified or replaced", mod["error"].lower())
+
+            # Non-strict call preserves backwards-compatible ok=True + modified_since_selected=True
+            non_strict = lf.revalidate_displayed_reference(1, ctx=ctx, strict_unchanged=False, now_ts=2010.0)
+            self.assertTrue(non_strict["ok"])
+            self.assertTrue(non_strict["modified_since_selected"])
+
+            # Expired list -> list_expired asking to refresh
+            exp = lf.resolve_file_reference("the third one", ctx=ctx, strict_unchanged=True, now_ts=2061.0)
+            self.assertFalse(exp["ok"])
+            self.assertEqual(exp["status"], "list_expired")
+            self.assertTrue(exp["needs_refresh"])
+            self.assertIn("refresh", exp["error"].lower())
+
+            exp_multi = lf.resolve_file_references_multi("the first two", ctx=ctx, now_ts=2061.0)
+            self.assertFalse(exp_multi["ok"])
+            self.assertEqual(exp_multi["status"], "list_expired")
+            self.assertTrue(exp_multi["needs_refresh"])
+
+    def test_multi_ordinal_parsing_variants(self) -> None:
+        self.assertEqual(lf.parse_multi_ordinal_indices("the first two", 4), [0, 1])
+        self.assertEqual(lf.parse_multi_ordinal_indices("first 2", 4), [0, 1])
+        self.assertEqual(lf.parse_multi_ordinal_indices("top two", 4), [0, 1])
+        self.assertEqual(lf.parse_multi_ordinal_indices("the first three", 4), [0, 1, 2])
+        self.assertEqual(lf.parse_multi_ordinal_indices("the last two", 4), [2, 3])
+        self.assertEqual(lf.parse_multi_ordinal_indices("rows 1 and 2", 4), [0, 1])
+        self.assertEqual(lf.parse_multi_ordinal_indices("the first and second", 4), [0, 1])
+        self.assertEqual(lf.parse_multi_ordinal_indices("1 and 3", 4), [0, 2])
+        self.assertEqual(lf.parse_multi_ordinal_indices("2, 3, and 4", 4), [1, 2, 3])
+        self.assertEqual(lf.parse_multi_ordinal_indices("1 to 3", 4), [0, 1, 2])
+        self.assertEqual(lf.parse_multi_ordinal_indices("2 through 4", 4), [1, 2, 3])
+        self.assertEqual(lf.parse_multi_ordinal_indices("send the first two to my phone", 4), [0, 1])
+        self.assertIsNone(lf.parse_multi_ordinal_indices("SRJ quotation", 4))
+
+    def test_read_local_document_text_honest_pdf_and_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            f1 = _write_file(tmp_path / "one.pdf", b"%PDF-1")
+            f2 = _write_file(tmp_path / "two.txt", "Gauss law relates electric flux to enclosed charge.".encode("utf-8"))
+            f3 = _write_file(tmp_path / "three.pdf", b"%PDF-3")
+            f4 = _write_file(tmp_path / "Research Paper.pdf", b"%PDF-4-fake")
+
+            ctx = lf.get_session_context()
+            ctx.record_file_results([f1, f2, f3, f4], source="recent_downloads", ts=3000.0, ttl_s=1800.0)
+
+            # Plain text reads cleanly
+            txt_res = lf.read_local_document_text("the second one", ctx=ctx, now_ts=3010.0)
+            self.assertTrue(txt_res["ok"])
+            self.assertEqual(txt_res["status"], "read")
+            self.assertEqual(txt_res["index"], 2)
+            self.assertIn("Gauss law", txt_res["excerpt"])
+
+            # Fourth one (PDF) with no extractor returns honest unreadable_pdf (no guessing)
+            with patch.object(lf, "_extract_pdf_text_optional", return_value=(None, "", 0, 0)):
+                pdf_res = lf.read_local_document_text("the fourth one", ctx=ctx, now_ts=3010.0)
+            self.assertFalse(pdf_res["ok"])
+            self.assertEqual(pdf_res["status"], "unreadable_pdf")
+            self.assertEqual(pdf_res["filename"], "Research Paper.pdf")
+            self.assertEqual(pdf_res["index"], 4)
+            self.assertEqual(pdf_res["reason"], "no_pdf_extractor")
+
+            # Empty/scanned PDF also returns unreadable_pdf honestly
+            with patch.object(lf, "_extract_pdf_text_optional", return_value=("", "pypdf", 1, 1)):
+                scan_res = lf.read_local_document_text("the fourth one", ctx=ctx, now_ts=3010.0)
+            self.assertFalse(scan_res["ok"])
+            self.assertEqual(scan_res["status"], "unreadable_pdf")
+            self.assertEqual(scan_res["reason"], "empty_or_scanned")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import answer_view_win
 import engines_win
 import gideon_win
 import hud_status_win as hs
@@ -24,8 +25,10 @@ import hud_win
 import live_engine_win as le
 import local_files_win as lf
 import phone_pull_win as pp
+import phone_transfer_win as pt
 import whatsapp_win as wa
 import win_tools
+from datetime import datetime, timedelta
 
 
 def _write_nonempty(path: Path, data: bytes = b"sample-bytes") -> Path:
@@ -775,6 +778,344 @@ class TestFocusProtectedDictationPaste(unittest.TestCase):
             finally:
                 gideon_win.LOG_DIR = orig_log
                 gideon_win.RUNTIME_ROOT = orig_rt
+
+
+class TestPdfWalkthroughEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        lf.reset_session_context()
+        pp.reset_state()
+
+    def tearDown(self) -> None:
+        lf.reset_session_context()
+        pp.reset_state()
+
+    @staticmethod
+    def _mock_recency_map(ts_by_name: dict[str, float]):
+        orig = lf._file_record_dict
+
+        def fake_record(path: Path, *, in_downloads: bool = False):
+            rec = orig(path, in_downloads=in_downloads)
+            if path.name in ts_by_name:
+                ts = float(ts_by_name[path.name])
+                rec["modified_ts"] = ts
+                rec["created_ts"] = ts
+                rec["recency_ts"] = ts
+            return rec
+
+        return patch.object(lf, "_file_record_dict", side_effect=fake_record)
+
+    def _setup_walkthrough_dir(self, root: Path) -> tuple[Path, Path, dict[str, Path], dict[str, float]]:
+        home = root / "home"
+        dl = home / "Downloads"
+        dl.mkdir(parents=True)
+        today = datetime.now().date()
+        yday = today - timedelta(days=1)
+        two_days_ago = today - timedelta(days=2)
+
+        y_base = datetime(yday.year, yday.month, yday.day, 18, 0, 0).timestamp()
+        t_ts = datetime(today.year, today.month, today.day, 9, 0, 0).timestamp()
+        old_ts = datetime(two_days_ago.year, two_days_ago.month, two_days_ago.day, 23, 59, 59).timestamp()
+
+        f1 = _write_nonempty(dl / "Electrostatics Assignment.pdf", b"%PDF-1" * 400)
+        f2 = _write_nonempty(dl / "Gauss Law Solutions.pdf", b"%PDF-2" * 200)
+        f3 = _write_nonempty(dl / "December Invoice.pdf", b"%PDF-3" * 80)
+        f4 = _write_nonempty(dl / "Research Paper.pdf", b"%PDF-4" * 600)
+        f_today = _write_nonempty(dl / "Today Notes.pdf", b"%PDF-today")
+        f_old = _write_nonempty(dl / "Old Archive.pdf", b"%PDF-old")
+        f_png = _write_nonempty(dl / "Yesterday Diagram.png", b"\x89PNG-yday")
+
+        files = {
+            "f1": f1,
+            "f2": f2,
+            "f3": f3,
+            "f4": f4,
+            "today": f_today,
+            "old": f_old,
+            "png": f_png,
+        }
+        ts_map = {
+            f1.name: y_base,
+            f2.name: y_base - 60,
+            f3.name: y_base - 120,
+            f4.name: y_base - 180,
+            f_today.name: t_ts,
+            f_old.name: old_ts,
+            f_png.name: y_base - 30,
+        }
+        return home, dl, files, ts_map
+
+    def test_live_tool_schemas_and_multi_ordinal_parsers(self) -> None:
+        decls = {d["name"]: d for d in le.build_live_tool_declarations()}
+        self.assertIn("search_files", decls)
+        sf_props = decls["search_files"]["parameters"]["properties"]
+        self.assertIn("date_filter", sf_props)
+        self.assertIn("full_day", sf_props)
+        self.assertIn("extension", sf_props)
+
+        self.assertIn("send_file_to_phone", decls)
+        sp_params = decls["send_file_to_phone"]["parameters"]
+        self.assertIn("queries", sp_params["properties"])
+        self.assertEqual(sp_params["required"], ["query"])
+
+        self.assertIn("read_local_document", decls)
+        self.assertIn("query", decls["read_local_document"]["parameters"]["properties"])
+
+        self.assertEqual(
+            gideon_win._parse_send_file_to_phone("Send the first two to my phone"),
+            {"query": "the first two", "kind": "auto"},
+        )
+        self.assertEqual(
+            gideon_win._parse_send_file_to_phone("send rows 1 and 2 to my phone"),
+            {"query": "rows 1 and 2", "kind": "auto"},
+        )
+        self.assertEqual(
+            gideon_win._parse_send_file_to_phone("send the first and second to my phone"),
+            {"query": "the first and second", "kind": "auto"},
+        )
+
+        # Ensure system instruction includes single-source written answers & honest reading guidance
+        sys_inst = le.build_live_system_instruction()
+        self.assertIn("read_local_document", sys_inst)
+        self.assertIn("speech_summary", sys_inst)
+        self.assertIn("answer_displayed", sys_inst)
+
+    def test_pdf_walkthrough_via_direct_tools_and_simulated_nectarlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, dl, files, ts_map = self._setup_walkthrough_dir(root)
+            ans_path = root / "answer_view.json"
+
+            daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+            daemon.voice_mode = "classic"
+            daemon.decision.classify = MagicMock(side_effect=AssertionError("must not call Decision1"))
+
+            send_calls: list[str] = []
+
+            def fake_nectarlink_do(op: str, params=None):
+                if op == "devices.list":
+                    return {"ok": True, "result": {"devices": [{"id": "phone-1", "name": "Galaxy S23", "kind": "phone", "online": True}]}}
+                if op == "files.send":
+                    p_str = str((params or {}).get("paths", [""])[0])
+                    name = Path(p_str).name
+                    send_calls.append(name)
+                    if name == "Electrostatics Assignment.pdf":
+                        return {"ok": True, "result": {"transfer_id": "nl-tx-1"}}
+                    if name == "Gauss Law Solutions.pdf":
+                        return {"ok": False, "error_code": "CONFIRM_DENIED", "error": "User denied transfer on phone"}
+                    return {"ok": False, "error": f"Unexpected file: {name}"}
+                if op == "transfers.list":
+                    return {
+                        "ok": True,
+                        "result": {
+                            "transfers": [
+                                {"id": "nl-tx-1", "state": "completed", "bytes_done": 100, "bytes_total": 100}
+                            ]
+                        },
+                    }
+                return {"ok": False, "error": f"Unhandled op: {op}"}
+
+            orig_send_files = pt._DEFAULT_MANAGER.send_files_to_phone
+
+            def sync_send_files(*args, **kwargs):
+                kwargs["background"] = False
+                return orig_send_files(*args, **kwargs)
+
+            with (
+                patch.dict(os.environ, {"GIDEON_ANSWER_VIEW_ENABLED": "1"}, clear=False),
+                patch.object(answer_view_win, "ANSWER_VIEW_STATE_PATH", ans_path),
+                patch.object(Path, "home", return_value=home),
+                patch.object(lf, "get_known_folder", return_value=dl),
+                patch.object(win_tools, "everything_search", return_value={"ok": True, "results": []}),
+                patch.object(win_tools, "nectarlink_do", side_effect=fake_nectarlink_do),
+                patch.object(pt, "send_files_to_phone", side_effect=sync_send_files),
+                patch("local_files_win.os.startfile", create=True) as m_start,
+                patch("subprocess.Popen") as m_popen_any,
+                self._mock_recency_map(ts_map),
+            ):
+                # 1. "What PDFs did I download yesterday?"
+                sf = asyncio.run(
+                    daemon._execute_live_tool("search_files", {"query": "What PDFs did I download yesterday?"})
+                )
+                self.assertTrue(sf["ok"], msg=sf)
+                self.assertEqual(sf["count"], 4)
+                self.assertTrue(sf["answer_displayed"])
+                self.assertTrue(ans_path.is_file())
+                # Headless guard prevented spawning Tk window even with GIDEON_ANSWER_VIEW_ENABLED=1
+                m_popen_any.assert_not_called()
+
+                expected_names = [
+                    "Electrostatics Assignment.pdf",
+                    "Gauss Law Solutions.pdf",
+                    "December Invoice.pdf",
+                    "Research Paper.pdf",
+                ]
+                self.assertEqual([it["name"] for it in sf["items"]], expected_names)
+                self.assertIn("four PDFs yesterday", sf["speech_summary"])
+                self.assertIn("ctime", sf["timestamp_caveat"].lower())
+
+                persisted = answer_view_win.read_answer_state(path=ans_path)
+                self.assertIsNotNone(persisted)
+                self.assertEqual([it.name for it in persisted.items], expected_names)
+                self.assertEqual(persisted.speech_summary, sf["speech_summary"])
+                self.assertEqual(persisted.list_id, sf["list_id"])
+
+                # 2. Brand-new 5th PDF lands right after step 1 -> "Open the second one" stays pinned!
+                f5 = _write_nonempty(dl / "Brand New Download 5.pdf", b"%PDF-5" * 100)
+                ts_map[f5.name] = datetime.now().timestamp() + 10.0
+
+                op2 = asyncio.run(daemon._execute_live_tool("open_local_file", {"query": "the second one"}))
+                self.assertTrue(op2["ok"], msg=op2)
+                self.assertEqual(Path(op2["path"]), files["f2"].resolve())
+                m_start.assert_called_once_with(str(files["f2"].resolve()))
+                m_start.reset_mock()
+
+                # 3. "Send the first two to my phone" -> ONLY rows 1 & 2, partial success, NO retry on denial
+                tx = asyncio.run(
+                    daemon._execute_live_tool("send_file_to_phone", {"query": "the first two"})
+                )
+                self.assertFalse(tx["ok"])
+                self.assertEqual(tx["status"], "partial")
+                self.assertTrue(tx.get("approval_denied"))
+                self.assertEqual(tx["sent_count"], 1)
+                self.assertEqual(tx["failed_count"], 1)
+                self.assertEqual(send_calls, ["Electrostatics Assignment.pdf", "Gauss Law Solutions.pdf"])
+                self.assertIn("Electrostatics Assignment.pdf", tx["spoken"])
+                self.assertIn("Gauss Law Solutions.pdf", tx["spoken"])
+                self.assertIn("denied", tx["spoken"].lower())
+
+                # 4a. "What does the fourth one talk about?" -> honest unreadable_pdf when no extractor
+                with patch.object(lf, "_extract_pdf_text_optional", return_value=(None, "", 0, 0)):
+                    rd_un = asyncio.run(
+                        daemon._execute_live_tool("read_local_document", {"query": "the fourth one"})
+                    )
+                self.assertFalse(rd_un["ok"])
+                self.assertEqual(rd_un["status"], "unreadable_pdf")
+                self.assertEqual(rd_un["filename"], "Research Paper.pdf")
+                self.assertIn("won't guess", rd_un["speech_summary"].lower())
+
+                # 4b. When PDF text IS extracted, summarizes actual text
+                with patch.object(
+                    lf,
+                    "_extract_pdf_text_optional",
+                    return_value=("This paper benchmarks sparse attention kernels for edge inference.", "pypdf", 1, 8),
+                ):
+                    rd_ok = asyncio.run(
+                        daemon._execute_live_tool("read_local_document", {"query": "the fourth one"})
+                    )
+                self.assertTrue(rd_ok["ok"], msg=rd_ok)
+                self.assertIn("sparse attention kernels", rd_ok["speech_summary"])
+
+                # 5. Mutate row 2 size/mtime on disk -> refuses to silently open replaced file!
+                files["f2"].write_bytes(b"%PDF-REPLACED-CONTENT-" * 200)
+                op2_mod = asyncio.run(daemon._execute_live_tool("open_local_file", {"query": "the second one"}))
+                self.assertFalse(op2_mod["ok"])
+                self.assertEqual(op2_mod["status"], "modified_since_selected")
+                self.assertTrue(op2_mod.get("needs_confirmation"))
+                m_start.assert_not_called()
+
+    def test_pdf_walkthrough_via_spoken_handle_utterance_and_decision1_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, dl, files, ts_map = self._setup_walkthrough_dir(root)
+            ans_path = root / "answer_view.json"
+
+            daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+            daemon.voice_mode = "classic"
+            spoken: list[str] = []
+            daemon._say = lambda msg: spoken.append(msg)
+
+            send_calls: list[str] = []
+
+            def fake_nectarlink_do(op: str, params=None):
+                if op == "devices.list":
+                    return {"ok": True, "result": {"devices": [{"id": "phone-1", "name": "Galaxy S23", "kind": "phone", "online": True}]}}
+                if op == "files.send":
+                    name = Path(str((params or {}).get("paths", [""])[0])).name
+                    send_calls.append(name)
+                    if name == "Electrostatics Assignment.pdf":
+                        return {"ok": True, "result": {"transfer_id": "nl-sp-1"}}
+                    return {"ok": False, "error_code": "CONFIRM_DENIED", "error": "Denied on phone"}
+                if op == "transfers.list":
+                    return {
+                        "ok": True,
+                        "result": {"transfers": [{"id": "nl-sp-1", "state": "completed", "bytes_done": 50, "bytes_total": 50}]},
+                    }
+                return {"ok": False, "error": op}
+
+            orig_send_files = pt._DEFAULT_MANAGER.send_files_to_phone
+
+            def sync_send_files(*args, **kwargs):
+                kwargs["background"] = False
+                return orig_send_files(*args, **kwargs)
+
+            with (
+                patch.object(answer_view_win, "ANSWER_VIEW_STATE_PATH", ans_path),
+                patch.object(Path, "home", return_value=home),
+                patch.object(lf, "get_known_folder", return_value=dl),
+                patch.object(win_tools, "everything_search", return_value={"ok": True, "results": []}),
+                patch.object(win_tools, "nectarlink_do", side_effect=fake_nectarlink_do),
+                patch.object(pt, "send_files_to_phone", side_effect=sync_send_files),
+                patch("local_files_win.os.startfile", create=True) as m_start,
+                self._mock_recency_map(ts_map),
+            ):
+                # 1. Spoken query via handle_utterance
+                r1 = asyncio.run(daemon.handle_utterance("What PDFs did I download yesterday?"))
+                self.assertEqual(r1["intent"], "search_files")
+                self.assertEqual(r1["result"]["count"], 4)
+                self.assertIn("four PDFs yesterday", r1["reply"])
+                self.assertEqual(len(answer_view_win.read_answer_state(path=ans_path).items), 4)
+
+                # 1b. Decision1 fallback search_files uses speech_summary verbatim (does NOT truncate to 3)
+                daemon.decision.classify = MagicMock(return_value=("screen_context", 0.91, {}))
+                r1b = asyncio.run(daemon.handle_utterance("show downloads pdfs from yesterday"))
+                self.assertEqual(r1b["handled_by"], "decision1")
+                self.assertEqual(r1b["intent"], "search_files")
+                self.assertIn("four PDFs yesterday", r1b["reply"])
+
+                # 2. Brand-new 5th PDF arrives -> spoken "Open the second one" opens Gauss Law Solutions.pdf
+                f5 = _write_nonempty(dl / "Arrival After List.pdf", b"%PDF-new-5")
+                ts_map[f5.name] = datetime.now().timestamp() + 15.0
+                r2 = asyncio.run(daemon.handle_utterance("Open the second one"))
+                self.assertEqual(r2["intent"], "open_local_file")
+                self.assertTrue(r2["result"]["ok"], msg=r2)
+                self.assertEqual(Path(r2["result"]["path"]), files["f2"].resolve())
+                m_start.assert_called_once_with(str(files["f2"].resolve()))
+                m_start.reset_mock()
+
+                # 3. Spoken "Send the first two to my phone" -> partial transfer, zero retry on denial
+                r3 = asyncio.run(daemon.handle_utterance("Send the first two to my phone"))
+                self.assertEqual(r3["intent"], "phone_transfer")
+                self.assertEqual(r3["result"]["status"], "partial")
+                self.assertEqual(send_calls, ["Electrostatics Assignment.pdf", "Gauss Law Solutions.pdf"])
+                self.assertIn("Electrostatics Assignment.pdf", r3["reply"])
+                self.assertIn("Gauss Law Solutions.pdf", r3["reply"])
+                self.assertIn("denied", r3["reply"].lower())
+
+                # 4. Spoken "What does the fourth one talk about?" -> honest unreadable_pdf
+                with patch.object(lf, "_extract_pdf_text_optional", return_value=(None, "", 0, 0)):
+                    r4 = asyncio.run(daemon.handle_utterance("What does the fourth one talk about?"))
+                self.assertEqual(r4["intent"], "read_local_document")
+                self.assertEqual(r4["result"]["status"], "unreadable_pdf")
+                self.assertIn("Research Paper.pdf", r4["reply"])
+                self.assertIn("won't guess", r4["reply"].lower())
+
+                # 5. Mutate row 2 on disk -> spoken "Open the second one" refuses & asks confirmation
+                files["f2"].write_bytes(b"%PDF-MUTATED-ROW2" * 50)
+                r5 = asyncio.run(daemon.handle_utterance("Open the second one"))
+                self.assertEqual(r5["intent"], "open_local_file")
+                self.assertFalse(r5["result"]["ok"])
+                self.assertEqual(r5["result"]["status"], "modified_since_selected")
+                self.assertIn("modified or replaced", r5["reply"].lower())
+                m_start.assert_not_called()
+
+                # 6. Expired displayed list -> refuses to silently pick a new file
+                ctx_obj = lf.get_session_context()
+                ctx_obj.displayed_expires_at = time.time() - 10.0
+                r6 = asyncio.run(daemon.handle_utterance("Open the second one"))
+                self.assertFalse(r6["result"]["ok"])
+                self.assertEqual(r6["result"]["status"], "list_expired")
+                self.assertIn("expired", r6["reply"].lower())
+                m_start.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1429,7 +1429,8 @@ class TestDictationClipboardAndChord(unittest.TestCase):
                         daemon.stt.transcribe_pcm.assert_called_once()
 
                     self.assertIn(("transcribing", "Transcribing", "", ""), hud_states)
-                    self.assertIn(("transcribing", "Finalizing", "", ""), hud_states)
+                    expected_stop_detail = "Finalizing" if use_live_stt else "Transcribing recorded audio"
+                    self.assertIn(("transcribing", expected_stop_detail, "", ""), hud_states)
                     self.assertIn(("transcribing", "Pasted", "", ""), hud_states)
                     self.assertFalse(any(st == "listening" for (st, _d, _r, _t) in hud_states))
                     self.assertFalse(any(st == "thinking" for (st, _d, _r, _t) in hud_states))

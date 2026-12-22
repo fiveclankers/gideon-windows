@@ -265,6 +265,7 @@ from engines_win import (  # noqa: E402
     WinCodexEngine,
     WinGeminiAPIEngine,
 )
+import answer_view_win  # noqa: E402
 import lastfm_win  # noqa: E402
 from hud_status_win import (  # noqa: E402
     HudActivity,
@@ -817,6 +818,8 @@ class WinSignalBus:
         activity: Optional[dict[str, Any]] = None,
         background_job: Optional[dict[str, Any]] = None,
         elapsed_s: Optional[float] = None,
+        if_current_details: Optional[set[str] | frozenset[str]] = None,
+        if_operation_id: Optional[str] = None,
     ) -> None:
         if engine == "codex" and state == "thinking" and self.codex_activity_observer is not None:
             try:
@@ -838,6 +841,12 @@ class WinSignalBus:
                 pass
 
         with self._state_lock:
+            if if_current_details is not None and self.detail not in if_current_details:
+                return
+            if if_operation_id:
+                cur_op = str((self.activity or {}).get("operation_id") or "")
+                if cur_op and cur_op != if_operation_id:
+                    return
             incoming_rec_active = bool((heartbeat or {}).get("recording_active"))
             incoming_rec_id = str((heartbeat or {}).get("recording_id") or "")
             incoming_act = activity_from_dict(activity)
@@ -2957,6 +2966,9 @@ def _parse_send_file_to_phone(raw: str) -> Optional[dict[str, str]]:
 
 def _format_phone_transfer_reply(res: dict[str, Any]) -> str:
     """Format a concise, truthful spoken reply for a phone file transfer result."""
+    spoken_override = str(res.get("spoken") or "").strip()
+    if spoken_override:
+        return spoken_override
     status = str(res.get("status") or "").lower()
     if res.get("ok") and status == "sending":
         fname = str(res.get("filename") or "the file")
@@ -3559,6 +3571,122 @@ def _parse_fast_open_local_file(raw: str) -> Optional[dict[str, Any]]:
     return None
 
 
+_FAST_READ_DOC_RE = re.compile(
+    r"^(?:"
+    r"(?:what\s+(?:does|is|'s)\s+(?:in\s+)?(?P<ref1>.+?)\s+(?:talk(?:ing)?\s+about|about|say(?:ing)?|contain|cover))|"
+    r"(?:what(?:'s|\s+is)\s+in\s+(?P<ref2>.+?))|"
+    r"(?:(?:summarize|summarise|read)\s+(?P<ref3>.+?))"
+    r")$",
+    re.IGNORECASE,
+)
+
+_FAST_DOC_EXT_RE = re.compile(r"\.(?:pdf|txt|md|markdown|csv|json|yaml|yml|log|docx?|rtf)$", re.IGNORECASE)
+
+_FAST_DOWNLOAD_DATE_QUERY_RE = re.compile(
+    r"^(?:(?:what|which)\s+(?:(?P<ext>pdfs?|files?|documents?|docs?|images?|photos?|pictures?|pngs?|jpe?gs?|videos?|archives?|zips?)\s+)?did\s+i\s+download\s+(?:on\s+)?(?P<when>today|yesterday|\d{4}-\d{2}-\d{2})"
+    r"|(?:show|list)\s+(?:me\s+)?(?:the\s+|all\s+)?(?:(?P<ext2>pdfs?|files?|documents?|docs?|images?|photos?|pictures?|pngs?|jpe?gs?)\s+)?(?:i\s+)?downloaded\s+(?:on\s+)?(?P<when2>today|yesterday|\d{4}-\d{2}-\d{2})"
+    r"|(?:what'?s|whats|what\s+is)\s+in\s+(?:my\s+)?downloads?\s+(?:from\s+)?(?P<when3>today|yesterday|\d{4}-\d{2}-\d{2}))$",
+    re.IGNORECASE,
+)
+
+
+def _has_active_displayed_file_list() -> bool:
+    try:
+        items, expired, _meta = local_files_win.get_session_context().get_displayed_file_results()
+        return bool(items) and not expired
+    except Exception:
+        return False
+
+
+def _parse_fast_read_local_document(raw: str, *, has_displayed_list: Optional[bool] = None) -> Optional[dict[str, str]]:
+    """Parse spoken document-reading follow-ups against the displayed file list or explicit doc names."""
+    norm = re.sub(r"^(?:hey\s+)?(?:gideon|jarvis|jori)[\s,:]+", "", (raw or "").strip(), flags=re.IGNORECASE)
+    norm = re.sub(r"[?!.,;]+$", "", norm).strip()
+    norm = _WIN_POLITE_LEAD_RE.sub("", norm).strip()
+    norm = _WIN_POLITE_TRAIL_RE.sub("", norm).strip()
+    norm = " ".join(norm.split())
+    if not norm:
+        return None
+    low = norm.lower()
+    if any(tok in low for tok in ("on my screen", "on screen", "whatsapp", "email", "clipboard", "notification")):
+        return None
+    m = _FAST_READ_DOC_RE.match(norm)
+    if not m:
+        return None
+    target = str(m.group("ref1") or m.group("ref2") or m.group("ref3") or "").strip().strip('"').strip("'")
+    if not target:
+        return None
+    if _FAST_DOC_EXT_RE.search(target):
+        return {"query": target}
+    active = _has_active_displayed_file_list() if has_displayed_list is None else bool(has_displayed_list)
+    if not active:
+        return None
+    if local_files_win.is_session_reference_query(target):
+        return {"query": target}
+    if re.match(r"^(?:the\s+)?(?:rows?|items?|files?|numbers?|#)\s*\d+$", target, re.IGNORECASE):
+        return {"query": target}
+    return None
+
+
+def _parse_fast_search_local_files(raw: str) -> Optional[dict[str, Any]]:
+    """Parse explicit date-filtered Downloads queries without touching general questions."""
+    norm = re.sub(r"^(?:hey\s+)?(?:gideon|jarvis|jori)[\s,:]+", "", (raw or "").strip(), flags=re.IGNORECASE)
+    norm = re.sub(r"[?!.,;]+$", "", norm).strip()
+    norm = _WIN_POLITE_LEAD_RE.sub("", norm).strip()
+    norm = _WIN_POLITE_TRAIL_RE.sub("", norm).strip()
+    norm = " ".join(norm.split())
+    if not norm:
+        return None
+    low = norm.lower()
+    if any(tok in low for tok in ("whatsapp", "phone", "on my screen", "on screen")):
+        return None
+    m = _FAST_DOWNLOAD_DATE_QUERY_RE.match(norm)
+    if not m:
+        return None
+    when = str(m.group("when") or m.group("when2") or m.group("when3") or "").strip().lower()
+    raw_ext = str(m.group("ext") or m.group("ext2") or "").strip().lower()
+    ext_map = {
+        "pdf": "pdf",
+        "pdfs": "pdf",
+        "png": "png",
+        "pngs": "png",
+        "jpg": "jpg",
+        "jpeg": "jpg",
+        "jpegs": "jpg",
+    }
+    payload: dict[str, Any] = {
+        "query": raw,
+        "folder": "downloads",
+        "date_filter": when,
+        "full_day": True,
+    }
+    if when == "today":
+        payload["all_today"] = True
+    if raw_ext in ext_map:
+        payload["extension"] = ext_map[raw_ext]
+    return payload
+
+
+def _is_headless_test_env() -> bool:
+    return bool(
+        "unittest" in sys.modules
+        or "pytest" in sys.modules
+        or os.environ.get("GIDEON_HEADLESS", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+def _normalize_extension_filter(raw_ext: Any) -> Optional[frozenset[str]]:
+    if not raw_ext:
+        return None
+    parts = [p.strip().lower() for p in str(raw_ext).split(",") if p.strip()]
+    exts: set[str] = set()
+    for p in parts:
+        cleaned = p if p.startswith(".") else f".{p}"
+        if re.match(r"^\.[a-z0-9]{1,12}$", cleaned):
+            exts.add(cleaned)
+    return frozenset(exts) if exts else None
+
+
 _CODEX_CANCEL_RE = re.compile(
     r"^(?:"
     r"(?:hold(?:\s+on)?|stop|cancel|abort|kill|halt|never\s*mind)\s+(?:the\s+)?codex(?:\s+(?:task|job|work))?|"
@@ -3813,6 +3941,7 @@ class GideonWindows:
         self._last_codex_dispatch: dict[str, Any] = {}
         self._last_hydrogen_dispatch: dict[str, Any] = {}
         self._hud_pid: Optional[int] = None
+        self._answer_view_proc: Optional[subprocess.Popen[Any]] = None
         self._barge_in_gen: int = 0
         self._codex_quota_until: float = 0.0
         self._ducker: Any = None
@@ -4575,7 +4704,12 @@ class GideonWindows:
         if open_match is not None:
             res_o = await self._execute_live_tool("open_local_file", open_match)
             is_silent = bool(isinstance(res_o, dict) and res_o.get("ok") and res_o.get("silent"))
-            reply_msg = "" if is_silent else _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
+            if is_silent:
+                reply_msg = ""
+            elif isinstance(res_o, dict) and res_o.get("status") in {"modified_since_selected", "list_expired", "missing_reference", "out_of_range"} and res_o.get("error"):
+                reply_msg = str(res_o["error"])
+            else:
+                reply_msg = _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
             if reply_msg:
                 self._say(reply_msg)
             self._finish_turn_bus(engine="reflex", reply=reply_msg)
@@ -4584,6 +4718,34 @@ class GideonWindows:
                 "intent": "open_local_file",
                 "action": open_match["action"],
                 "result": res_o,
+                "reply": reply_msg,
+                "preserved_warm_window": True,
+            }
+
+        read_doc_match = _parse_fast_read_local_document(raw)
+        if read_doc_match is not None:
+            res_rd = await self._execute_live_tool("read_local_document", {**read_doc_match, "_utterance": raw})
+            reply_msg = str((res_rd or {}).get("speech_summary") or (res_rd or {}).get("error") or "I couldn't read that document.")
+            self._say(reply_msg)
+            self._finish_turn_bus(engine="reflex", reply=reply_msg)
+            return {
+                "handled_by": "warm_gideon_reflex",
+                "intent": "read_local_document",
+                "result": res_rd,
+                "reply": reply_msg,
+                "preserved_warm_window": True,
+            }
+
+        search_match = _parse_fast_search_local_files(raw)
+        if search_match is not None:
+            res_sf = await self._execute_live_tool("search_files", search_match)
+            reply_msg = str((res_sf or {}).get("speech_summary") or (res_sf or {}).get("spoken_summary") or "No matching files found.")
+            self._say(reply_msg)
+            self._finish_turn_bus(engine="reflex", reply=reply_msg)
+            return {
+                "handled_by": "warm_gideon_reflex",
+                "intent": "search_files",
+                "result": res_sf,
                 "reply": reply_msg,
                 "preserved_warm_window": True,
             }
@@ -5157,57 +5319,228 @@ class GideonWindows:
             query = str(payload.get("query") or "").strip()
             folder = str(payload.get("folder") or "").strip()
             all_today = bool(payload.get("all_today", False))
+            raw_date_filter = payload.get("date_filter")
+            date_filter_str = str(raw_date_filter).strip() if raw_date_filter is not None and str(raw_date_filter).strip() else None
+            raw_full_day = bool(payload.get("full_day", False))
+            allowed_exts = _normalize_extension_filter(payload.get("extension"))
             raw_limit = payload.get("limit")
             if not query and not folder:
                 return {"ok": False, "error": "Missing file search query"}
-            parsed_q = local_files_win._parse_query_constraints(query, folder=folder)
+            parsed_q = local_files_win._parse_query_constraints(
+                query,
+                folder=folder,
+                allowed_exts=allowed_exts,
+                date_filter=date_filter_str,
+            )
             is_pure_recent = not parsed_q["core_tokens"]
+            has_date_query = bool(
+                all_today
+                or raw_full_day
+                or parsed_q["all_today"]
+                or parsed_q["date_filter"] is not None
+                or date_filter_str is not None
+            )
             if raw_limit is not None:
                 try:
-                    limit = max(1, min(50, int(raw_limit)))
+                    limit: Optional[int] = max(1, min(50, int(raw_limit)))
                 except (TypeError, ValueError):
-                    limit = 3 if is_pure_recent else 5
+                    limit = None if has_date_query else (3 if is_pure_recent else 5)
+            elif has_date_query:
+                limit = None
+            elif is_pure_recent:
+                wants_single = bool(
+                    re.search(r"\b(?:latest|newest|just\s+download(?:ed)?|just\s+now)\b", query, re.IGNORECASE)
+                    and not re.search(r"\brecent\b", query, re.IGNORECASE)
+                )
+                limit = 1 if wants_single else 3
             else:
-                if is_pure_recent:
-                    wants_single = bool(
-                        re.search(r"\b(?:latest|newest|just\s+download(?:ed)?|just\s+now)\b", query, re.IGNORECASE)
-                        and not re.search(r"\brecent\b", query, re.IGNORECASE)
-                    )
-                    limit = 1 if wants_single else 3
-                else:
-                    limit = 5
+                limit = 5
+
+            effective_date_arg = parsed_q["date_filter"] if parsed_q["date_filter"] is not None else date_filter_str
             if is_pure_recent:
-                res_recent = await asyncio.to_thread(
+                res_sf = await asyncio.to_thread(
                     local_files_win.list_recent_files,
                     folder=parsed_q["folder"] or folder or "downloads",
                     limit=limit,
                     all_today=bool(all_today or parsed_q["all_today"]),
+                    date_filter=effective_date_arg,
+                    full_day=has_date_query,
                     query=query,
+                    allowed_exts=parsed_q["allowed_exts"],
+                    pin_displayed=True,
                 )
-                if isinstance(res_recent, dict) and "results" not in res_recent:
-                    res_recent = {
-                        **res_recent,
-                        "results": res_recent.get("files", []),
-                        "status": "found" if res_recent.get("files") else "not_found",
+                if isinstance(res_sf, dict) and "results" not in res_sf:
+                    res_sf = {
+                        **res_sf,
+                        "results": res_sf.get("files", []),
+                        "status": "found" if res_sf.get("files") else "not_found",
                     }
-                return res_recent
-            return await asyncio.to_thread(
-                local_files_win.find_local_files,
-                query,
-                folder=folder,
-                limit=limit,
-            )
+            else:
+                res_sf = await asyncio.to_thread(
+                    local_files_win.find_local_files,
+                    query,
+                    folder=folder,
+                    limit=limit,
+                    allowed_exts=parsed_q["allowed_exts"],
+                    date_filter=effective_date_arg,
+                    full_day=has_date_query,
+                    pin_displayed=True,
+                )
+
+            if isinstance(res_sf, dict):
+                matched_items = list(res_sf.get("results") or res_sf.get("files") or [])
+                if matched_items:
+                    pin_info = local_files_win.get_session_context().pin_displayed_file_results(
+                        [m["path"] for m in matched_items if isinstance(m, dict) and m.get("path")],
+                        source="search_files",
+                        query=query,
+                        list_id=str(res_sf.get("list_id") or ""),
+                    )
+                    res_sf = {
+                        **res_sf,
+                        "list_id": str(pin_info.get("list_id") or res_sf.get("list_id") or ""),
+                        "expires_at": float(pin_info.get("expires_at") or res_sf.get("expires_at") or 0.0),
+                    }
+                answer_payload = local_files_win.build_file_list_answer_payload(res_sf, question=query)
+                answer_displayed = False
+                try:
+                    answer_view_win.write_answer_state(answer_payload)
+                    answer_displayed = True
+                    self._launch_answer_view_if_enabled()
+                except Exception as exc:
+                    logger.warning("[AnswerView] Failed to persist search_files state: %s", exc)
+                res_sf = {
+                    **res_sf,
+                    "speech_summary": answer_payload["speech_summary"],
+                    "spoken_summary": answer_payload["speech_summary"],
+                    "items": answer_payload["items"],
+                    "answer_payload": answer_payload,
+                    "timestamp_caveat": str(
+                        res_sf.get("timestamp_caveat")
+                        or answer_payload.get("note")
+                        or local_files_win.DOWNLOAD_TIMESTAMP_CAVEAT
+                    ),
+                    "list_id": str(answer_payload.get("list_id") or res_sf.get("list_id") or ""),
+                    "answer_displayed": answer_displayed,
+                }
+            return res_sf
 
         if tool_name == "open_local_file":
             query = str(payload.get("query") or payload.get("path") or payload.get("file") or "").strip()
             action = str(payload.get("action") or "open").strip().lower()
             folder = str(payload.get("folder") or "").strip()
+            if action in {"open", "reveal", "show", "show_in_folder", "locate", "explorer"} and query:
+                ctx_obj = local_files_win.get_session_context()
+                displayed_items, _disp_exp, _disp_meta = ctx_obj.get_displayed_file_results()
+                ord_indices = (
+                    local_files_win.parse_multi_ordinal_indices(query, len(displayed_items))
+                    if displayed_items
+                    else None
+                )
+                reval: Optional[dict[str, Any]] = None
+                if ord_indices is not None and len(ord_indices) == 1:
+                    reval = local_files_win.revalidate_displayed_reference(
+                        ord_indices[0],
+                        ctx=ctx_obj,
+                        strict_unchanged=True,
+                    )
+                elif local_files_win.is_session_reference_query(query) and displayed_items:
+                    reval = local_files_win.resolve_file_reference(
+                        query,
+                        ctx=ctx_obj,
+                        strict_unchanged=True,
+                    )
+                if reval is not None:
+                    if not reval.get("ok"):
+                        st = str(reval.get("status") or "not_found")
+                        if st in {"missing_reference", "modified_since_selected", "list_expired", "out_of_range"}:
+                            return {
+                                "ok": False,
+                                "action": "reveal_file" if action in {"reveal", "show", "show_in_folder", "locate", "explorer"} else "open_file",
+                                "status": st,
+                                "path": str(reval.get("path") or ""),
+                                "filename": str(reval.get("filename") or ""),
+                                "list_id": str(reval.get("list_id") or ""),
+                                "error": str(reval.get("error") or "That referenced file is no longer unchanged."),
+                                **({"needs_confirmation": True} if reval.get("needs_confirmation") else {}),
+                                **({"needs_refresh": True} if reval.get("needs_refresh") else {}),
+                            }
+                    else:
+                        query = str(reval["path"])
             return await asyncio.to_thread(
                 local_files_win.open_local_file,
                 query=query,
                 action=action,
                 folder=folder,
             )
+
+        if tool_name == "read_local_document":
+            query = str(payload.get("query") or payload.get("path") or payload.get("file") or "it").strip() or "it"
+            res_rd = await asyncio.to_thread(
+                local_files_win.read_local_document_text,
+                query,
+                strict_unchanged=True,
+            )
+            if isinstance(res_rd, dict):
+                if res_rd.get("ok"):
+                    excerpt = str(res_rd.get("excerpt") or res_rd.get("text") or "").strip()
+                    fname = str(res_rd.get("filename") or "the document")
+                    if len(excerpt) > 300:
+                        short_excerpt = excerpt[:300].rsplit(" ", 1)[0].rstrip(",;:") + "..."
+                    else:
+                        short_excerpt = excerpt
+                    spoken = (
+                        f"From {fname}: {short_excerpt}"
+                        if short_excerpt
+                        else f"I opened {fname}, but there's no readable text in it."
+                    )
+                    note = (
+                        f"Extracted {res_rd.get('pages_read')}/{res_rd.get('total_pages')} pages via {res_rd.get('reader')}."
+                        if res_rd.get("total_pages")
+                        else f"Read via {res_rd.get('reader', 'local')}."
+                    )
+                    answer_doc: dict[str, Any] = {
+                        "title": fname,
+                        "question": str(payload.get("_utterance") or query),
+                        "short_answer": f"Excerpt from {fname}",
+                        "prose": excerpt,
+                        "items": [],
+                        "equations": [],
+                        "note": note,
+                        "speech_summary": spoken,
+                        "list_id": str(res_rd.get("list_id") or ""),
+                        "provider": "local_files",
+                        "status": "ok",
+                    }
+                else:
+                    spoken = str(res_rd.get("error") or "I couldn't read that document.")
+                    answer_doc = {
+                        "title": str(res_rd.get("filename") or "Document"),
+                        "question": str(payload.get("_utterance") or query),
+                        "short_answer": str(res_rd.get("status") or "unreadable"),
+                        "prose": spoken,
+                        "items": [],
+                        "equations": [],
+                        "note": "",
+                        "speech_summary": spoken,
+                        "list_id": str(res_rd.get("list_id") or ""),
+                        "provider": "local_files",
+                        "status": str(res_rd.get("status") or "error"),
+                    }
+                answer_displayed = False
+                try:
+                    answer_view_win.write_answer_state(answer_doc)
+                    answer_displayed = True
+                    self._launch_answer_view_if_enabled()
+                except Exception as exc:
+                    logger.warning("[AnswerView] Failed to persist read_local_document state: %s", exc)
+                res_rd = {
+                    **res_rd,
+                    "speech_summary": spoken,
+                    "answer_displayed": answer_displayed,
+                    "answer_payload": answer_doc,
+                }
+            return res_rd
 
         if tool_name == "check_notifications":
             query_raw = payload.get("query")
@@ -5417,6 +5750,29 @@ class GideonWindows:
 
             user_utt = str(payload.get("_utterance") or "").strip() or self._current_live_user_utterance()
             allow_fresh_cap = is_explicit_screen_intent(user_utt) if user_utt else False
+
+            raw_queries = payload.get("queries")
+            multi_queries: list[str] = []
+            if isinstance(raw_queries, (list, tuple)):
+                multi_queries = [str(q).strip() for q in raw_queries if str(q).strip()]
+            if multi_queries:
+                return await asyncio.to_thread(
+                    phone_transfer_win.send_files_to_phone,
+                    multi_queries,
+                    device=device,
+                    on_complete=_on_transfer_complete,
+                    allow_fresh_capture=False,
+                    strict_unchanged=True,
+                )
+            if query and local_files_win.is_multi_ordinal_query(query):
+                return await asyncio.to_thread(
+                    phone_transfer_win.send_files_to_phone,
+                    query,
+                    device=device,
+                    on_complete=_on_transfer_complete,
+                    allow_fresh_capture=False,
+                    strict_unchanged=True,
+                )
 
             return await asyncio.to_thread(
                 phone_transfer_win.send_file_to_phone,
@@ -6510,6 +6866,38 @@ class GideonWindows:
         if should_speak:
             self.tts.queue_sentence(clean)
 
+    def _launch_answer_view_if_enabled(self) -> Optional[subprocess.Popen[Any]]:
+        enabled = os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower()
+        if enabled not in {"1", "true", "yes", "on"}:
+            return None
+        if _is_headless_test_env():
+            return None
+        existing = getattr(self, "_answer_view_proc", None)
+        if existing is not None and existing.poll() is None:
+            return existing
+        script = ROOT / "answer_view_win.py"
+        if not script.is_file():
+            return None
+        pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+        py = ROOT / ".venv" / "Scripts" / "python.exe"
+        exe = str(pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable)))
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            proc = subprocess.Popen(
+                [exe, str(script)],
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            self._answer_view_proc = proc
+            logger.info("[AnswerView] Launched answer_view_win.py (pid=%s)", proc.pid)
+            return proc
+        except Exception as exc:
+            logger.warning("[AnswerView] Could not launch answer_view_win.py: %s", exc)
+            return None
+
     def _finish_turn_bus(
         self,
         *,
@@ -7305,7 +7693,12 @@ class GideonWindows:
                 is_silent = bool(isinstance(res_o, dict) and res_o.get("ok") and res_o.get("silent"))
                 if not (isinstance(res_o, dict) and res_o.get("ok")):
                     ctx["outcome"] = "error"
-                reply = "" if is_silent else _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
+                if is_silent:
+                    reply = ""
+                elif isinstance(res_o, dict) and res_o.get("status") in {"modified_since_selected", "list_expired", "missing_reference", "out_of_range"} and res_o.get("error"):
+                    reply = str(res_o["error"])
+                else:
+                    reply = _safe_spoken_error((res_o or {}).get("error"), default="Couldn't open that.")
                 ctx["execution_status"] = _truncate_text(
                     f"open_local_file({open_match['action']}): ok={bool(isinstance(res_o, dict) and res_o.get('ok'))}",
                     200,
@@ -7316,6 +7709,72 @@ class GideonWindows:
                 self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
                 res = {"handled_by": "reflex", "intent": "open_local_file", "result": res_o, "reply": reply}
                 return res
+
+            # 1d2. Classic-mode fast-lane read_local_document (ordinal/active list or explicit doc)
+            read_doc_match = _parse_fast_read_local_document(raw)
+            if read_doc_match is not None:
+                ctx["handled_by"] = "reflex"
+                ctx["intent"] = "read_local_document"
+                ctx["requested_backend"] = "local_files"
+                ctx["actual_backend"] = "local_files"
+                self.bus.active_engine = "reflex"
+                res_rd = await self._execute_live_tool("read_local_document", {**read_doc_match, "_utterance": raw})
+                if not (isinstance(res_rd, dict) and res_rd.get("ok")):
+                    ctx["outcome"] = "error"
+                reply = str((res_rd or {}).get("speech_summary") or (res_rd or {}).get("error") or "I couldn't read that document.")
+                ctx["execution_status"] = _truncate_text(
+                    f"read_local_document: ok={bool(isinstance(res_rd, dict) and res_rd.get('ok'))} status={res_rd.get('status', '') if isinstance(res_rd, dict) else ''}",
+                    200,
+                )
+                self._say(reply)
+                self._arm_hot_mic()
+                self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
+                return {"handled_by": "reflex", "intent": "read_local_document", "result": res_rd, "reply": reply}
+
+            # 1d3. Classic-mode fast-lane explicit date-filtered Downloads queries
+            search_match = _parse_fast_search_local_files(raw)
+            if search_match is not None:
+                ctx["handled_by"] = "reflex"
+                ctx["intent"] = "search_files"
+                ctx["requested_backend"] = "local_files"
+                ctx["actual_backend"] = "local_files"
+                self.bus.active_engine = "reflex"
+                sf_res = await self._execute_live_tool("search_files", search_match)
+                if isinstance(sf_res, dict) and sf_res.get("speech_summary"):
+                    reply = str(sf_res["speech_summary"])
+                elif isinstance(sf_res, dict) and sf_res.get("spoken_summary"):
+                    reply = str(sf_res["spoken_summary"])
+                else:
+                    reply = "I didn't find any matching local files."
+                ctx["execution_status"] = _truncate_text(
+                    f"search_files count={sf_res.get('count', 0) if isinstance(sf_res, dict) else 0}",
+                    200,
+                )
+                self._say(reply)
+                self._arm_hot_mic()
+                self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
+                return {"handled_by": "reflex", "intent": "search_files", "result": sf_res, "reply": reply}
+
+            # 1d4. Classic-mode fast-lane multi-ordinal phone transfer against active displayed list
+            phone_tx_fast = _parse_send_file_to_phone(raw)
+            if phone_tx_fast is not None and _has_active_displayed_file_list() and local_files_win.is_multi_ordinal_query(phone_tx_fast["query"]):
+                ctx["handled_by"] = "reflex"
+                ctx["intent"] = "phone_transfer"
+                ctx["requested_backend"] = "phone_transfer"
+                ctx["actual_backend"] = "phone_transfer"
+                self.bus.active_engine = "reflex"
+                res_tx = await self._execute_live_tool("send_file_to_phone", {**phone_tx_fast, "_utterance": raw})
+                if not (isinstance(res_tx, dict) and res_tx.get("ok")):
+                    ctx["outcome"] = "error"
+                reply = _format_phone_transfer_reply(res_tx if isinstance(res_tx, dict) else {})
+                ctx["execution_status"] = _truncate_text(
+                    f"send_file_to_phone status={res_tx.get('status') if isinstance(res_tx, dict) else ''}",
+                    200,
+                )
+                self._say(reply)
+                self._disarm_hot_mic()
+                self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
+                return {"handled_by": "reflex", "intent": "phone_transfer", "result": res_tx, "reply": reply}
 
             # 2. If Antigravity is currently warm in hot-mic follow-up, stay on agy unless
             # the user clearly switched to status/music/etc. — check Decision 1!
@@ -7600,13 +8059,16 @@ class GideonWindows:
                         ctx["requested_backend"] = "local_files"
                         ctx["actual_backend"] = "local_files"
                         sf_res = await self._execute_live_tool("search_files", {"query": raw})
-                        files = (sf_res.get("results") or sf_res.get("files") or sf_res.get("candidates") or []) if isinstance(sf_res, dict) else []
-                        if files:
-                            names = [str(f.get("name") or f.get("filename") or "").strip() for f in files[:3] if isinstance(f, dict)]
-                            names = [n for n in names if n]
-                            reply = f"I found {', '.join(names)}." if names else "I found matching local files."
+                        if isinstance(sf_res, dict) and sf_res.get("speech_summary"):
+                            reply = str(sf_res["speech_summary"])
                         else:
-                            reply = "I didn't find a matching local file."
+                            files = (sf_res.get("results") or sf_res.get("files") or sf_res.get("candidates") or []) if isinstance(sf_res, dict) else []
+                            if files:
+                                names = [str(f.get("name") or f.get("filename") or "").strip() for f in files[:3] if isinstance(f, dict)]
+                                names = [n for n in names if n]
+                                reply = f"I found {', '.join(names)}." if names else "I found matching local files."
+                            else:
+                                reply = "I didn't find a matching local file."
                         self._say(reply)
                         self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
                         return {"handled_by": "decision1", "intent": "search_files", "result": sf_res, "reply": reply}
@@ -9054,6 +9516,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                         else 0.0
                     )
                     keep_act = dict(daemon.bus.activity) if daemon.bus.activity else None
+                    keep_op_id = str((keep_act or {}).get("operation_id") or "")
                     hb_state_call = (
                         "transcribing",
                         {
@@ -9061,6 +9524,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                             "engine": "dictation",
                             "activity": keep_act,
                             "elapsed_s": post_elapsed,
+                            "if_current_details": {daemon.bus.detail},
+                            "if_operation_id": keep_op_id or None,
                         },
                     )
             # Publish HUD heartbeat OUTSIDE ptt_state_lock so hotkey callbacks never wait on state I/O.

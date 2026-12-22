@@ -863,6 +863,314 @@ class PhoneTransferManager:
             "device_name": device_name,
         }
 
+    def send_files_to_phone(
+        self,
+        queries_or_paths: str | list[str | Path] | tuple[str | Path, ...],
+        *,
+        device: Optional[str] = None,
+        force: bool = False,
+        screenshot_dirs: Optional[list[Path]] = None,
+        downloads_dir: Optional[Path] = None,
+        on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
+        background: bool = True,
+        allow_fresh_capture: bool = False,
+        ctx: Optional[local_files_win.SessionObjectContext] = None,
+        strict_unchanged: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Send one or multiple files to the paired phone with per-item outcomes.
+
+        Accepts either a natural multi-ordinal expression (e.g. ``"the first two"``,
+        ``"rows 1 and 2"``) resolved strictly against the pinned displayed list, or
+        an explicit sequence of file paths / queries. Never substitutes another file
+        when a reference is missing, modified, or expired, and never auto-retries
+        on ``CONFIRM_DENIED`` or other denial codes.
+        """
+        list_id = ""
+        targets: list[dict[str, Any]] = []
+
+        if isinstance(queries_or_paths, (str, Path)):
+            raw_q = str(queries_or_paths).strip()
+            if not raw_q:
+                msg = "Missing file names or selection to send."
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "sent_count": 0,
+                    "sending_count": 0,
+                    "failed_count": 0,
+                    "total_count": 0,
+                    "items": [],
+                    "error": msg,
+                    "spoken": msg,
+                }
+            if isinstance(queries_or_paths, str) and not _looks_like_explicit_path(raw_q):
+                multi = local_files_win.resolve_file_references_multi(
+                    raw_q,
+                    ctx=ctx,
+                    strict_unchanged=strict_unchanged,
+                    now_ts=now_ts,
+                )
+                multi_status = str(multi.get("status") or "")
+                list_id = str(multi.get("list_id") or "")
+                if multi_status != "not_a_reference":
+                    if not multi.get("ok") and not multi.get("resolved"):
+                        err_msg = str(multi.get("error") or "Could not resolve selected files.")
+                        out_status = multi_status
+                        if multi_status == "modified_since_selected":
+                            out_status = "needs_confirmation"
+                        out_err: dict[str, Any] = {
+                            "ok": False,
+                            "status": out_status,
+                            "sent_count": 0,
+                            "sending_count": 0,
+                            "failed_count": len(multi.get("errors") or []),
+                            "total_count": int(multi.get("requested_count") or 0),
+                            "list_id": list_id,
+                            "items": list(multi.get("items") or []),
+                            "error": err_msg,
+                            "spoken": err_msg,
+                        }
+                        if multi.get("needs_refresh"):
+                            out_err["needs_refresh"] = True
+                        if multi.get("needs_confirmation"):
+                            out_err["needs_confirmation"] = True
+                        return out_err
+                    for item in multi.get("items") or []:
+                        if item.get("ok"):
+                            targets.append(
+                                {
+                                    "index": int(item.get("index") or len(targets) + 1),
+                                    "query": str(item["path"]),
+                                    "kind": "path",
+                                    "filename": str(item.get("filename") or Path(str(item["path"])).name),
+                                    "path": str(item["path"]),
+                                    "pre_failed": None,
+                                }
+                            )
+                        else:
+                            targets.append(
+                                {
+                                    "index": int(item.get("index") or len(targets) + 1),
+                                    "query": str(item.get("path") or ""),
+                                    "kind": "path",
+                                    "filename": str(item.get("filename") or f"row {item.get('index', len(targets) + 1)}"),
+                                    "path": str(item.get("path") or ""),
+                                    "pre_failed": dict(item),
+                                }
+                            )
+                else:
+                    targets.append(
+                        {
+                            "index": 1,
+                            "query": raw_q,
+                            "kind": "auto",
+                            "filename": raw_q,
+                            "path": "",
+                            "pre_failed": None,
+                        }
+                    )
+            else:
+                p = Path(raw_q)
+                targets.append(
+                    {
+                        "index": 1,
+                        "query": raw_q,
+                        "kind": "path",
+                        "filename": p.name or raw_q,
+                        "path": raw_q,
+                        "pre_failed": None,
+                    }
+                )
+        else:
+            seq = list(queries_or_paths)
+            if not seq:
+                msg = "No files were specified to send."
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "sent_count": 0,
+                    "sending_count": 0,
+                    "failed_count": 0,
+                    "total_count": 0,
+                    "items": [],
+                    "error": msg,
+                    "spoken": msg,
+                }
+            for idx, entry in enumerate(seq, start=1):
+                raw_entry = str(entry).strip()
+                is_path = isinstance(entry, Path) or _looks_like_explicit_path(raw_entry)
+                fname = Path(raw_entry).name if is_path else raw_entry
+                targets.append(
+                    {
+                        "index": idx,
+                        "query": raw_entry,
+                        "kind": "path" if is_path else "auto",
+                        "filename": fname or raw_entry,
+                        "path": raw_entry if is_path else "",
+                        "pre_failed": None,
+                    }
+                )
+
+        outcomes: list[dict[str, Any]] = []
+        for target in targets:
+            idx = int(target["index"])
+            pre_fail = target["pre_failed"]
+            if pre_fail is not None:
+                fname = str(pre_fail.get("filename") or target["filename"])
+                fpath = str(pre_fail.get("path") or target["path"])
+                ferr = str(pre_fail.get("error") or "File is unavailable.")
+                fstatus = str(pre_fail.get("status") or "failed")
+                outcomes.append(
+                    {
+                        "index": idx,
+                        "filename": fname,
+                        "path": fpath,
+                        "ok": False,
+                        "status": fstatus,
+                        "error": ferr,
+                        "error_code": "",
+                        "job_id": "",
+                        "transfer_id": "",
+                        "needs_confirmation": bool(pre_fail.get("needs_confirmation")),
+                        "spoken": f"Could not send {fname}: {ferr}",
+                    }
+                )
+                continue
+
+            if target["kind"] == "path" and target["path"]:
+                p_check = Path(target["path"])
+                valid, v_err = validate_transfer_file(p_check)
+                if not valid:
+                    outcomes.append(
+                        {
+                            "index": idx,
+                            "filename": p_check.name or target["filename"],
+                            "path": str(p_check),
+                            "ok": False,
+                            "status": "missing_reference" if not p_check.exists() else "invalid",
+                            "error": v_err,
+                            "error_code": "",
+                            "job_id": "",
+                            "transfer_id": "",
+                            "spoken": f"Could not send {p_check.name or target['filename']}: {v_err}",
+                        }
+                    )
+                    continue
+
+            # Send single file through standard NectarLink path (zero auto-retry on denial)
+            res = self.send_file(
+                target["query"],
+                kind=target["kind"],
+                device=device,
+                force=force,
+                screenshot_dirs=screenshot_dirs,
+                downloads_dir=downloads_dir,
+                on_complete=on_complete,
+                background=background,
+                allow_fresh_capture=allow_fresh_capture,
+            )
+            fname = str(res.get("filename") or target["filename"])
+            fpath = str(res.get("path") or target["path"])
+            item_status = str(res.get("status") or ("sent" if res.get("ok") else "failed"))
+            item_ok = bool(res.get("ok"))
+            item_err = str(res.get("error") or "")
+            item_code = str(res.get("error_code") or "")
+            dev_name = str(res.get("device_name") or "your phone")
+
+            if item_status == "sent":
+                item_spoken = f"Sent {fname} to {dev_name}."
+            elif item_status == "sending":
+                item_spoken = f"Sending {fname} to {dev_name}."
+            elif item_code in _NECTARLINK_DENY_CODES:
+                reason = item_err or "transfer denied"
+                item_spoken = f"{fname} was not sent ({reason})."
+            else:
+                reason = item_err or item_status
+                item_spoken = f"Failed to send {fname} ({reason})."
+
+            outcomes.append(
+                {
+                    "index": idx,
+                    "filename": fname,
+                    "path": fpath,
+                    "ok": item_ok,
+                    "status": item_status,
+                    "error": item_err,
+                    "error_code": item_code,
+                    "job_id": str(res.get("job_id") or ""),
+                    "transfer_id": str(res.get("transfer_id") or ""),
+                    "device_name": dev_name if item_ok else str(res.get("device_name") or ""),
+                    "spoken": item_spoken,
+                }
+            )
+
+        sent_count = sum(1 for it in outcomes if it["status"] == "sent")
+        sending_count = sum(1 for it in outcomes if it["status"] == "sending")
+        failed_count = sum(1 for it in outcomes if not it["ok"])
+        ok_count = sent_count + sending_count
+        any_denied = any(it.get("error_code") in _NECTARLINK_DENY_CODES for it in outcomes)
+        all_needs_confirm = bool(outcomes) and all(it.get("needs_confirmation") for it in outcomes)
+
+        if ok_count > 0 and failed_count > 0:
+            agg_status = "partial"
+            agg_ok = False
+        elif sent_count > 0 and failed_count == 0 and sending_count == 0:
+            agg_status = "sent"
+            agg_ok = True
+        elif sending_count > 0 and failed_count == 0:
+            agg_status = "sending"
+            agg_ok = True
+        elif all_needs_confirm:
+            agg_status = "needs_confirmation"
+            agg_ok = False
+        else:
+            agg_status = "failed"
+            agg_ok = False
+
+        if len(outcomes) == 1:
+            spoken = outcomes[0]["spoken"]
+        elif agg_status == "sent":
+            names = ", ".join(it["filename"] for it in outcomes)
+            spoken = f"Sent {len(outcomes)} files to {outcomes[0].get('device_name') or 'your phone'}: {names}."
+        elif agg_status == "sending":
+            names = ", ".join(it["filename"] for it in outcomes)
+            spoken = f"Sending {len(outcomes)} files to {outcomes[0].get('device_name') or 'your phone'}: {names}."
+        elif agg_status == "partial":
+            parts: list[str] = []
+            for it in outcomes:
+                if it["status"] == "sent":
+                    parts.append(f"sent {it['filename']}")
+                elif it["status"] == "sending":
+                    parts.append(f"started sending {it['filename']}")
+                else:
+                    detail = it["error"] or it["error_code"] or it["status"]
+                    parts.append(f"did not send {it['filename']} ({detail})")
+            spoken = "Partial transfer: " + "; ".join(parts) + "."
+        else:
+            parts = [f"{it['filename']} ({it['error'] or it['error_code'] or it['status']})" for it in outcomes]
+            spoken = "Could not send files: " + "; ".join(parts) + "."
+
+        first_err = next((it["error"] for it in outcomes if it.get("error")), "")
+        result_out: dict[str, Any] = {
+            "ok": agg_ok,
+            "status": agg_status,
+            "sent_count": sent_count,
+            "sending_count": sending_count,
+            "failed_count": failed_count,
+            "total_count": len(outcomes),
+            "list_id": list_id,
+            "items": outcomes,
+            "spoken": spoken,
+        }
+        if any_denied:
+            result_out["approval_denied"] = True
+        if all_needs_confirm:
+            result_out["needs_confirmation"] = True
+        if first_err and not agg_ok:
+            result_out["error"] = first_err
+        return result_out
+
 
 _DEFAULT_MANAGER = PhoneTransferManager()
 
@@ -886,6 +1194,32 @@ def send_file_to_phone(
         on_complete=on_complete,
         background=background,
         allow_fresh_capture=allow_fresh_capture,
+    )
+
+
+def send_files_to_phone(
+    queries_or_paths: str | list[str | Path] | tuple[str | Path, ...],
+    *,
+    device: Optional[str] = None,
+    force: bool = False,
+    on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
+    background: bool = True,
+    allow_fresh_capture: bool = False,
+    ctx: Optional[local_files_win.SessionObjectContext] = None,
+    strict_unchanged: bool = True,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Send one or multiple resolved files to the user's phone via NectarLink."""
+    return _DEFAULT_MANAGER.send_files_to_phone(
+        queries_or_paths,
+        device=device,
+        force=force,
+        on_complete=on_complete,
+        background=background,
+        allow_fresh_capture=allow_fresh_capture,
+        ctx=ctx,
+        strict_unchanged=strict_unchanged,
+        now_ts=now_ts,
     )
 
 

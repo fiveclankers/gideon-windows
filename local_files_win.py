@@ -32,6 +32,7 @@ import ctypes
 from ctypes import wintypes
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
+import importlib
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,7 @@ import threading
 import time
 from typing import Any, Optional
 import unicodedata
+import uuid
 
 import win_tools
 
@@ -61,6 +63,41 @@ PARTIAL_DOWNLOAD_SUFFIXES = frozenset(
 )
 
 _IGNORED_FILENAMES = frozenset({"desktop.ini", "thumbs.db", ".ds_store"})
+
+DEFAULT_DISPLAYED_LIST_TTL_S = 1800.0
+DOWNLOAD_TIMESTAMP_CAVEAT = (
+    "File dates use local filesystem timestamps (ctime/mtime), which can differ "
+    "from browser download history if files were copied, moved, or re-saved."
+)
+_READABLE_TEXT_EXTS = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".csv",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".log",
+        ".py",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".html",
+        ".htm",
+        ".xml",
+        ".ini",
+        ".cfg",
+        ".toml",
+        ".rst",
+        ".tex",
+        ".sql",
+        ".sh",
+        ".ps1",
+        ".bat",
+    }
+)
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 _MEDIA_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp"})
@@ -269,6 +306,7 @@ _STOP_WORDS = frozenset(
         "is",
         "it",
         "pdf",
+        "pdfs",
         "png",
         "jpg",
         "jpeg",
@@ -404,6 +442,55 @@ _ORDINAL_REF_RE = re.compile(
 
 _PREVIOUS_REF_RE = re.compile(
     r"^(?:the\s+)?(?:one\s+before\s+that|previous\s+(?:one|file|item|result)|before\s+that)$",
+    re.IGNORECASE,
+)
+
+_COUNT_WORDS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "couple": 2,
+}
+
+_MULTI_TRAILING_NOISE_RE = re.compile(
+    r"\s+(?:(?:to|on|over\s+to)\s+(?:my\s+)?phone|please|for\s+me|right\s+now|now)$",
+    re.IGNORECASE,
+)
+
+_MULTI_LEADING_VERB_RE = re.compile(
+    r"^(?:please\s+)?(?:send|share|open|show|read|summarize|transfer|get|pick|select)\s+",
+    re.IGNORECASE,
+)
+
+_MULTI_FIRST_LAST_RE = re.compile(
+    r"^(?:the\s+)?(first|top|last|bottom)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|couple)"
+    r"(?:\s+(?:ones?|files?|items?|results?|pdfs?|docs?|documents?|pictures?|images?|photos?|rows?))?$",
+    re.IGNORECASE,
+)
+
+_MULTI_ITEM_TOKEN = (
+    r"(?:the\s+)?(?:rows?|items?|files?|numbers?|#)?\s*"
+    r"(\d+|first|1st|one|second|2nd|two|third|3rd|three|fourth|4th|four|fifth|5th|five|"
+    r"sixth|6th|six|seventh|7th|seven|eighth|8th|eight|ninth|9th|nine|tenth|10th|ten)"
+    r"(?:\s+(?:one|ones|file|item|result|doc|document|pdf|picture|image|photo))?"
+)
+
+_MULTI_RANGE_RE = re.compile(
+    r"^(?:the\s+)?(?:rows?|items?|files?|numbers?|#)?\s*"
+    r"(\d+|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)"
+    r"\s*(?:to|through|thru|[-–—])\s*"
+    r"(?:the\s+)?(?:rows?|items?|files?|numbers?|#)?\s*"
+    r"(\d+|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)"
+    r"(?:\s+(?:ones?|files?|items?|results?|pdfs?|docs?|documents?|pictures?|images?|photos?|rows?))?$",
     re.IGNORECASE,
 )
 
@@ -628,6 +715,10 @@ class SessionObjectContext:
         self.last_pulled_file: Optional[dict[str, Any]] = None
         self.last_file_results: list[dict[str, Any]] = []
         self.last_file_results_meta: Optional[dict[str, Any]] = None
+        self.displayed_file_results: list[dict[str, Any]] = []
+        self.displayed_list_id: str = ""
+        self.displayed_list_meta: Optional[dict[str, Any]] = None
+        self.displayed_expires_at: float = 0.0
         self.last_whatsapp_results: list[dict[str, Any]] = []
         self.last_whatsapp_recipient: Optional[dict[str, Any]] = None
         self.last_whatsapp_send_batch: Optional[dict[str, Any]] = None
@@ -643,6 +734,10 @@ class SessionObjectContext:
             self.last_pulled_file = None
             self.last_file_results = []
             self.last_file_results_meta = None
+            self.displayed_file_results = []
+            self.displayed_list_id = ""
+            self.displayed_list_meta = None
+            self.displayed_expires_at = 0.0
             self.last_whatsapp_results = []
             self.last_whatsapp_recipient = None
             self.last_whatsapp_send_batch = None
@@ -742,6 +837,9 @@ class SessionObjectContext:
         source: str = "local_search",
         query: str = "",
         select_top: bool = False,
+        pin_displayed: bool = True,
+        list_id: str = "",
+        ttl_s: float = DEFAULT_DISPLAYED_LIST_TTL_S,
         ts: Optional[float] = None,
     ) -> list[dict[str, Any]]:
         now_ts = float(ts if ts is not None else time.time())
@@ -750,18 +848,97 @@ class SessionObjectContext:
             for p in paths:
                 ref = self._build_file_ref(p, source=source, ts=now_ts)
                 if ref is not None:
+                    ref["index"] = len(refs) + 1
                     refs.append(ref)
+            seq = self._next_seq()
             self.last_file_results = [dict(r) for r in refs]
             self.last_file_results_meta = {
                 "source": source,
                 "query": query,
                 "ts": now_ts,
-                "seq": self._next_seq(),
+                "seq": seq,
                 "count": len(refs),
             }
+            if pin_displayed:
+                pinned_id = str(list_id or "").strip() or f"list_{seq}_{uuid.uuid4().hex[:6]}"
+                expires_at = now_ts + max(0.0, float(ttl_s))
+                self.displayed_list_id = pinned_id
+                self.displayed_expires_at = expires_at
+                self.displayed_file_results = [dict(r) for r in refs]
+                self.displayed_list_meta = {
+                    "list_id": pinned_id,
+                    "source": source,
+                    "query": query,
+                    "ts": now_ts,
+                    "expires_at": expires_at,
+                    "seq": seq,
+                    "count": len(refs),
+                }
             if refs and (select_top or len(refs) == 1):
                 self.last_selected_file = dict(refs[0])
             return [dict(r) for r in refs]
+
+    def pin_displayed_file_results(
+        self,
+        paths: list[Path | str],
+        *,
+        source: str = "displayed",
+        query: str = "",
+        list_id: str = "",
+        ttl_s: float = DEFAULT_DISPLAYED_LIST_TTL_S,
+        ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Pin an ordered displayed file list with TTL without changing active pronoun selection."""
+        now_ts = float(ts if ts is not None else time.time())
+        with self._lock:
+            refs: list[dict[str, Any]] = []
+            for p in paths:
+                ref = self._build_file_ref(p, source=source, ts=now_ts)
+                if ref is not None:
+                    ref["index"] = len(refs) + 1
+                    refs.append(ref)
+            seq = self._next_seq()
+            pinned_id = str(list_id or "").strip() or f"list_{seq}_{uuid.uuid4().hex[:6]}"
+            expires_at = now_ts + max(0.0, float(ttl_s))
+            self.displayed_list_id = pinned_id
+            self.displayed_expires_at = expires_at
+            self.displayed_file_results = [dict(r) for r in refs]
+            self.displayed_list_meta = {
+                "list_id": pinned_id,
+                "source": source,
+                "query": query,
+                "ts": now_ts,
+                "expires_at": expires_at,
+                "seq": seq,
+                "count": len(refs),
+            }
+            return {
+                "list_id": pinned_id,
+                "expires_at": expires_at,
+                "count": len(refs),
+                "items": [dict(r) for r in refs],
+            }
+
+    def get_displayed_file_results(
+        self,
+        *,
+        now_ts: Optional[float] = None,
+    ) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+        """Return ``(items, is_expired, meta)`` for the pinned displayed list."""
+        now = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            items = [dict(r) for r in self.displayed_file_results]
+            expires_at = float(self.displayed_expires_at or 0.0)
+            expired = bool(items) and expires_at > 0.0 and now > expires_at
+            meta = dict(self.displayed_list_meta) if self.displayed_list_meta else {}
+            if not meta and self.displayed_list_id:
+                meta = {
+                    "list_id": self.displayed_list_id,
+                    "expires_at": expires_at,
+                    "count": len(items),
+                }
+            meta["expired"] = expired
+            return items, expired, meta
 
     def record_whatsapp_results(
         self,
@@ -817,6 +994,9 @@ class SessionObjectContext:
                 "last_sent_file": dict(self.last_sent_file) if self.last_sent_file else None,
                 "last_pulled_file": dict(self.last_pulled_file) if self.last_pulled_file else None,
                 "last_file_results": [dict(r) for r in self.last_file_results],
+                "displayed_file_results": [dict(r) for r in self.displayed_file_results],
+                "displayed_list_id": self.displayed_list_id,
+                "displayed_expires_at": self.displayed_expires_at,
                 "last_whatsapp_results": [dict(r) for r in self.last_whatsapp_results],
                 "last_whatsapp_recipient": dict(self.last_whatsapp_recipient) if self.last_whatsapp_recipient else None,
                 "last_whatsapp_send_batch": dict(self.last_whatsapp_send_batch) if self.last_whatsapp_send_batch else None,
@@ -836,7 +1016,7 @@ def reset_session_context() -> None:
     SESSION_CONTEXT.reset()
 
 
-def _revalidate_ref(ref: dict[str, Any]) -> dict[str, Any]:
+def _revalidate_ref(ref: dict[str, Any], *, strict_unchanged: bool = False) -> dict[str, Any]:
     raw_path = str(ref.get("path") or "")
     p = Path(raw_path)
     ok, err = validate_local_file(p)
@@ -854,6 +1034,24 @@ def _revalidate_ref(ref: dict[str, Any]) -> dict[str, Any]:
     orig_mtime = float(ref.get("mtime") or cur_mtime)
     orig_size = int(ref.get("size") or cur_size)
     modified = (abs(cur_mtime - orig_mtime) > 1e-3) or (cur_size != orig_size)
+    if strict_unchanged and modified:
+        return {
+            "ok": False,
+            "status": "modified_since_selected",
+            "path": str(p),
+            "filename": p.name,
+            "name": p.name,
+            "orig_size": orig_size,
+            "current_size": cur_size,
+            "orig_mtime": orig_mtime,
+            "current_mtime": cur_mtime,
+            "modified_since_selected": True,
+            "needs_confirmation": True,
+            "error": (
+                f"'{p.name}' was modified or replaced since the list was shown. "
+                "Please confirm before opening, reading, or sending it, or ask me to refresh the list."
+            ),
+        }
     return {
         "ok": True,
         "status": "resolved",
@@ -871,6 +1069,285 @@ def _revalidate_ref(ref: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _strip_multi_ref_framing(text: str) -> str:
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return ""
+    s = _MULTI_LEADING_VERB_RE.sub("", s).strip()
+    for _ in range(3):
+        updated = _MULTI_TRAILING_NOISE_RE.sub("", s).strip(" ,.;:!?")
+        if updated == s:
+            break
+        s = updated
+    return s
+
+
+def _parse_1based_token(token: str) -> Optional[int]:
+    t = str(token or "").strip().lower()
+    if not t:
+        return None
+    if t.isdigit():
+        val = int(t)
+        return val if val >= 1 else None
+    if t in _ORDINAL_MAP:
+        return _ORDINAL_MAP[t] + 1
+    if t in _COUNT_WORDS:
+        return _COUNT_WORDS[t]
+    return None
+
+
+def parse_multi_ordinal_indices(text: str, count: int) -> Optional[list[int]]:
+    """Parse natural single/multi-item ordinal references into 0-based indices.
+
+    Supports ``"the first two"``, ``"first 2"``, ``"top two"``, ``"the last two"``,
+    ``"1 to 3"``, ``"2 through 4"``, ``"rows 1 and 2"``, ``"the first and second"``,
+    ``"1 and 3"``, ``"2, 3, and 4"``, and single ordinals like ``"the second one"``.
+    Returns ``None`` if *text* is not an ordinal expression.
+    """
+    cleaned = _strip_multi_ref_framing(text)
+    if not cleaned:
+        return None
+
+    # 1. "the first two" / "first 2" / "top three" / "the last two"
+    fl_m = _MULTI_FIRST_LAST_RE.match(cleaned)
+    if fl_m:
+        direction = fl_m.group(1).lower()
+        n = _parse_1based_token(fl_m.group(2))
+        if n is None or n <= 0:
+            return None
+        if direction in {"first", "top"}:
+            return list(range(n))
+        # "last N" / "bottom N"
+        if count <= 0:
+            return []
+        if n > count:
+            # Keep out-of-range explicit so caller reports it honestly
+            return list(range(count)) + [count + i for i in range(n - count)]
+        return list(range(count - n, count))
+
+    # 2. Range: "1 to 3", "2 through 4", "rows 1-3", "first through third"
+    rng_m = _MULTI_RANGE_RE.match(cleaned)
+    if rng_m:
+        start_1 = _parse_1based_token(rng_m.group(1))
+        end_1 = _parse_1based_token(rng_m.group(2))
+        if start_1 is None or end_1 is None:
+            return None
+        step = 1 if end_1 >= start_1 else -1
+        return [i - 1 for i in range(start_1, end_1 + step, step)]
+
+    # 3. Single ordinal ("the second one", "last one")
+    ord_m = _ORDINAL_REF_RE.match(cleaned)
+    if ord_m:
+        tok = ord_m.group(1).lower()
+        if tok == "last":
+            return [count - 1] if count > 0 else [0]
+        idx = _ORDINAL_MAP.get(tok)
+        if idx is not None:
+            return [idx]
+
+    # 4. Explicit conjunction / comma list: "rows 1 and 2", "the first and second", "2, 3, and 4"
+    if re.search(r"(?:,|\band\b|&)", cleaned, re.IGNORECASE):
+        normalized = re.sub(r"\s*&\s*", ", ", cleaned)
+        normalized = re.sub(r"\s*,?\s*\band\b\s+", ", ", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(r"\s+(?:ones?|files?|items?|results?|pdfs?|docs?|documents?|pictures?|images?|photos?|rows?)$", "", normalized, flags=re.IGNORECASE).strip()
+        parts = [p.strip() for p in normalized.split(",") if p.strip()]
+        if len(parts) >= 2:
+            out: list[int] = []
+            seen: set[int] = set()
+            for part in parts:
+                pm = re.match(
+                    r"^(?:the\s+)?(?:rows?|items?|files?|numbers?|#)?\s*"
+                    r"(\d+|first|1st|one|second|2nd|two|third|3rd|three|fourth|4th|four|fifth|5th|five|"
+                    r"sixth|6th|six|seventh|7th|seven|eighth|8th|eight|ninth|9th|nine|tenth|10th|ten|last)"
+                    r"(?:\s+(?:one|ones|file|item|result|doc|document|pdf|picture|image|photo))?$",
+                    part,
+                    re.IGNORECASE,
+                )
+                if not pm:
+                    return None
+                raw_tok = pm.group(1).lower()
+                if raw_tok == "last":
+                    idx = (count - 1) if count > 0 else 0
+                else:
+                    num = _parse_1based_token(raw_tok)
+                    if num is None:
+                        return None
+                    idx = num - 1
+                if idx not in seen:
+                    seen.add(idx)
+                    out.append(idx)
+            if out:
+                return out
+
+    return None
+
+
+def is_multi_ordinal_query(query: str) -> bool:
+    return parse_multi_ordinal_indices(query, 10) is not None
+
+
+def _get_active_list_for_ordinals(
+    context: SessionObjectContext,
+    *,
+    now_ts: Optional[float] = None,
+) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+    items, expired, meta = context.get_displayed_file_results(now_ts=now_ts)
+    if items:
+        return items, expired, meta
+    fallback = context.get_file_results()
+    return fallback, False, {"list_id": "", "expired": False, "count": len(fallback)}
+
+
+def revalidate_displayed_reference(
+    index_0based: int,
+    *,
+    ctx: Optional[SessionObjectContext] = None,
+    strict_unchanged: bool = True,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Revalidate a single 0-based index against the pinned displayed file list."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    displayed, expired, meta = _get_active_list_for_ordinals(context, now_ts=now_ts)
+    list_id = str(meta.get("list_id") or "")
+    if not displayed:
+        return {
+            "ok": False,
+            "status": "not_found",
+            "index": index_0based + 1,
+            "list_id": list_id,
+            "error": "I don't have a displayed file list to pick from.",
+        }
+    if expired:
+        return {
+            "ok": False,
+            "status": "list_expired",
+            "index": index_0based + 1,
+            "list_id": list_id,
+            "needs_refresh": True,
+            "error": "That file list has expired. Should I refresh it before picking a file?",
+        }
+    if index_0based < 0 or index_0based >= len(displayed):
+        return {
+            "ok": False,
+            "status": "out_of_range",
+            "index": index_0based + 1,
+            "list_id": list_id,
+            "error": f"There are only {len(displayed)} files in the displayed list.",
+        }
+    reval = _revalidate_ref(displayed[index_0based], strict_unchanged=strict_unchanged)
+    reval["index"] = index_0based + 1
+    reval["list_id"] = list_id
+    return reval
+
+
+def resolve_file_references_multi(
+    query: str,
+    *,
+    ctx: Optional[SessionObjectContext] = None,
+    strict_unchanged: bool = True,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Resolve natural multi-ordinal expressions against the pinned displayed list."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    q = " ".join(str(query or "").split()).strip()
+    displayed, expired, meta = _get_active_list_for_ordinals(context, now_ts=now_ts)
+    list_id = str(meta.get("list_id") or "")
+
+    indices = parse_multi_ordinal_indices(q, len(displayed))
+    if indices is None:
+        return {
+            "ok": False,
+            "status": "not_a_reference",
+            "query": q,
+            "list_id": list_id,
+            "count": 0,
+            "requested_count": 0,
+            "items": [],
+            "resolved": [],
+            "errors": [],
+            "error": f"'{q}' is not an ordinal file reference.",
+        }
+
+    if not displayed:
+        return {
+            "ok": False,
+            "status": "not_found",
+            "query": q,
+            "list_id": list_id,
+            "count": 0,
+            "requested_count": len(indices),
+            "items": [],
+            "resolved": [],
+            "errors": [],
+            "error": "I don't have a displayed file list to pick from.",
+        }
+
+    if expired:
+        return {
+            "ok": False,
+            "status": "list_expired",
+            "query": q,
+            "list_id": list_id,
+            "needs_refresh": True,
+            "count": 0,
+            "requested_count": len(indices),
+            "items": [],
+            "resolved": [],
+            "errors": [],
+            "error": "That file list has expired. Should I refresh it before picking those files?",
+        }
+
+    items: list[dict[str, Any]] = []
+    for idx in indices:
+        if idx < 0 or idx >= len(displayed):
+            items.append(
+                {
+                    "ok": False,
+                    "status": "out_of_range",
+                    "index": idx + 1,
+                    "list_id": list_id,
+                    "error": f"Row {idx + 1} is out of range (only {len(displayed)} files displayed).",
+                }
+            )
+            continue
+        reval = _revalidate_ref(displayed[idx], strict_unchanged=strict_unchanged)
+        reval["index"] = idx + 1
+        reval["list_id"] = list_id
+        if reval.get("ok"):
+            reval["resolution"] = "ordinal_reference"
+        items.append(reval)
+
+    resolved = [it for it in items if it.get("ok")]
+    errors = [it for it in items if not it.get("ok")]
+    ok = bool(items) and not errors
+    if ok:
+        status = "resolved"
+        err_msg = ""
+    elif resolved and errors:
+        status = "partial_errors"
+        err_msg = "; ".join(str(e.get("error") or "Error") for e in errors)
+    else:
+        statuses = {str(e.get("status") or "error") for e in errors}
+        status = next(iter(statuses)) if len(statuses) == 1 else "error"
+        err_msg = "; ".join(str(e.get("error") or "Error") for e in errors)
+
+    out: dict[str, Any] = {
+        "ok": ok,
+        "status": status,
+        "query": q,
+        "list_id": list_id,
+        "count": len(resolved),
+        "requested_count": len(items),
+        "items": items,
+        "resolved": resolved,
+        "errors": errors,
+        "error": err_msg,
+    }
+    if any(e.get("needs_confirmation") for e in errors):
+        out["needs_confirmation"] = True
+    return out
+
+
 def is_session_reference_query(query: str) -> bool:
     q = " ".join(str(query or "").split()).strip()
     if not q:
@@ -883,31 +1360,45 @@ def resolve_file_reference(
     *,
     ctx: Optional[SessionObjectContext] = None,
     allowed_exts: Optional[frozenset[str]] = None,
+    strict_unchanged: bool = False,
+    now_ts: Optional[float] = None,
 ) -> dict[str, Any]:
     """Resolve pronoun/ordinal references (``"it"``, ``"that"``, ``"second one"``) safely."""
     context = ctx if ctx is not None else SESSION_CONTEXT
     q = " ".join(str(query or "").split()).strip()
 
-    # 1. Explicit ordinal against last_file_results ("the second one", "first", "last one")
+    # 1. Explicit ordinal against pinned displayed_file_results ("the second one", "first", "last one")
     ord_m = _ORDINAL_REF_RE.match(q)
     if ord_m:
-        results = context.get_file_results()
+        results, expired, meta = _get_active_list_for_ordinals(context, now_ts=now_ts)
+        list_id = str(meta.get("list_id") or "")
         if not results:
             return {
                 "ok": False,
                 "status": "not_found",
                 "error": "I don't have a recent file list to pick from.",
             }
+        if expired:
+            return {
+                "ok": False,
+                "status": "list_expired",
+                "list_id": list_id,
+                "needs_refresh": True,
+                "error": "That file list has expired. Should I refresh it before picking a file?",
+            }
         token = ord_m.group(1).lower()
-        idx = -1 if token == "last" else _ORDINAL_MAP.get(token, -1)
-        if token != "last" and (idx < 0 or idx >= len(results)):
+        idx = (len(results) - 1) if token == "last" else _ORDINAL_MAP.get(token, -1)
+        if idx < 0 or idx >= len(results):
             return {
                 "ok": False,
                 "status": "not_found",
+                "list_id": list_id,
                 "error": f"There are only {len(results)} files in the recent results.",
             }
         chosen = results[idx]
-        reval = _revalidate_ref(chosen)
+        reval = _revalidate_ref(chosen, strict_unchanged=strict_unchanged)
+        reval["index"] = idx + 1
+        reval["list_id"] = list_id
         if reval.get("ok"):
             context.record_selected_file(reval["path"], source="ordinal_reference")
             reval["resolution"] = "ordinal_reference"
@@ -915,7 +1406,15 @@ def resolve_file_reference(
 
     # 2. "the one before that" / "previous one"
     if _PREVIOUS_REF_RE.match(q):
-        results = context.get_file_results()
+        results, expired, meta = _get_active_list_for_ordinals(context, now_ts=now_ts)
+        if expired:
+            return {
+                "ok": False,
+                "status": "list_expired",
+                "list_id": str(meta.get("list_id") or ""),
+                "needs_refresh": True,
+                "error": "That file list has expired. Should I refresh it before picking a file?",
+            }
         if len(results) < 2:
             return {
                 "ok": False,
@@ -929,7 +1428,7 @@ def resolve_file_reference(
             if _norm_path_key(item["path"]) == cur_key and idx + 1 < len(results):
                 target_ref = results[idx + 1]
                 break
-        reval = _revalidate_ref(target_ref)
+        reval = _revalidate_ref(target_ref, strict_unchanged=strict_unchanged)
         if reval.get("ok"):
             context.record_selected_file(reval["path"], source="previous_reference")
             reval["resolution"] = "previous_reference"
@@ -971,7 +1470,7 @@ def resolve_file_reference(
                     "error": f"No recent matching file found for '{q}'.",
                 }
 
-        reval = _revalidate_ref(chosen)
+        reval = _revalidate_ref(chosen, strict_unchanged=strict_unchanged)
         if reval.get("ok"):
             reval["resolution"] = "session_reference"
         return reval
@@ -1120,9 +1619,9 @@ class _FileRepresentation:
 
 def _extract_exts_from_text(text: str) -> Optional[frozenset[str]]:
     low = _fold_unicode(text)
-    if re.search(r"\bpdf\b", low) or low.endswith(".pdf"):
+    if re.search(r"\bpdfs?\b", low) or low.endswith(".pdf"):
         return frozenset({".pdf"})
-    if re.search(r"\bpng\b", low) or low.endswith(".png"):
+    if re.search(r"\bpngs?\b", low) or low.endswith(".png"):
         return frozenset({".png"})
     if re.search(r"\b(?:jpg|jpeg)\b", low) or low.endswith((".jpg", ".jpeg")):
         return frozenset({".jpg", ".jpeg"})
@@ -1174,6 +1673,34 @@ def _extract_folder_from_text(text: str) -> Optional[str]:
     return None
 
 
+def _parse_date_filter(value: Optional[date | str]) -> Optional[date]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    s = _fold_unicode(str(value).strip())
+    if not s:
+        return None
+    today = datetime.now().date()
+    if s in {"today", "today's", "todays"}:
+        return today
+    if s in {"yesterday", "yesterday's", "yesterdays"}:
+        return today - timedelta(days=1)
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return _extract_date_from_text(s)
+
+
+def _local_day_bounds(target_date: date) -> tuple[float, float]:
+    """Return inclusive local midnight-to-end-of-day POSIX timestamp bounds."""
+    start_dt = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, 0)
+    end_dt = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59, 999999)
+    return start_dt.timestamp(), end_dt.timestamp()
+
+
 def _extract_date_from_text(text: str) -> Optional[date]:
     low = _fold_unicode(text)
     today = datetime.now().date()
@@ -1181,6 +1708,12 @@ def _extract_date_from_text(text: str) -> Optional[date]:
         return today
     if re.search(r"\byesterday'?s?\b", low):
         return today - timedelta(days=1)
+    iso_m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", low)
+    if iso_m:
+        try:
+            return date.fromisoformat(iso_m.group(1))
+        except ValueError:
+            pass
     return None
 
 
@@ -1189,7 +1722,7 @@ def _parse_query_constraints(
     *,
     folder: str = "",
     allowed_exts: Optional[frozenset[str]] = None,
-    date_filter: Optional[date] = None,
+    date_filter: Optional[date | str] = None,
 ) -> dict[str, Any]:
     raw = str(query or "").strip().strip('"').strip("'")
     explicit_folder = resolve_known_folder(folder) if folder else None
@@ -1198,7 +1731,7 @@ def _parse_query_constraints(
         folder_key = _extract_folder_from_text(raw) or ""
 
     exts = allowed_exts if allowed_exts is not None else _extract_exts_from_text(raw)
-    target_date = date_filter if date_filter is not None else _extract_date_from_text(raw)
+    target_date = _parse_date_filter(date_filter) if date_filter is not None else _extract_date_from_text(raw)
     wants_latest = bool(_LATEST_MODIFIER_RE.search(raw))
     wants_older = bool(_OLDER_MODIFIER_RE.search(raw))
     all_today = bool(_ALL_TODAY_RE.search(raw))
@@ -1387,8 +1920,9 @@ def _scan_directory(
                         continue
                     meta = _file_record_dict(p, in_downloads=in_downloads)
                     if date_filter is not None:
-                        local_day = datetime.fromtimestamp(meta["recency_ts"]).date()
-                        if local_day != date_filter:
+                        start_ts, end_ts = _local_day_bounds(date_filter)
+                        rec_ts = float(meta["recency_ts"])
+                        if rec_ts < start_ts or rec_ts > end_ts:
                             continue
                     out.append(meta)
                 except OSError:
@@ -1450,22 +1984,33 @@ def _default_scoped_dirs(
 def list_recent_files(
     folder: str = "downloads",
     *,
-    limit: int = 3,
+    limit: Optional[int] = None,
     all_today: bool = False,
+    date_filter: Optional[date | str] = None,
+    full_day: bool = False,
     query: str = "",
     allowed_exts: Optional[frozenset[str]] = None,
     downloads_dir: Optional[Path] = None,
     desktop_dir: Optional[Path] = None,
     documents_dir: Optional[Path] = None,
     pictures_dir: Optional[Path] = None,
+    pin_displayed: bool = True,
+    ttl_s: float = DEFAULT_DISPLAYED_LIST_TTL_S,
+    now_ts: Optional[float] = None,
     ctx: Optional[SessionObjectContext] = None,
 ) -> dict[str, Any]:
-    """List recent completed files in a known folder (defaults to top 3 newest)."""
+    """List recent completed files in a known folder (defaults to top 3 when undated)."""
     context = ctx if ctx is not None else SESSION_CONTEXT
-    parsed = _parse_query_constraints(query, folder=folder, allowed_exts=allowed_exts)
+    parsed = _parse_query_constraints(
+        query,
+        folder=folder,
+        allowed_exts=allowed_exts,
+        date_filter=date_filter,
+    )
     effective_folder = parsed["folder"] or "downloads"
     effective_all_today = bool(all_today or parsed["all_today"])
     effective_date = datetime.now().date() if effective_all_today else parsed["date_filter"]
+    effective_full_day = bool(full_day or effective_all_today or (effective_date is not None))
     effective_exts = parsed["allowed_exts"]
 
     dl = Path(downloads_dir) if downloads_dir is not None else get_known_folder("downloads")
@@ -1493,22 +2038,40 @@ def list_recent_files(
     )
 
     total_matching = len(items)
-    if not effective_all_today:
+    if limit is not None:
         cap = max(1, int(limit))
         items = items[:cap]
+    elif not effective_full_day:
+        items = items[:3]
 
-    context.record_file_results(
+    refs = context.record_file_results(
         [Path(m["path"]) for m in items],
         source=f"recent_{effective_folder}",
         query=query or f"recent {effective_folder}",
         select_top=(len(items) == 1),
+        pin_displayed=pin_displayed,
+        ttl_s=ttl_s,
+        ts=now_ts,
     )
+    list_id = context.displayed_list_id if pin_displayed else ""
+    expires_at = context.displayed_expires_at if pin_displayed else 0.0
+    for idx, meta in enumerate(items):
+        meta["index"] = idx + 1
 
     names = [m["filename"] for m in items]
+    today = datetime.now().date()
+    day_phrase = ""
+    if effective_date == today:
+        day_phrase = " from today"
+    elif effective_date == today - timedelta(days=1):
+        day_phrase = " from yesterday"
+    elif effective_date is not None:
+        day_phrase = f" from {effective_date.isoformat()}"
+
     if not items:
-        summary = f"No matching files found in {effective_folder.title()}."
-    elif effective_all_today:
-        summary = f"Found {len(items)} files in {effective_folder.title()} from today."
+        summary = f"No matching files found in {effective_folder.title()}{day_phrase}."
+    elif effective_date is not None:
+        summary = f"Found {len(items)} file{'s' if len(items) != 1 else ''} in {effective_folder.title()}{day_phrase}."
     else:
         summary = f"Recent in {effective_folder.title()}: " + ", ".join(names) + "."
 
@@ -1519,8 +2082,14 @@ def list_recent_files(
         "count": len(items),
         "total_matching": total_matching,
         "all_today": effective_all_today,
+        "full_day": effective_full_day,
+        "date_filter": effective_date.isoformat() if effective_date is not None else None,
+        "timestamp_caveat": DOWNLOAD_TIMESTAMP_CAVEAT,
+        "list_id": list_id,
+        "expires_at": expires_at,
         "files": items,
         "spoken_summary": summary,
+        "_pinned_refs": len(refs),
     }
 
 
@@ -1528,15 +2097,19 @@ def find_local_files(
     query: str = "",
     *,
     folder: str = "",
-    limit: int = 5,
+    limit: Optional[int] = None,
     allowed_exts: Optional[frozenset[str]] = None,
-    date_filter: Optional[date] = None,
+    date_filter: Optional[date | str] = None,
+    full_day: bool = False,
     use_everything: bool = True,
     downloads_dir: Optional[Path] = None,
     desktop_dir: Optional[Path] = None,
     documents_dir: Optional[Path] = None,
     pictures_dir: Optional[Path] = None,
     screenshot_dirs: Optional[list[Path]] = None,
+    pin_displayed: bool = True,
+    ttl_s: float = DEFAULT_DISPLAYED_LIST_TTL_S,
+    now_ts: Optional[float] = None,
     ctx: Optional[SessionObjectContext] = None,
 ) -> dict[str, Any]:
     """Search local files across scoped folders + Everything with strict constraints."""
@@ -1551,19 +2124,30 @@ def find_local_files(
         allowed_exts=allowed_exts,
         date_filter=date_filter,
     )
+    effective_full_day = bool(full_day or parsed["all_today"] or (parsed["date_filter"] is not None))
 
-    # Pure recency listing shortcut when no subject tokens exist and user asked for today/recent list
-    if not parsed["core_tokens"] and (parsed["all_today"] or not parsed["wants_latest"]):
+    # Pure recency / calendar-day listing shortcut when no subject tokens exist
+    if not parsed["core_tokens"] and (
+        parsed["all_today"]
+        or effective_full_day
+        or parsed["date_filter"] is not None
+        or not parsed["wants_latest"]
+    ):
         recent = list_recent_files(
             folder=parsed["folder"] or "downloads",
             limit=limit,
             all_today=parsed["all_today"],
+            date_filter=parsed["date_filter"],
+            full_day=effective_full_day,
             query=q_raw,
             allowed_exts=parsed["allowed_exts"],
             downloads_dir=downloads_dir,
             desktop_dir=desktop_dir,
             documents_dir=documents_dir,
             pictures_dir=pictures_dir,
+            pin_displayed=pin_displayed,
+            ttl_s=ttl_s,
+            now_ts=now_ts,
             ctx=context,
         )
         return {
@@ -1601,8 +2185,9 @@ def find_local_files(
         ev_queries = [" ".join(parsed["core_tokens"])]
         if q_raw and q_raw != ev_queries[0]:
             ev_queries.insert(0, q_raw)
+        ev_limit = max(15, int(limit) * 4) if limit is not None else 50
         for ev_q in ev_queries[:2]:
-            ev_res = win_tools.everything_search(ev_q, limit=max(15, int(limit) * 4), sort="date_modified_desc")
+            ev_res = win_tools.everything_search(ev_q, limit=ev_limit, sort="date_modified_desc")
             if not ev_res.get("ok"):
                 ev_error = str(ev_res.get("error") or "")
                 continue
@@ -1621,7 +2206,9 @@ def find_local_files(
                 in_dl = _is_in_dir(p, dl_dir)
                 meta = _file_record_dict(p, in_downloads=in_dl)
                 if parsed["date_filter"] is not None:
-                    if datetime.fromtimestamp(meta["recency_ts"]).date() != parsed["date_filter"]:
+                    start_ts, end_ts = _local_day_bounds(parsed["date_filter"])
+                    rec_ts = float(meta["recency_ts"])
+                    if rec_ts < start_ts or rec_ts > end_ts:
                         continue
                 k = _norm_path_key(p)
                 if k not in candidates_meta:
@@ -1641,8 +2228,13 @@ def find_local_files(
         scored.append((tier, match_score, rec_sort, meta))
 
     scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
-    cap = max(1, int(limit))
-    top_items = [row[3] for row in scored[:cap]]
+    if limit is not None:
+        cap = max(1, int(limit))
+        top_items = [row[3] for row in scored[:cap]]
+    elif effective_full_day:
+        top_items = [row[3] for row in scored]
+    else:
+        top_items = [row[3] for row in scored[:5]]
 
     if not top_items:
         err = f"No matching local file found for '{q_raw}'."
@@ -1664,6 +2256,9 @@ def find_local_files(
             "selected": None,
             "candidates": recent_fallback,
             "recent_fallback": recent_fallback,
+            "date_filter": parsed["date_filter"].isoformat() if parsed["date_filter"] is not None else None,
+            "full_day": effective_full_day,
+            **({"timestamp_caveat": DOWNLOAD_TIMESTAMP_CAVEAT} if (parsed["folder"] == "downloads" or parsed["date_filter"] is not None) else {}),
             "error": err,
         }
 
@@ -1672,7 +2267,12 @@ def find_local_files(
         source="local_search",
         query=q_raw,
         select_top=True,
+        pin_displayed=pin_displayed,
+        ttl_s=ttl_s,
+        ts=now_ts,
     )
+    for idx, meta in enumerate(top_items):
+        meta["index"] = idx + 1
 
     return {
         "ok": True,
@@ -1682,6 +2282,11 @@ def find_local_files(
         "total_matching": len(scored),
         "results": top_items,
         "best": top_items[0],
+        "date_filter": parsed["date_filter"].isoformat() if parsed["date_filter"] is not None else None,
+        "full_day": effective_full_day,
+        "list_id": context.displayed_list_id if pin_displayed else "",
+        "expires_at": context.displayed_expires_at if pin_displayed else 0.0,
+        **({"timestamp_caveat": DOWNLOAD_TIMESTAMP_CAVEAT} if (parsed["folder"] == "downloads" or parsed["date_filter"] is not None) else {}),
         "spoken_summary": f"Found {top_items[0]['filename']}." if len(top_items) == 1 else f"Found {len(top_items)} matching files, newest is {top_items[0]['filename']}.",
     }
 
@@ -1950,4 +2555,320 @@ def open_local_file(
         "path": str(target_path),
         "filename": target_path.name,
         "silent": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Formatting, Honest Document Reading, and Unified Answer Payload Builder
+# ---------------------------------------------------------------------------
+
+def format_file_size(size_bytes: int | float) -> str:
+    """Format byte counts into concise human-readable strings (e.g. ``840 KB``, ``2.4 MB``)."""
+    n = max(0, int(size_bytes or 0))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        kb = max(1, int(round(n / 1024.0)))
+        if kb >= 1024:
+            return f"{n / (1024.0 * 1024.0):.1f} MB"
+        return f"{kb} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024.0 * 1024.0):.1f} MB"
+    return f"{n / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+
+
+def _extract_pdf_text_optional(path: Path, *, max_pages: int = 5, max_chars: int = 4000) -> tuple[Optional[str], str, int, int]:
+    """Try optional PDF extractors (``pypdf``, ``fitz``); return ``(text, reader, pages_read, total_pages)``."""
+    try:
+        pypdf_mod = importlib.import_module("pypdf")
+    except ImportError:
+        pypdf_mod = None
+
+    if pypdf_mod is not None:
+        try:
+            reader = pypdf_mod.PdfReader(str(path))
+            total_pages = len(reader.pages)
+            limit_pages = min(total_pages, max(1, int(max_pages)))
+            chunks: list[str] = []
+            for i in range(limit_pages):
+                chunks.append(str(reader.pages[i].extract_text() or ""))
+                if sum(len(c) for c in chunks) >= max_chars:
+                    break
+            return "\n\n".join(chunks).strip(), "pypdf", limit_pages, total_pages
+        except Exception:
+            return "", "pypdf_error", 0, 0
+
+    try:
+        fitz_mod = importlib.import_module("fitz")
+    except ImportError:
+        fitz_mod = None
+
+    if fitz_mod is not None:
+        try:
+            with fitz_mod.open(str(path)) as doc:
+                total_pages = len(doc)
+                limit_pages = min(total_pages, max(1, int(max_pages)))
+                chunks = []
+                for i in range(limit_pages):
+                    chunks.append(str(doc[i].get_text("text") or ""))
+                    if sum(len(c) for c in chunks) >= max_chars:
+                        break
+            return "\n\n".join(chunks).strip(), "fitz", limit_pages, total_pages
+        except Exception:
+            return "", "fitz_error", 0, 0
+
+    return None, "", 0, 0
+
+
+def read_local_document_text(
+    query: str = "it",
+    *,
+    max_chars: int = 4000,
+    max_pages: int = 5,
+    ctx: Optional[SessionObjectContext] = None,
+    strict_unchanged: bool = True,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Resolve a local file/ordinal and read bounded text honestly without guessing from filenames."""
+    context = ctx if ctx is not None else SESSION_CONTEXT
+    q = " ".join(str(query or "").split()).strip() or "it"
+
+    if is_session_reference_query(q):
+        resolved = resolve_file_reference(
+            q,
+            ctx=context,
+            strict_unchanged=strict_unchanged,
+            now_ts=now_ts,
+        )
+    else:
+        resolved = resolve_local_file(q, ctx=context)
+
+    if not resolved.get("ok"):
+        return dict(resolved)
+
+    path = Path(str(resolved["path"]))
+    ext = path.suffix.lower()
+    size_bytes = int(resolved.get("size_bytes") or path.stat().st_size)
+
+    if ext in _READABLE_TEXT_EXTS:
+        try:
+            with path.open("rb") as fh:
+                raw = fh.read(max(1, int(max_chars)) * 4 + 1)
+            decoded = raw.decode("utf-8", errors="replace")
+            truncated = len(raw) > int(max_chars) * 4 or len(decoded) > int(max_chars)
+            excerpt = decoded[: max(1, int(max_chars))].strip()
+            return {
+                "ok": True,
+                "status": "read",
+                "path": str(path),
+                "filename": path.name,
+                "ext": ext,
+                "size_bytes": size_bytes,
+                "text": excerpt,
+                "excerpt": excerpt,
+                "truncated": truncated,
+                "reader": "utf8_text",
+                **({"index": resolved["index"]} if "index" in resolved else {}),
+                **({"list_id": resolved["list_id"]} if "list_id" in resolved else {}),
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "status": "read_error",
+                "path": str(path),
+                "filename": path.name,
+                "error": f"Could not read '{path.name}': {exc}",
+            }
+
+    if ext == ".pdf":
+        text, reader, pages_read, total_pages = _extract_pdf_text_optional(
+            path,
+            max_pages=max_pages,
+            max_chars=max_chars,
+        )
+        if text is None:
+            return {
+                "ok": False,
+                "status": "unreadable_pdf",
+                "reason": "no_pdf_extractor",
+                "path": str(path),
+                "filename": path.name,
+                "ext": ext,
+                "size_bytes": size_bytes,
+                **({"index": resolved["index"]} if "index" in resolved else {}),
+                **({"list_id": resolved["list_id"]} if "list_id" in resolved else {}),
+                "error": (
+                    f"I found '{path.name}', but I can't read PDF text here because no PDF "
+                    "extractor (pypdf or PyMuPDF) is installed. I won't guess what it talks about from its filename."
+                ),
+            }
+        if not text:
+            return {
+                "ok": False,
+                "status": "unreadable_pdf",
+                "reason": "empty_or_scanned" if reader in {"pypdf", "fitz"} else reader,
+                "path": str(path),
+                "filename": path.name,
+                "ext": ext,
+                "size_bytes": size_bytes,
+                **({"index": resolved["index"]} if "index" in resolved else {}),
+                **({"list_id": resolved["list_id"]} if "list_id" in resolved else {}),
+                "error": (
+                    f"I opened '{path.name}', but no readable text could be extracted "
+                    "(it may be scanned or image-only). I won't guess its contents from its filename."
+                ),
+            }
+        truncated = len(text) > max_chars or (total_pages > pages_read)
+        excerpt = text[:max_chars].strip()
+        return {
+            "ok": True,
+            "status": "read",
+            "path": str(path),
+            "filename": path.name,
+            "ext": ext,
+            "size_bytes": size_bytes,
+            "text": excerpt,
+            "excerpt": excerpt,
+            "pages_read": pages_read,
+            "total_pages": total_pages,
+            "truncated": truncated,
+            "reader": reader,
+            **({"index": resolved["index"]} if "index" in resolved else {}),
+            **({"list_id": resolved["list_id"]} if "list_id" in resolved else {}),
+        }
+
+    return {
+        "ok": False,
+        "status": "unsupported_format",
+        "path": str(path),
+        "filename": path.name,
+        "ext": ext,
+        "size_bytes": size_bytes,
+        "error": f"I can't extract text directly from '{path.name}' ({ext or 'unknown type'}).",
+    }
+
+
+def _count_word(n: int) -> str:
+    words = {
+        0: "zero",
+        1: "one",
+        2: "two",
+        3: "three",
+        4: "four",
+        5: "five",
+        6: "six",
+        7: "seven",
+        8: "eight",
+        9: "nine",
+        10: "ten",
+    }
+    return words.get(n, str(n))
+
+
+def build_file_list_answer_payload(
+    file_result: dict[str, Any],
+    *,
+    question: str = "",
+    title: str = "",
+    group_summary: str = "",
+) -> dict[str, Any]:
+    """Build BOTH the Answer View JSON payload and concise ``speech_summary`` from one result."""
+    raw_items = list(file_result.get("files") or file_result.get("results") or [])
+    items: list[dict[str, Any]] = []
+    for idx, meta in enumerate(raw_items, start=1):
+        fname = str(meta.get("filename") or meta.get("name") or Path(str(meta.get("path") or "")).name)
+        size_b = int(meta.get("size_bytes") or meta.get("size") or 0)
+        items.append(
+            {
+                "index": idx,
+                "name": fname,
+                "size": format_file_size(size_b),
+                "detail": str(meta.get("parent_name") or ""),
+                "path": str(meta.get("path") or ""),
+            }
+        )
+
+    folder = str(file_result.get("folder") or "downloads").strip().lower()
+    folder_label = folder.title() if folder else "Downloads"
+    date_iso = str(file_result.get("date_filter") or "").strip()
+    all_today = bool(file_result.get("all_today"))
+    today = datetime.now().date()
+    yesterday_iso = (today - timedelta(days=1)).isoformat()
+    today_iso = today.isoformat()
+
+    if all_today or date_iso == today_iso:
+        day_phrase = " today"
+        default_title = f"Today's {folder_label.lower()}"
+    elif date_iso == yesterday_iso:
+        day_phrase = " yesterday"
+        default_title = f"Yesterday's {folder_label.lower()}"
+    elif date_iso:
+        day_phrase = f" on {date_iso}"
+        default_title = f"{folder_label} ({date_iso})"
+    else:
+        day_phrase = ""
+        default_title = f"Recent {folder_label.lower()}"
+
+    all_pdfs = bool(items) and all(Path(it["name"]).suffix.lower() == ".pdf" for it in items)
+    q_low = (question or str(file_result.get("query") or "")).lower()
+    pdf_hint = all_pdfs or bool(re.search(r"\bpdfs?\b", q_low))
+    if len(items) == 1:
+        kind_label = "PDF" if pdf_hint else "file"
+    else:
+        kind_label = "PDFs" if pdf_hint else "files"
+
+    count = len(items)
+    note = str(file_result.get("timestamp_caveat") or "")
+    if not note and (folder == "downloads" or date_iso):
+        note = DOWNLOAD_TIMESTAMP_CAVEAT
+
+    if count == 0:
+        if folder == "downloads" and day_phrase:
+            speech = f"You didn't download any {kind_label}{day_phrase}."
+        else:
+            speech = f"I didn't find any matching {kind_label} in {folder_label}{day_phrase}."
+        short_answer = speech
+        prose = speech
+    elif count == 1:
+        first = items[0]
+        if folder == "downloads" and day_phrase:
+            speech = f"You downloaded one {kind_label}{day_phrase}: {first['name']} ({first['size']}). I've put it on screen."
+        else:
+            speech = f"Found one {kind_label}: {first['name']} ({first['size']}). I've put it on screen."
+        short_answer = f"1 {kind_label}: {first['name']} ({first['size']})"
+        prose = f"Showing 1 matching file from {folder_label}{day_phrase}."
+    else:
+        cnt_word = _count_word(count)
+        if folder == "downloads" and day_phrase:
+            head = f"You downloaded {cnt_word} {kind_label}{day_phrase}."
+        else:
+            head = f"Found {cnt_word} {kind_label} in {folder_label}{day_phrase}."
+        gs = " ".join(str(group_summary or "").split()).strip()
+        if gs:
+            if not gs.endswith((".", "!", "?")):
+                gs += "."
+            speech = f"{head} {gs} I've put them on screen."
+        else:
+            speech = f"{head} I've put them on screen."
+        short_answer = f"{count} {kind_label} in {folder_label}{day_phrase}"
+        prose = gs if gs else f"Showing {count} ordered matches from {folder_label}{day_phrase}."
+
+    return {
+        "answer_id": str(file_result.get("list_id") or f"ans_{uuid.uuid4().hex[:10]}"),
+        "title": title.strip() or default_title,
+        "question": str(question or file_result.get("query") or "").strip(),
+        "short_answer": short_answer,
+        "prose": prose,
+        "items": items,
+        "equations": [],
+        "note": note,
+        "speech_summary": speech,
+        "attachment": None,
+        "list_id": str(file_result.get("list_id") or ""),
+        "provider": "local_files",
+        "status": "ok" if count > 0 else "empty",
+        "created_ts": time.time(),
+        "expires_at": float(file_result.get("expires_at") or 0.0),
+        "count": count,
+        "total_matching": int(file_result.get("total_matching") or count),
     }

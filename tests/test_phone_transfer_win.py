@@ -428,5 +428,115 @@ class TestDaemonAndLiveWiring(unittest.TestCase):
             self.assertEqual(latest.read_bytes(), b"\x89PNG\r\n\x1a\nraw")
 
 
+class TestMultiFilePhoneTransfer(unittest.TestCase):
+    def setUp(self) -> None:
+        pt.local_files_win.reset_session_context()
+
+    def test_send_first_two_partial_success_and_no_retry_on_denial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            f1 = _write_nonempty(tmp_path / "Electrostatics Assignment.pdf", b"%PDF-11111")
+            f2 = _write_nonempty(tmp_path / "Gauss Law Solutions.pdf", b"%PDF-22222")
+            f3 = _write_nonempty(tmp_path / "December Invoice.pdf", b"%PDF-33333")
+            f4 = _write_nonempty(tmp_path / "Research Paper.pdf", b"%PDF-44444")
+
+            ctx = pt.local_files_win.get_session_context()
+            ctx.record_file_results([f1, f2, f3, f4], source="recent_downloads", ts=1000.0, ttl_s=1800.0)
+
+            send_calls: list[list[str]] = []
+
+            def fake_nectar(action: str, params=None):
+                if action == "devices.list":
+                    return {
+                        "ok": True,
+                        "result": {"devices": [{"id": "phone1", "name": "Gunny's S23 FE", "kind": "phone", "online": True}]},
+                    }
+                if action == "files.send":
+                    paths = list(params["paths"])
+                    send_calls.append(paths)
+                    if Path(paths[0]).name == f1.name:
+                        return {"ok": True, "result": {"files": 1, "transfer_id": "tr_row1"}}
+                    return {"ok": False, "error": "User denied file send", "error_code": "CONFIRM_DENIED"}
+                if action == "transfers.list":
+                    return {
+                        "ok": True,
+                        "result": {"transfers": [{"id": "tr_row1", "state": "done", "bytes_done": 10, "bytes_total": 10}]},
+                    }
+                raise AssertionError(f"Unexpected action: {action}")
+
+            mgr = pt.PhoneTransferManager(staging_dir=tmp_path / "staging", poll_timeout_s=5.0)
+            with patch.object(win_tools, "nectarlink_do", side_effect=fake_nectar):
+                res = mgr.send_files_to_phone(
+                    "send the first two to my phone",
+                    background=False,
+                    ctx=ctx,
+                    now_ts=1050.0,
+                )
+
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["sent_count"], 1)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertEqual(res["total_count"], 2)
+            self.assertTrue(res.get("approval_denied"))
+            # Exactly rows 1 and 2 sent, zero retries on denial
+            self.assertEqual(
+                [Path(p[0]).name for p in send_calls],
+                ["Electrostatics Assignment.pdf", "Gauss Law Solutions.pdf"],
+            )
+            self.assertEqual(res["items"][0]["index"], 1)
+            self.assertEqual(res["items"][0]["status"], "sent")
+            self.assertEqual(res["items"][1]["index"], 2)
+            self.assertEqual(res["items"][1]["error_code"], "CONFIRM_DENIED")
+            self.assertIn("Electrostatics Assignment.pdf", res["spoken"])
+            self.assertIn("Gauss Law Solutions.pdf", res["spoken"])
+            self.assertIn("partial", res["spoken"].lower())
+
+    def test_send_files_respects_expired_list_and_modified_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            f1 = _write_nonempty(tmp_path / "row1.pdf", b"%PDF-1")
+            f2 = _write_nonempty(tmp_path / "row2.pdf", b"%PDF-2")
+
+            ctx = pt.local_files_win.get_session_context()
+            ctx.record_file_results([f1, f2], source="recent_downloads", ts=1000.0, ttl_s=60.0)
+
+            mgr = pt.PhoneTransferManager(staging_dir=tmp_path / "staging")
+            with patch.object(win_tools, "nectarlink_do") as m_nectar:
+                exp = mgr.send_files_to_phone("the first two", background=False, ctx=ctx, now_ts=1061.0)
+                self.assertFalse(exp["ok"])
+                self.assertEqual(exp["status"], "list_expired")
+                self.assertTrue(exp["needs_refresh"])
+                m_nectar.assert_not_called()
+
+                # Modified row 2 reports partial failure (sends unchanged row 1, asks before substituting row 2)
+                ctx.record_file_results([f1, f2], source="recent_downloads", ts=2000.0, ttl_s=1800.0)
+                f2.write_bytes(b"%PDF-2-CHANGED")
+
+                def fake_nectar(action: str, params=None):
+                    if action == "devices.list":
+                        return {
+                            "ok": True,
+                            "result": {"devices": [{"id": "phone1", "name": "Gunny's S23 FE", "kind": "phone", "online": True}]},
+                        }
+                    if action == "files.send":
+                        return {"ok": True, "result": {"files": 1, "transfer_id": "tr_1"}}
+                    if action == "transfers.list":
+                        return {
+                            "ok": True,
+                            "result": {"transfers": [{"id": "tr_1", "state": "done", "bytes_done": 6, "bytes_total": 6}]},
+                        }
+                    raise AssertionError(f"Unexpected action: {action}")
+
+                m_nectar.side_effect = fake_nectar
+                mod = mgr.send_files_to_phone("the first two", background=False, ctx=ctx, now_ts=2010.0)
+                self.assertFalse(mod["ok"])
+                self.assertEqual(mod["status"], "partial")
+                self.assertEqual(mod["sent_count"], 1)
+                self.assertEqual(mod["failed_count"], 1)
+                self.assertEqual(mod["items"][1]["status"], "modified_since_selected")
+                self.assertTrue(mod["items"][1]["needs_confirmation"])
+
+
 if __name__ == "__main__":
     unittest.main()

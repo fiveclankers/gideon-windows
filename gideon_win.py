@@ -201,7 +201,7 @@ def record_diagnostic_event(
     if elapsed_ms is not None:
         entry["elapsed_ms"] = round(float(elapsed_ms), 1)
     if args:
-        entry["args"] = _clean(args, max_keys=24 if event == "dictation_timing" else 8)
+        entry["args"] = _clean(args, max_keys=32 if event == "dictation_timing" else 8)
     if detail:
         entry["detail"] = _clean(detail, limit=240)
     if error:
@@ -287,6 +287,7 @@ import music_win  # noqa: E402
 import phone_pull_win  # noqa: E402
 import phone_transfer_win  # noqa: E402
 import snippets_win  # noqa: E402
+import transcript_cleanup_win  # noqa: E402
 import whatsapp_win  # noqa: E402
 from reflex_win import (  # noqa: E402
     is_dismissal,
@@ -541,6 +542,38 @@ class CodexJobState:
         }
 
 
+def _normalize_hud_style(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in {"compact_bottom", "wispr", "bottom_pill", "compact-bottom", "bottom-pill", "bottom"}:
+        return "compact_bottom"
+    if val in {"plasma", "default", "island", "dynamic_island"}:
+        return "plasma"
+    return val
+
+
+def _extract_destination_app(hwnd: int = 0) -> str:
+    """Best-effort short foreground app name (max 22 chars) for HUD display."""
+    if not hwnd:
+        return ""
+    try:
+        info = win_tools.get_active_window_info()
+        if not isinstance(info, dict) or not info.get("ok"):
+            return ""
+        proc = str(info.get("process") or "").strip()
+        if proc:
+            stem = Path(proc).stem.strip()
+            if stem:
+                label = stem.title() if stem.islower() else stem
+                return _truncate_text(" ".join(label.split()), 22)
+        title = str(info.get("title") or "").strip()
+        if title:
+            tail = title.rsplit(" - ", 1)[-1].strip() or title
+            return _truncate_text(" ".join(tail.split()), 22)
+    except Exception:
+        return ""
+    return ""
+
+
 class WinSignalBus:
     def __init__(self, *, broadcast: bool = True) -> None:
         self.recording = {}
@@ -550,6 +583,8 @@ class WinSignalBus:
         self.reply = ""
         self.active_engine = ""
         self.active_model: str = ""
+        self.hud_style: str = _normalize_hud_style(os.environ.get("GIDEON_HUD_STYLE", ""))
+        self.destination_app: str = ""
         self.activity: Optional[dict[str, Any]] = None
         self.background_job: dict[str, Any] = {}
         self.elapsed_s: Optional[float] = None
@@ -584,6 +619,14 @@ class WinSignalBus:
     def ui_pipe_name() -> str:
         return os.environ.get("GIDEON_UI_PIPE", "").strip() or r"\\.\pipe\gideon-ui"
 
+    def set_hud_style(self, style: str) -> str:
+        norm = _normalize_hud_style(style)
+        with self._state_lock:
+            self.hud_style = norm
+        if self._broadcast:
+            self._emit_broadcast()
+        return norm
+
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
             snap: dict[str, Any] = {
@@ -599,6 +642,10 @@ class WinSignalBus:
                 "ts": round(time.time(), 3),
                 "pid": os.getpid(),
             }
+            if self.hud_style:
+                snap["hud_style"] = self.hud_style
+            if self.destination_app:
+                snap["destination_app"] = self.destination_app
             if self.elapsed_s is not None:
                 snap["elapsed_s"] = round(max(0.0, float(self.elapsed_s)), 1)
             if self.background_job:
@@ -820,6 +867,7 @@ class WinSignalBus:
         activity: Optional[dict[str, Any]] = None,
         background_job: Optional[dict[str, Any]] = None,
         elapsed_s: Optional[float] = None,
+        destination_app: Optional[str] = None,
         if_current_details: Optional[set[str] | frozenset[str]] = None,
         if_operation_id: Optional[str] = None,
     ) -> None:
@@ -888,7 +936,11 @@ class WinSignalBus:
                 self.elapsed_s = max(0.0, float(elapsed_s))
             elif heartbeat is not None and "elapsed_s" in heartbeat:
                 self.elapsed_s = None
-            elif state == "idle" or (engine is not None and engine != "dictation"):
+            elif (
+                state == "idle"
+                or (engine is not None and engine != "dictation")
+                or detail in {"Pasted", "Copied", "Copy failed", "Audio saved", "Audio failed", "Needs attention"}
+            ):
                 self.elapsed_s = None
             self.state = state
             if state == "idle" and (
@@ -923,6 +975,10 @@ class WinSignalBus:
                 self.active_engine = engine
             if model is not None:
                 self.active_model = str(model)
+            if destination_app is not None:
+                self.destination_app = _truncate_text(" ".join(str(destination_app).split()).strip(), 22)
+            elif state == "idle":
+                self.destination_app = ""
             cb = self.state_changed_cb
             cb_detail = self.detail
         if cb:
@@ -1212,10 +1268,22 @@ def resolve_input_device(preferred: Optional[str] = None) -> tuple[Optional[int]
 class DictationRecording:
     """Capture owns frames until release. Only the writer touches the open WAV."""
 
-    def __init__(self, epoch: int, rate: int, session=None, recording_id=None, expected_hwnd: int = 0):
+    def __init__(
+        self,
+        epoch: int,
+        rate: int,
+        session=None,
+        recording_id=None,
+        expected_hwnd: int = 0,
+        destination_app: str = "",
+        expecting_live: bool = False,
+    ):
         self.recording_id = recording_id or uuid.uuid4().hex
         self.epoch, self.rate, self.session = epoch, rate, session
+        self._session_pending: bool = bool(expecting_live and session is None)
         self.expected_hwnd: int = int(expected_hwnd or 0)
+        self.destination_app: str = _truncate_text(" ".join(str(destination_app or "").split()).strip(), 22)
+        self.raw_transcript: str = ""
         self.interims_closed = [False]
         self._frames_lock = threading.Lock()
         self.frames: list[bytes] = []
@@ -1234,9 +1302,10 @@ class DictationRecording:
 
     def attach_session(self, session: Any) -> None:
         """Attach a live STT session after recording start and replay buffered PCM in order."""
-        if session is None:
-            return
         with self._frames_lock:
+            self._session_pending = False
+            if session is None:
+                return
             if self.closed and self.discard:
                 try:
                     session.cancel()
@@ -1284,7 +1353,12 @@ class DictationRecording:
         age = max(0, round((now - self.last_frame) * 1000))
         elapsed_s = round(max(0.0, now - self.created_mono), 1)
         health = "Mic stalled" if age > 1750 else "healthy"
-        stream = getattr(self.session, "health", "healthy") if self.session else "Local audio"
+        if self.session is not None:
+            stream = getattr(self.session, "health", "healthy")
+        elif self._session_pending:
+            stream = "healthy"
+        else:
+            stream = "Local audio"
         if not isinstance(stream, str):
             stream = "healthy"
         return dict(recording_id=self.recording_id, recording_active=not self.closed, locked=self.locked,
@@ -4110,6 +4184,9 @@ class GideonWindows:
         self._codex_job_lock: Optional[asyncio.Lock] = None
         self._codex_heartbeat_interval_s: float = 2.0
         self._current_turn_expected_hwnd: int = 0
+        self.dictation_cleanup_mode: str = transcript_cleanup_win.load_cleanup_config().mode
+        self._dictation_cleanup_mode_explicit: bool = False
+        self._cleanup_backend: Optional[transcript_cleanup_win.CleanupBackend] = None
         self.bus.background_job_provider = self._get_active_codex_hud_payload
         self.bus.codex_activity_observer = self._on_codex_bus_activity
         if self._track_pids:
@@ -4320,6 +4397,21 @@ class GideonWindows:
         selected = self.live.set_voice(voice)
         logger.info("[Mode] Live voice set to %s", selected)
         return selected
+
+    def set_dictation_cleanup_mode(self, mode: str) -> str:
+        norm = str(mode or "").strip().lower()
+        if norm not in transcript_cleanup_win.VALID_MODES:
+            raise ValueError(
+                f"Unsupported dictation cleanup mode {mode!r}; "
+                f"choose one of {', '.join(transcript_cleanup_win.VALID_MODES)}"
+            )
+        self.dictation_cleanup_mode = norm
+        self._dictation_cleanup_mode_explicit = True
+        logger.info("[Mode] Dictation cleanup mode set to %s", norm)
+        return self.dictation_cleanup_mode
+
+    def set_hud_style(self, style: str) -> str:
+        return self.bus.set_hud_style(style)
 
     def is_gideon_warm(self) -> bool:
         return time.monotonic() < self._gideon_warm_until
@@ -9013,9 +9105,13 @@ def _launch_hud_if_enabled(*, cli_mode: bool) -> Optional[subprocess.Popen[Any]]
     py = ROOT / ".venv" / "Scripts" / "python.exe"
     exe = str(pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable)))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    cmd = [exe, str(hud_script), "--parent-pid", str(os.getpid())]
+    hud_style_env = _normalize_hud_style(os.environ.get("GIDEON_HUD_STYLE", ""))
+    if hud_style_env:
+        cmd.extend(["--hud-style", hud_style_env])
     try:
         proc = subprocess.Popen(
-            [exe, str(hud_script), "--parent-pid", str(os.getpid())],
+            cmd,
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -10014,22 +10110,92 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             )
             raise _ShortEmptyDictation()
 
+        rec.raw_transcript = text
         snippet_match: Optional[dict[str, Any]] = None
         try:
             snippet_match = snippets_win.expand_snippet(text)
         except Exception as exc:
             logger.warning("[Dictation] Snippet lookup failed: %s", exc)
-        text_to_paste = str(snippet_match["value"]) if snippet_match is not None else text
-        trailing_space = snippet_match is None
+
+        paste_guard = transcript_cleanup_win.SinglePasteGuard()
+        cleanup_res: Optional[transcript_cleanup_win.CleanupResult] = None
+        if snippet_match is not None:
+            text_to_paste = str(snippet_match["value"])
+            trailing_space = False
+        else:
+            env_cleanup_cfg = transcript_cleanup_win.load_cleanup_config()
+            daemon_cleanup_mode = str(getattr(daemon, "dictation_cleanup_mode", "off") or "off").strip().lower()
+            if getattr(daemon, "_dictation_cleanup_mode_explicit", False):
+                cleanup_mode = (
+                    daemon_cleanup_mode
+                    if daemon_cleanup_mode in transcript_cleanup_win.VALID_MODES
+                    else "off"
+                )
+            elif daemon_cleanup_mode in transcript_cleanup_win.VALID_MODES and daemon_cleanup_mode != "off":
+                cleanup_mode = daemon_cleanup_mode
+            else:
+                cleanup_mode = env_cleanup_cfg.mode
+            if cleanup_mode != "off":
+                is_cloud_cleanup = cleanup_mode == "cloud"
+                if rec.epoch == ptt_epoch_ref[0]:
+                    daemon.bus.set_state(
+                        "transcribing",
+                        detail="Cleaning up (Cloud)" if is_cloud_cleanup else "Cleaning up",
+                        engine="dictation",
+                        elapsed_s=0.0,
+                        destination_app=rec.destination_app,
+                        activity=HudActivity(
+                            operation_id=rec.recording_id,
+                            mode="dictation",
+                            domain="dictation",
+                            action="cleaning_up",
+                            phase="finalizing",
+                            target="cloud" if is_cloud_cleanup else "",
+                        ).to_dict(),
+                    )
+                cleanup_res = transcript_cleanup_win.cleanup_transcript(
+                    text,
+                    mode=cleanup_mode,
+                    snippet_matched=False,
+                    app_context=rec.destination_app,
+                    paste_guard=paste_guard,
+                    backend=getattr(daemon, "_cleanup_backend", None),
+                )
+                text_to_paste = cleanup_res.final_text
+            else:
+                text_to_paste = text
+            trailing_space = True
+
         t_paste = time.perf_counter()
-        try:
-            paste_res = win_tools.paste_text(
-                text_to_paste,
-                trailing_space=trailing_space,
-                expected_hwnd=rec.expected_hwnd,
+        paste_source = (
+            "snippet"
+            if snippet_match is not None
+            else (
+                "cleanup"
+                if (cleanup_res is not None and cleanup_res.applied)
+                else "raw"
             )
-        except Exception as exc:
-            paste_res = {"ok": False, "error": str(exc)}
+        )
+        paste_res_holder: list[Any] = []
+
+        def _commit_single_paste(final_text: str) -> None:
+            try:
+                paste_res_holder.append(
+                    win_tools.paste_text(
+                        final_text,
+                        trailing_space=trailing_space,
+                        expected_hwnd=rec.expected_hwnd,
+                    )
+                )
+            except Exception as exc:
+                paste_res_holder.append({"ok": False, "error": str(exc)})
+
+        paste_guard.try_paste(paste_source, text_to_paste, _commit_single_paste)
+        paste_res = (
+            paste_res_holder[0]
+            if paste_res_holder
+            else {"ok": False, "error": "paste_suppressed"}
+        )
         t_paste_done = time.perf_counter()
         paste_ms = round((t_paste_done - t_paste) * 1000.0, 1)
         stop_to_paste_ms = (
@@ -10069,6 +10235,19 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 else str(stt_timing.get("fallback_reason") or "")
             )
         )
+        cleanup_mode_log = (
+            cleanup_res.mode
+            if cleanup_res is not None
+            else ("skipped_snippet" if snippet_match is not None else "off")
+        )
+        cleanup_applied_log = bool(cleanup_res.applied) if cleanup_res is not None else False
+        cleanup_used_cloud_log = bool(cleanup_res.used_cloud) if cleanup_res is not None else False
+        cleanup_ms_log = int(cleanup_res.elapsed_ms) if cleanup_res is not None else 0
+        cleanup_reason_log = (
+            str(cleanup_res.reason)
+            if cleanup_res is not None
+            else ("snippet_matched" if snippet_match is not None else "disabled")
+        )
         timing_payload: dict[str, Any] = {
             "recording_id": rec.recording_id,
             "outcome": outcome,
@@ -10090,6 +10269,11 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             "hedge_cutover_ms": stt_timing.get("hedge_cutover_ms"),
             "hedge_early_win": bool(stt_timing.get("hedge_early_win", False)),
             "resolve_total_ms": stt_timing.get("resolve_total_ms"),
+            "cleanup_mode": cleanup_mode_log,
+            "cleanup_applied": cleanup_applied_log,
+            "cleanup_used_cloud": cleanup_used_cloud_log,
+            "cleanup_ms": cleanup_ms_log,
+            "cleanup_reason": cleanup_reason_log,
             "paste_ms": paste_ms,
             "stop_to_paste_ms": stop_to_paste_ms,
         }
@@ -10097,7 +10281,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             "[DictationTiming] id=%s outcome=%s backend=%s fallback=%s "
             "captured=%.2fs active=%.2fs overflows=%d rollovers=%d "
             "live_ms=%s batch_parallel=%s batch_start_ms=%s batch_ms=%s "
-            "hedge_early=%s resolve_ms=%s paste_ms=%.1f stop_to_paste_ms=%s",
+            "hedge_early=%s resolve_ms=%s "
+            "cleanup_mode=%s cleanup_applied=%s cleanup_used_cloud=%s cleanup_ms=%d cleanup_reason=%s "
+            "paste_ms=%.1f stop_to_paste_ms=%s",
             rec.recording_id,
             outcome,
             used_backend,
@@ -10112,6 +10298,11 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             timing_payload["batch_duration_ms"],
             timing_payload["hedge_early_win"],
             timing_payload["resolve_total_ms"],
+            cleanup_mode_log,
+            cleanup_applied_log,
+            cleanup_used_cloud_log,
+            cleanup_ms_log,
+            cleanup_reason_log,
             paste_ms,
             stop_to_paste_ms,
         )
@@ -10144,6 +10335,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 reply="",
                 engine="dictation",
                 model=model_label,
+                destination_app=rec.destination_app,
                 activity=HudActivity(
                     operation_id=rec.recording_id,
                     mode="dictation",
@@ -10216,6 +10408,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             expected_hwnd = int(win_tools.get_foreground_hwnd() or 0)
         except Exception:
             expected_hwnd = 0
+        destination_app = _extract_destination_app(expected_hwnd)
         was_speaking = daemon.tts._is_speaking or daemon.live.is_busy()
         prev_bus_state = daemon.bus.state
         daemon.bus.hot_mic_until = 0.0
@@ -10285,6 +10478,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             None,
             recording_id,
             expected_hwnd=expected_hwnd,
+            destination_app=destination_app,
+            expecting_live=live_stt_enabled,
         )
         rec.interims_closed = stt_closed_flag
         for pre_chunk in headstart_frames:
@@ -10300,6 +10495,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             reply="",
             engine=stt_engine,
             model=stt_model,
+            destination_app=destination_app,
             heartbeat=rec.heartbeat(time.monotonic()),
             activity=HudActivity(
                 operation_id=str(recording_id or f"dict-{dict_epoch}"),
@@ -10344,6 +10540,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             if live_stt is not None:
                 live_stt.start_preconnect()
                 rec.attach_session(live_stt)
+            else:
+                rec.attach_session(None)
 
         async def _dictation_barge_in() -> None:
             to_await: list[asyncio.Task[Any]] = []
@@ -10392,6 +10590,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     reply="",
                     engine=stt_engine,
                     model=stt_model,
+                    destination_app=barge_rec.destination_app if barge_rec is not None else "",
                     heartbeat=barge_hb,
                     activity=barge_act,
                 )
@@ -10425,6 +10624,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             reply="",
             engine="gemini_transcribe_live" if live_stt_enabled else daemon.stt.active_backend(),
             model="gemini-transcribe-live-1" if live_stt_enabled else daemon.stt.active_backend(),
+            destination_app=rec.destination_app,
             heartbeat=rec.heartbeat(time.monotonic()),
             activity=HudActivity(
                 operation_id=rec.recording_id,

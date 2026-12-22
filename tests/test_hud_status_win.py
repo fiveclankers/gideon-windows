@@ -278,6 +278,62 @@ class TestHudStatusRegistry(unittest.TestCase):
         self.assertEqual(needs_attn.accent_hex, "#FB7185")
         self.assertEqual(needs_attn.primary_label, "Needs attention")
 
+    def test_transcript_cleanup_phase_distinct_from_transcription_and_cloud_explicit(self) -> None:
+        # Local/default cleanup via action="cleaning_up"
+        clean_local = hs.resolve_activity_status(
+            hs.HudActivity(domain="dictation", action="cleaning_up", phase="finalizing"),
+            state="transcribing",
+            detail="cleaning up",
+        )
+        self.assertEqual(clean_local.primary_label, "Cleaning up")
+        self.assertEqual(clean_local.accent_hex, hs.DOMAIN_ACCENTS["dictation"])
+        self.assertEqual(clean_local.glyph_kind, "spark")
+        self.assertEqual(clean_local.motion_kind, "indeterminate")
+        self.assertEqual(clean_local.precedence, 5)
+        self.assertNotIn("%", clean_local.primary_label)
+
+        # Cloud cleanup via activity.target="cloud"
+        clean_cloud_target = hs.resolve_activity_status(
+            hs.HudActivity(domain="dictation", action="cleaning_up", phase="finalizing", target="cloud"),
+            state="transcribing",
+        )
+        self.assertEqual(clean_cloud_target.primary_label, "Cleaning up · Cloud")
+        self.assertEqual(clean_cloud_target.accent_hex, hs.DOMAIN_ACCENTS["dictation"])
+        self.assertEqual(clean_cloud_target.glyph_kind, "spark")
+        self.assertEqual(clean_cloud_target.motion_kind, "indeterminate")
+        self.assertNotIn("%", clean_cloud_target.primary_label)
+
+        # Cloud cleanup via detail="cleaning up (cloud)"
+        clean_cloud_detail = hs.resolve_activity_status(
+            hs.HudActivity(domain="dictation", action="finalizing", phase="finalizing"),
+            state="transcribing",
+            detail="cleaning up (cloud)",
+        )
+        self.assertEqual(clean_cloud_detail.primary_label, "Cleaning up · Cloud")
+        self.assertEqual(clean_cloud_detail.motion_kind, "indeterminate")
+
+        # Transcription remains distinct from cleanup
+        trans_audio = hs.resolve_activity_status(
+            hs.HudActivity(domain="dictation", action="transcribing_audio", phase="finalizing"),
+            state="transcribing",
+        )
+        self.assertEqual(trans_audio.primary_label, "Transcribing recorded audio")
+        self.assertNotEqual(trans_audio.primary_label, clean_local.primary_label)
+        self.assertNotEqual(trans_audio.primary_label, clean_cloud_target.primary_label)
+        self.assertNotIn("%", trans_audio.primary_label)
+
+        # Existing lifecycle labels stay intact
+        for act, expected in (
+            (hs.HudActivity(domain="dictation", action="recording", locked=True), "Recording · Locked"),
+            (hs.HudActivity(domain="dictation", action="pasted"), "Pasted"),
+            (hs.HudActivity(domain="dictation", action="copied"), "Copied"),
+            (hs.HudActivity(domain="error", action="needs_attention", phase="error", health="error"), "Needs attention"),
+            (hs.HudActivity(domain="dictation", action="recording", health="mic_stalled"), "Mic stalled"),
+            (hs.HudActivity(domain="recovery", action="audio_saved", phase="recovering", health="degraded"), "Audio saved"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(hs.resolve_activity_status(act).primary_label, expected)
+
 
 class TestHudOwnershipBadgesAndRenderingParity(unittest.TestCase):
     def test_active_recording_retains_ownership_against_late_tool_callbacks(self) -> None:

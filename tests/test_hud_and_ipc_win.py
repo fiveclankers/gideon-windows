@@ -1943,6 +1943,215 @@ class TestHudStateController(unittest.TestCase):
         ctrl.ingest_payload({"state": "transcribing", "engine": "gideon", "detail": "Dictating", "ts": wall[0]})
         self.assertEqual(ctrl.step().accent_hex, "#9B72CF")
 
+    def test_compact_bottom_style_selection_work_area_geometry_and_morph_sizes(self) -> None:
+        # Style normalization & aliases
+        self.assertEqual(hud_win.normalize_hud_style(""), "plasma")
+        self.assertEqual(hud_win.normalize_hud_style("plasma"), "plasma")
+        for alias in ("compact_bottom", "wispr", "bottom_pill", "WISPR"):
+            self.assertEqual(hud_win.normalize_hud_style(alias), "compact_bottom")
+
+        # Default env stays plasma top-centre
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GIDEON_HUD_STYLE", None)
+            ctrl_def = hud_win.HudStateController(dynamic_island_active=True, fullscreen_checker=lambda: False)
+            ctrl_def.ingest_payload({"state": "listening", "ts": time.time(), "pid": 100})
+            m_def = ctrl_def.step()
+            self.assertEqual(m_def.hud_style, "plasma")
+            g_def = hud_win.compute_pill_geometry(m_def, (0, 0, 1920, 1080), y_offset=ctrl_def.y_offset)
+            self.assertEqual(g_def.y + g_def.pill_y, 58)
+            self.assertEqual(g_def.pill_h, hud_win.PILL_HEIGHT_PX)
+
+        # Env var selects compact_bottom; work area bottom excludes taskbar (bottom=1032, NOT 1080)
+        work_area = (100, 0, 2020, 1032)  # shifted monitor origin + 48px taskbar
+        with mock.patch.dict(os.environ, {"GIDEON_HUD_STYLE": "wispr"}, clear=False):
+            ctrl = hud_win.HudStateController(
+                dynamic_island_active=True,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+            )
+            now = time.time()
+            ctrl.ingest_payload({
+                "state": "transcribing",
+                "detail": "Transcribing (Locked)",
+                "engine": "gemini_transcribe_live",
+                "model": "gemini-transcribe-live-1",
+                "recording_id": "cb-1",
+                "recording_active": True,
+                "capture_health": "healthy",
+                "elapsed_s": 12.0,
+                "destination_app": "Notepad",
+                "heartbeat_seq": 2,
+                "activity": hud_win.HudActivity(
+                    operation_id="cb-1", mode="dictation", domain="dictation", action="recording", phase="running", locked=True
+                ).to_dict(),
+                "ts": now,
+                "pid": 100,
+            })
+            m_listen = ctrl.step()
+            self.assertEqual(m_listen.hud_style, "compact_bottom")
+            self.assertEqual(m_listen.destination_app, "Notepad")
+            self.assertEqual(m_listen.primary_text, "Recording · Locked · 0:12")
+            g_listen = hud_win.compute_pill_geometry(m_listen, work_area, y_offset=58)
+            # Positioned near work-area bottom, NOT top y_offset=58
+            self.assertEqual(
+                g_listen.y + g_listen.pill_y,
+                work_area[3] - g_listen.pill_h - hud_win.DEFAULT_BOTTOM_MARGIN_PX,
+            )
+            self.assertGreater(g_listen.y + g_listen.pill_y, 900)
+            self.assertEqual(g_listen.x + g_listen.pill_x, work_area[0] + ((work_area[2] - work_area[0]) - g_listen.pill_w) // 2)
+
+            # DPI scaling (1.5x) respects work-area bottom margin
+            g_dpi = hud_win.compute_pill_geometry(m_listen, work_area, dpi_scale=1.5)
+            self.assertEqual(
+                g_dpi.y + g_dpi.pill_y,
+                work_area[3] - g_dpi.pill_h - int(round(hud_win.DEFAULT_BOTTOM_MARGIN_PX * 1.5)),
+            )
+
+            # Processing states shrink in BOTH width AND height compared to active recording
+            proc_payloads = [
+                ("Finalizing", "finalizing", "", "Finalizing Live"),
+                ("Transcribing recorded audio", "transcribing_audio", "", "Transcribing recorded audio"),
+                ("cleaning up", "cleaning_up", "", "Cleaning up"),
+                ("cleaning up (cloud)", "cleaning_up", "cloud", "Cleaning up · Cloud"),
+            ]
+            for detail, act_name, target, exp_lbl in proc_payloads:
+                now += 0.1
+                ctrl.ingest_payload({
+                    "state": "transcribing",
+                    "detail": detail,
+                    "engine": "dictation",
+                    "recording_id": "cb-1",
+                    "recording_active": False,
+                    "elapsed_s": 0.0,
+                    "activity": hud_win.HudActivity(
+                        operation_id="cb-1",
+                        mode="dictation",
+                        domain="dictation",
+                        action=act_name,
+                        phase="finalizing",
+                        target=target,
+                    ).to_dict(),
+                    "ts": now,
+                    "pid": 100,
+                })
+                m_proc = ctrl.step()
+                self.assertEqual(m_proc.primary_text, exp_lbl)
+                self.assertNotIn("%", m_proc.primary_text)
+                g_proc = hud_win.compute_pill_geometry(m_proc, work_area)
+                self.assertLess(g_proc.pill_h, g_listen.pill_h)
+                self.assertLess(g_proc.pill_w, g_listen.pill_w)
+                self.assertEqual(
+                    g_proc.y + g_proc.pill_y,
+                    work_area[3] - g_proc.pill_h - hud_win.DEFAULT_BOTTOM_MARGIN_PX,
+                )
+                if target == "cloud":
+                    self.assertEqual(m_proc.secondary_text, "CLOUD")
+                    self.assertEqual(m_proc.motion_kind, "indeterminate")
+
+            # Runtime payload hud_style override switches seamlessly back to plasma
+            now += 0.1
+            ctrl.ingest_payload({
+                "state": "listening",
+                "hud_style": "plasma",
+                "ts": now,
+                "pid": 100,
+            })
+            m_back = ctrl.step()
+            self.assertEqual(m_back.hud_style, "plasma")
+            g_back = hud_win.compute_pill_geometry(m_back, work_area, y_offset=58)
+            self.assertEqual(g_back.y + g_back.pill_y, 58)
+
+    @unittest.skipUnless(sys.platform == "win32" and hud_win._PILLOW_AVAILABLE, "Requires Windows + Pillow")
+    def test_compact_bottom_render_all_phases_destination_app_and_zero_extra_cache(self) -> None:
+        work_area = (0, 0, 1920, 1032)
+        renderer = hud_win._PillowRenderer()
+        try:
+            def _mk_model(**overrides):
+                base = dict(
+                    visible=True,
+                    opacity=1.0,
+                    state="transcribing",
+                    accent_hex="#9B72CF",
+                    primary_text="Recording · Locked · 0:08",
+                    secondary_text="LIVE STT",
+                    hot_mic=False,
+                    show_bars=True,
+                    show_pulse_dot=False,
+                    phase=0.6,
+                    suppressed_fullscreen=False,
+                    poll_interval_s=hud_win.ACTIVE_POLL_INTERVAL_S,
+                    audio_level=0.42,
+                    kick=0.18,
+                    dictation_mode="locked",
+                    listen_locked=True,
+                    glyph_kind="lock",
+                    motion_kind="dictation",
+                    hud_style="compact_bottom",
+                    destination_app="",
+                )
+                base.update(overrides)
+                return hud_win.HudRenderModel(**base)
+
+            # Active recording with & without destination_app metadata
+            m_no_dest = _mk_model(destination_app="")
+            m_with_dest = _mk_model(destination_app="VS Code")
+            g_no = hud_win.compute_pill_geometry(m_no_dest, work_area)
+            g_yes = hud_win.compute_pill_geometry(m_with_dest, work_area)
+            self.assertGreaterEqual(g_yes.pill_w, g_no.pill_w)
+            bgra_no = renderer.paint_to_dib(m_no_dest, g_no.width, g_no.height)
+            bgra_yes = renderer.paint_to_dib(m_with_dest, g_yes.width, g_yes.height)
+            self.assertEqual(len(bgra_no), g_no.width * g_no.height * 4)
+            self.assertEqual(len(bgra_yes), g_yes.width * g_yes.height * 4)
+            self.assertNotEqual(bgra_no, bgra_yes)
+
+            # Processing shimmer animates between phases and distinguishes cloud cleanup
+            m_clean_a = _mk_model(
+                primary_text="Cleaning up",
+                secondary_text="DICTATE",
+                dictation_mode="cleaning up",
+                listen_locked=False,
+                glyph_kind="spark",
+                motion_kind="indeterminate",
+                audio_level=0.0,
+                kick=0.0,
+                phase=0.2,
+            )
+            m_clean_b = _mk_model(**{**m_clean_a.__dict__, "phase": 1.4})
+            m_clean_cloud = _mk_model(**{**m_clean_a.__dict__, "primary_text": "Cleaning up · Cloud", "secondary_text": "CLOUD"})
+            g_ca = hud_win.compute_pill_geometry(m_clean_a, work_area)
+            g_cc = hud_win.compute_pill_geometry(m_clean_cloud, work_area)
+            bgra_ca = renderer.paint_to_dib(m_clean_a, g_ca.width, g_ca.height)
+            bgra_cb = renderer.paint_to_dib(m_clean_b, g_ca.width, g_ca.height)
+            bgra_cc = renderer.paint_to_dib(m_clean_cloud, g_cc.width, g_cc.height)
+            self.assertNotEqual(bgra_ca, bgra_cb)
+            self.assertGreater(g_cc.pill_w, g_ca.pill_w)
+            self.assertEqual(len(bgra_cc), g_cc.width * g_cc.height * 4)
+
+            # Finalizing Live, Transcribing recorded audio, Pasted, Copied, Needs attention, Audio failed, Audio saved
+            for overrides in (
+                dict(primary_text="Finalizing Live", dictation_mode="stopping", listen_locked=False, glyph_kind="mic", motion_kind="silence", audio_level=0.0, kick=0.0),
+                dict(primary_text="Transcribing recorded audio", dictation_mode="stopping", listen_locked=False, glyph_kind="mic", motion_kind="silence", audio_level=0.0, kick=0.0),
+                dict(primary_text="Pasted", dictation_mode="pasted", listen_locked=False, glyph_kind="check", motion_kind="silence", audio_level=0.0, kick=0.0, destination_app="Notepad"),
+                dict(primary_text="Copied", dictation_mode="copied", listen_locked=False, glyph_kind="clipboard", motion_kind="silence", audio_level=0.0, kick=0.0),
+                dict(primary_text="Needs attention", accent_hex="#FB7185", dictation_mode="needs attention", listen_locked=False, glyph_kind="error", motion_kind="error", audio_level=0.0, kick=0.0),
+                dict(primary_text="Audio failed", accent_hex="#FB7185", dictation_mode="audio failed", listen_locked=False, glyph_kind="error", motion_kind="error", audio_level=0.0, kick=0.0),
+                dict(primary_text="Audio saved", accent_hex="#FBBF24", dictation_mode="audio saved", listen_locked=False, glyph_kind="warn", motion_kind="retry", audio_level=0.0, kick=0.0),
+            ):
+                m_item = _mk_model(**overrides)
+                g_item = hud_win.compute_pill_geometry(m_item, work_area)
+                bgra_item = renderer.paint_to_dib(m_item, g_item.width, g_item.height)
+                self.assertEqual(len(bgra_item), g_item.width * g_item.height * 4)
+                # Confirm non-empty alpha rendered
+                self.assertTrue(any(bgra_item[i] > 180 for i in range(3, len(bgra_item), 4)))
+
+            # Zero extra persistent cache entries allocated by compact_bottom
+            self.assertEqual(len(renderer._shell_cache), 0)
+            self.assertEqual(len(renderer._slice_cache), 0)
+            self.assertEqual(len(renderer._badge_cache), 0)
+            self.assertEqual(len(renderer._text_cache), 0)
+        finally:
+            renderer.close()
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Named Pipe tests require win32")
 class TestFluxNamedPipeClient(unittest.TestCase):

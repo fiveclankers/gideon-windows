@@ -510,6 +510,14 @@ def resolve_activity_status(
 
     # 5. Dictation lifecycle
     if state_lc == "transcribing" or activity.domain == "dictation" or activity.mode == "dictation":
+        if (
+            activity.action == "cleaning_up"
+            or detail_lc in {"cleaning up", "cleaning up (cloud)", "cleaning up · cloud", "cleaning up (local)"}
+            or detail_lc.startswith("cleaning up")
+        ):
+            is_cloud = activity.target.strip().lower() == "cloud" or "cloud" in detail_lc
+            label = "Cleaning up · Cloud" if is_cloud else "Cleaning up"
+            return HudResolvedStatus(label, DOMAIN_ACCENTS["dictation"], "spark", "indeterminate", 5)
         if activity.action == "transcribing_audio" or detail_lc == "transcribing recorded audio":
             return HudResolvedStatus("Transcribing recorded audio", DOMAIN_ACCENTS["dictation"], "mic", "silence", 5)
         if activity.action in {"stopping", "finalizing", "finalizing_live"} or activity.phase == "finalizing" or detail_lc in {"finalizing", "finalizing live"}:

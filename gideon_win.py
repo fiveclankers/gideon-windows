@@ -4239,8 +4239,8 @@ class GideonWindows:
         self._hud_relaunch_fn: Optional[Callable[[], Optional[subprocess.Popen[Any]]]] = None
         raw_hud_enabled = os.environ.get("GIDEON_HUD_ENABLED", "1").strip().lower()
         self.hud_enabled: bool = raw_hud_enabled not in {"0", "false", "no", "off"}
-        raw_av_enabled = os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower()
-        self.answer_view_enabled: bool = raw_av_enabled in {"1", "true", "yes", "on"}
+        raw_av_enabled = os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "1").strip().lower()
+        self.answer_view_enabled: bool = raw_av_enabled not in {"0", "false", "no", "off"}
         self._answer_view_enabled_override: Optional[bool] = None
         self._answer_view_proc: Optional[subprocess.Popen[Any]] = None
         self._gaming_saved_hud_enabled: Optional[bool] = None
@@ -4495,6 +4495,17 @@ class GideonWindows:
         logger.info("[Mode] Dictation cleanup mode set to %s", norm)
         return self.dictation_cleanup_mode
 
+    def set_stt_backend(self, backend: str) -> str:
+        norm = str(backend or "").strip().lower()
+        if norm not in {"auto", "live", "groq", "whispercpp"}:
+            raise ValueError(
+                f"Unsupported STT backend {backend!r}; "
+                "choose one of auto, live, groq, whispercpp"
+            )
+        self.stt.backend = norm
+        logger.info("[Mode] STT backend set to %s", norm)
+        return self.stt.backend
+
     def set_hud_style(self, style: str) -> str:
         return self.bus.set_hud_style(style)
 
@@ -4514,11 +4525,11 @@ class GideonWindows:
         override = getattr(self, "_answer_view_enabled_override", None)
         if override is not None:
             return bool(override)
-        return os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
+        return os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
         }
 
     def _terminate_optional_ui(self) -> None:
@@ -5889,16 +5900,21 @@ class GideonWindows:
                 answer_payload = local_files_win.build_file_list_answer_payload(res_sf, question=query)
                 answer_written = False
                 answer_displayed = False
+                speech_sum = str(answer_payload["speech_summary"] or "")
                 try:
+                    if matched_items:
+                        answer_displayed = bool(self._launch_answer_view_if_enabled())
+                    if not answer_displayed and "I've put them on screen." in speech_sum:
+                        speech_sum = speech_sum.replace(" I've put them on screen.", "").replace("I've put them on screen.", "").strip()
+                        answer_payload = {**answer_payload, "speech_summary": speech_sum}
                     answer_view_win.write_answer_state(answer_payload)
                     answer_written = True
-                    answer_displayed = bool(self._launch_answer_view_if_enabled())
                 except Exception as exc:
                     logger.warning("[AnswerView] Failed to persist search_files state: %s", exc)
                 res_sf = {
                     **res_sf,
-                    "speech_summary": answer_payload["speech_summary"],
-                    "spoken_summary": answer_payload["speech_summary"],
+                    "speech_summary": speech_sum,
+                    "spoken_summary": speech_sum,
                     "items": answer_payload["items"],
                     "answer_payload": answer_payload,
                     "timestamp_caveat": str(
@@ -9178,6 +9194,20 @@ _TRAY_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
     ("auto", "Auto"),
 )
 
+_TRAY_PROVIDER_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
+    ("off", "Off (Raw)"),
+    ("auto", "Auto"),
+    ("local", "Local (Ollama)"),
+    ("cloud", "Cloud (Groq / Gemini)"),
+)
+
+_TRAY_STT_BACKENDS: tuple[tuple[str, str], ...] = (
+    ("auto", "Auto (Gemini Live -> Groq)"),
+    ("live", "Gemini Live (gemini-transcribe-live-1)"),
+    ("groq", "Groq Whisper (whisper-large-v3)"),
+    ("whispercpp", "Local (whisper.cpp)"),
+)
+
 
 def _dispatch_to_loop(loop: Optional[asyncio.AbstractEventLoop], fn: Callable[[], Any]) -> None:
     """Marshal a short synchronous callback onto the daemon asyncio loop when running."""
@@ -9195,6 +9225,19 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if daemon is None:
         return overrides
+    try:
+        stt_backend = str(getattr(getattr(daemon, "stt", None), "backend", "") or "").strip().lower()
+        if stt_backend in {"auto", "live", "groq", "whispercpp"}:
+            overrides["stt_backend"] = stt_backend
+            overrides["transcription"] = {"backend": stt_backend}
+    except Exception:
+        pass
+    try:
+        voice_mode = str(getattr(daemon, "voice_mode", "") or "").strip().lower()
+        if voice_mode in {"live", "classic"}:
+            overrides["voice_mode"] = voice_mode
+    except Exception:
+        pass
     try:
         live_model = str(getattr(getattr(daemon, "live", None), "model", "") or "").strip()
         if live_model:
@@ -9219,9 +9262,9 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
     try:
         cleanup_mode = str(getattr(daemon, "dictation_cleanup_mode", "") or "").strip().lower()
         if cleanup_mode in transcript_cleanup_win.VALID_MODES:
+            overrides["cleanup_mode"] = cleanup_mode
             overrides["cleanup"] = {
                 "manual_selection": cleanup_mode if getattr(daemon, "_dictation_cleanup_mode_explicit", False) else None,
-                "actual_active_model": cleanup_mode,
             }
     except Exception:
         pass
@@ -9318,7 +9361,88 @@ def _create_tray_controller(
     def on_toggle_gaming_mode(icon=None, item=None):
         _dispatch_to_loop(loop, daemon.toggle_gaming_mode)
 
+    def _format_provider_keys(creds: list[Any]) -> str:
+        """Summarize key presence/count concisely without ever exposing secret text."""
+        by_env: dict[str, dict[str, Any]] = {
+            str(c.get("env")): c
+            for c in creds
+            if isinstance(c, dict) and c.get("env")
+        }
+        parts: list[str] = []
+        if any(k in by_env for k in ("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt")):
+            file_entry = by_env.get("gemini_keys.txt")
+            env_present = bool((by_env.get("GEMINI_API_KEY") or {}).get("present")) or bool(
+                (by_env.get("GEMINI_API_KEYS") or {}).get("present")
+            )
+            if file_entry and bool(file_entry.get("present")):
+                cnt = int(file_entry.get("count") or 0)
+                if cnt > 0:
+                    parts.append(f"Gemini ({cnt} keys, present)")
+                else:
+                    parts.append("Gemini (present)")
+            elif env_present:
+                parts.append("Gemini (present)")
+            else:
+                parts.append("Gemini (missing)")
+        if "GROQ_API_KEY" in by_env:
+            parts.append("Groq (present)" if bool(by_env["GROQ_API_KEY"].get("present")) else "Groq (missing)")
+        if "FISH_API_KEY" in by_env:
+            parts.append("Fish (present)" if bool(by_env["FISH_API_KEY"].get("present")) else "Fish (missing)")
+        if "OPENAI_API_KEY" in by_env and bool(by_env["OPENAI_API_KEY"].get("present")):
+            parts.append("OpenAI (present)")
+        if "GIDEON_DICTATION_CLEANUP_API_KEY" in by_env and bool(by_env["GIDEON_DICTATION_CLEANUP_API_KEY"].get("present")):
+            parts.append("Cleanup API (present)")
+        return ", ".join(parts)
+
+    def _make_stt_backend_item(backend_key: str, backend_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda b=backend_key: daemon.set_stt_backend(b))
+
+        return pystray_module.MenuItem(
+            backend_label,
+            _on_select,
+            checked=lambda item, b=backend_key: str(getattr(getattr(daemon, "stt", None), "backend", "auto") or "auto").strip().lower() == b,
+            radio=True,
+        )
+
+    def _make_provider_cleanup_item(mode_key: str, mode_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_dictation_cleanup_mode(m))
+
+        return pystray_module.MenuItem(
+            mode_label,
+            _on_select,
+            checked=lambda item, m=mode_key: str(daemon.dictation_cleanup_mode or "off").strip().lower() == m,
+            radio=True,
+        )
+
+    def _make_provider_voice_mode_item(mode_key: str, mode_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_voice_mode(m))
+
+        return pystray_module.MenuItem(
+            mode_label,
+            _on_select,
+            checked=lambda item, m=mode_key: str(getattr(daemon, "voice_mode", "live") or "live").strip().lower() == m,
+            radio=True,
+        )
+
+    def _cleanup_route_header() -> str:
+        cur_mode = str(getattr(daemon, "dictation_cleanup_mode", "off") or "off").strip().lower()
+        try:
+            route, _uses_cloud = transcript_cleanup_win.resolve_cleanup_destination(cur_mode)
+        except Exception:
+            route = "off" if cur_mode == "off" else "fallback_raw"
+        if route == "cloud":
+            return "Route: Cloud ready (Groq / Gemini)"
+        if route == "local":
+            return "Route: Local (Ollama)"
+        if route == "off":
+            return "Route: Off (Raw)"
+        return "Route: Raw fallback (no backend)"
+
     def _build_provider_items():
+        sep_local = getattr(pystray_module.Menu, "SEPARATOR", None)
         try:
             report = _roles_fn(active_overrides=_collect_tray_provider_overrides(daemon))
         except Exception:
@@ -9335,25 +9459,53 @@ def _create_tray_controller(
             source = str(info.get("selection_source") or "default")
             manual = info.get("manual_selection") or "auto"
             fallbacks = [str(f) for f in (info.get("automatic_fallback") or [])]
-            creds = info.get("credentials") or []
-            cred_parts = [
-                f"{c.get('env')}: {'present' if c.get('present') else 'missing'}"
-                for c in creds
-                if isinstance(c, dict) and c.get("env")
-            ]
-            sub_items = [
-                pystray_module.MenuItem(f"Active: {active_model} ({source})", None, enabled=False),
-                pystray_module.MenuItem(f"Manual: {manual}", None, enabled=False),
-                pystray_module.MenuItem(
-                    f"Fallback: {', '.join(fallbacks) if fallbacks else 'none'}",
-                    None,
-                    enabled=False,
-                ),
-            ]
-            if cred_parts:
-                sub_items.append(
-                    pystray_module.MenuItem("Keys: " + ", ".join(cred_parts), None, enabled=False)
-                )
+            creds = list(info.get("credentials") or [])
+            keys_text = _format_provider_keys(creds)
+
+            if role_key == "transcription":
+                sub_items: list[Any] = [
+                    pystray_module.MenuItem(f"Active: {active_model}", None, enabled=False),
+                ]
+                if keys_text:
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                for b_key, b_label in _TRAY_STT_BACKENDS:
+                    sub_items.append(_make_stt_backend_item(b_key, b_label))
+            elif role_key == "cleanup":
+                sub_items = [
+                    pystray_module.MenuItem(_cleanup_route_header(), None, enabled=False),
+                ]
+                if keys_text:
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                for m_key, m_label in _TRAY_PROVIDER_CLEANUP_MODES:
+                    sub_items.append(_make_provider_cleanup_item(m_key, m_label))
+            elif role_key == "live":
+                sub_items = [
+                    pystray_module.MenuItem(f"Active: {active_model}", None, enabled=False),
+                ]
+                if keys_text:
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                sub_items.append(_make_provider_voice_mode_item("live", "Gemini Live"))
+                sub_items.append(_make_provider_voice_mode_item("classic", "Classic (Fish Audio)"))
+            else:
+                sub_items = [
+                    pystray_module.MenuItem(f"Active: {active_model} ({source})", None, enabled=False),
+                    pystray_module.MenuItem(f"Manual: {manual}", None, enabled=False),
+                    pystray_module.MenuItem(
+                        f"Fallback: {', '.join(fallbacks) if fallbacks else 'none'}",
+                        None,
+                        enabled=False,
+                    ),
+                ]
+                if keys_text:
+                    sub_items.append(
+                        pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False)
+                    )
             items.append(
                 pystray_module.MenuItem(
                     f"{role_label}: {active_model}",
@@ -9394,7 +9546,7 @@ def _create_tray_controller(
                     _answer_writer(payload)
                     launch_fn = getattr(daemon, "_launch_answer_view_if_enabled", None)
                     if callable(launch_fn):
-                        launch_fn()
+                        launch_fn(force=True)
                 logger.info(
                     "[Tray] Quick health check completed: %s",
                     summary.get("short_summary") if isinstance(summary, dict) else "done",
@@ -11333,7 +11485,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 return
             daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
             overlay = circle_ask_win.CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
-            gesture = overlay.run(cancel_event=cancel_ev)
+            try:
+                gesture = overlay.run(cancel_event=cancel_ev, release_event=release_ev)
+            except TypeError:
+                gesture = overlay.run(cancel_event=cancel_ev)
             overlay = None
             if cancel_ev.is_set() or gesture.get("cancelled"):
                 clean_frame = None
@@ -11358,6 +11513,18 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 daemon.cancel_circle_ask()
                 return
             question = spoken_question or DEFAULT_CIRCLE_QUESTION
+            daemon.bus.set_state(
+                "thinking",
+                detail="Reading screen",
+                engine="gemini",
+                activity=HudActivity(
+                    operation_id=f"circle-{gen}",
+                    mode="jori",
+                    domain="screen",
+                    action="read",
+                    phase="running",
+                ).to_dict(),
+            )
             res = daemon.submit_circle_question(
                 pts,
                 question=question,
@@ -11368,14 +11535,21 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 loop=loop,
             )
             clean_frame = None
+            if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
+                daemon.bus.set_state("idle")
             speech = str(res.get("speech_summary") or "").strip()
             if speech and res.get("status") in {"ok", "fallback_text"} and daemon.speak_enabled:
-                daemon.tts.queue_sentence(speech)
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(daemon.tts.queue_sentence, speech)
+                else:
+                    daemon.tts.queue_sentence(speech)
         except Exception as exc:
             logger.warning("[CircleAsk] Worker failed: %s", exc)
         finally:
             overlay = None
             clean_frame = None
+            if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
+                daemon.bus.set_state("idle")
             if not capture_released:
                 with circle_state_lock:
                     should_cancel = (gen == circle_active_gen_ref[0]) and circle_owns_capture_ref[0]

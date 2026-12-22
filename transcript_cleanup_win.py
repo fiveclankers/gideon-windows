@@ -23,6 +23,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import httpx
@@ -699,13 +700,72 @@ def _build_default_local_backend(env: Mapping[str, str], model_override: str) ->
     return _call, model
 
 
+DEFAULT_ENV_FILE = Path.home() / ".config" / "gideon" / "gideon.env"
+
+
+def _read_env_file_readonly(path: Path) -> Dict[str, str]:
+    """Read key=value entries from ``gideon.env`` without mutating ``os.environ``."""
+    out: Dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            key = key.lstrip("\ufeff").strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                out[key] = val
+    except OSError:
+        return {}
+    return out
+
+
+def _effective_runtime_env(
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[Mapping[str, str], bool]:
+    """Return ``(env_mapping, allow_host_key_file)``.
+
+    Explicit ``environ`` dicts (e.g. from unit tests) stay 100% isolated from
+    host config files (``gideon.env`` and ``gemini_keys.txt``).
+    """
+    if environ is not None:
+        return environ, False
+    merged = dict(os.environ)
+    for key, val in _read_env_file_readonly(DEFAULT_ENV_FILE).items():
+        merged.setdefault(key, val)
+    return merged, True
+
+
+def _resolve_gemini_api_key(env: Mapping[str, str], *, allow_key_file: bool = False) -> str:
+    """Resolve Gemini API key from env, falling back to ``gemini_keys.txt`` at live runtime only."""
+    direct = (env.get("GEMINI_API_KEY") or "").strip()
+    if direct:
+        return direct
+    if not allow_key_file:
+        return ""
+    try:
+        from decision_router import gemini_api_keys
+
+        keys = gemini_api_keys()
+        if keys:
+            return str(keys[0]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _build_default_cloud_backend(
     env: Mapping[str, str],
     model_override: str,
+    *,
+    allow_key_file: bool = False,
 ) -> Optional[Tuple[CleanupBackend, str]]:
     custom_url = (env.get("GIDEON_DICTATION_CLEANUP_CLOUD_URL") or "").strip()
     groq_key = (env.get("GROQ_API_KEY") or "").strip()
-    gemini_key = (env.get("GEMINI_API_KEY") or "").strip()
+    gemini_key = _resolve_gemini_api_key(env, allow_key_file=allow_key_file)
     custom_key = (env.get("GIDEON_DICTATION_CLEANUP_API_KEY") or "").strip()
 
     if custom_url:
@@ -774,6 +834,8 @@ def _resolve_route(
     local_backend: Optional[CleanupBackend],
     cloud_backend: Optional[CleanupBackend],
     env: Mapping[str, str],
+    *,
+    allow_key_file: bool = False,
 ) -> Tuple[Optional[CleanupBackend], str, str, bool, str]:
     """Return ``(callable, target_mode, model_name, used_cloud, error_reason)``."""
     if backend is not None:
@@ -790,7 +852,7 @@ def _resolve_route(
     if mode == "cloud":
         if cloud_backend is not None:
             return cloud_backend, "cloud", model_override, True, ""
-        built = _build_default_cloud_backend(env, model_override)
+        built = _build_default_cloud_backend(env, model_override, allow_key_file=allow_key_file)
         if built is None:
             return None, "fallback_raw", model_override, False, "no_cloud_backend"
         return built[0], "cloud", built[1], True, ""
@@ -803,7 +865,7 @@ def _resolve_route(
         return fn, "local", default_model, False, ""
     if cloud_backend is not None:
         return cloud_backend, "cloud", model_override, True, ""
-    built_cloud = _build_default_cloud_backend(env, model_override)
+    built_cloud = _build_default_cloud_backend(env, model_override, allow_key_file=allow_key_file)
     if built_cloud is not None:
         return built_cloud[0], "cloud", built_cloud[1], True, ""
     return None, "fallback_raw", model_override, False, "no_backend_configured"
@@ -818,7 +880,7 @@ def resolve_cleanup_destination(
     cloud_backend: Optional[CleanupBackend] = None,
 ) -> Tuple[str, bool]:
     """Return ``(resolved_route, will_use_cloud)`` before publishing HUD state or invoking cleanup."""
-    env = os.environ if environ is None else environ
+    env, allow_key_file = _effective_runtime_env(environ)
     if isinstance(config_or_mode, CleanupConfig):
         resolved_mode = _normalize_mode(config_or_mode.mode)
         model_override = config_or_mode.model.strip()
@@ -834,7 +896,13 @@ def resolve_cleanup_destination(
         return ("off", False)
 
     chosen_fn, target_mode, _route_model, default_cloud, _route_err = _resolve_route(
-        resolved_mode, model_override, backend, local_backend, cloud_backend, env
+        resolved_mode,
+        model_override,
+        backend,
+        local_backend,
+        cloud_backend,
+        env,
+        allow_key_file=allow_key_file,
     )
     if chosen_fn is None:
         return (target_mode, False)
@@ -859,7 +927,7 @@ def cleanup_transcript(
 ) -> CleanupResult:
     """Optionally clean a dictated transcript with hard guardrails and bounded wait."""
     start = time.monotonic()
-    env = os.environ if environ is None else environ
+    env, allow_key_file = _effective_runtime_env(environ)
     cfg = load_cleanup_config(env)
 
     resolved_mode = _normalize_mode(mode) if mode is not None else cfg.mode
@@ -905,7 +973,13 @@ def cleanup_transcript(
         )
 
     chosen_fn, target_mode, route_model, default_cloud, route_err = _resolve_route(
-        resolved_mode, resolved_model, backend, local_backend, cloud_backend, env
+        resolved_mode,
+        resolved_model,
+        backend,
+        local_backend,
+        cloud_backend,
+        env,
+        allow_key_file=allow_key_file,
     )
     if chosen_fn is None:
         return CleanupResult(

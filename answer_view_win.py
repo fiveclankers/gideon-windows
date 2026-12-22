@@ -760,21 +760,22 @@ def render_answer_html(doc_or_payload: AnswerDocument | dict[str, Any] | str) ->
 <style>
   :root {{
     color-scheme: dark;
-    --bg: #0f1218;
-    --surface: #171b24;
-    --border: #272f3f;
-    --text: #e6edf3;
-    --muted: #9aa6b8;
-    --accent: #58a6ff;
-    --banner: #1a2638;
+    --bg: #0A0A0D;
+    --surface: #14151B;
+    --chip: #1A1C24;
+    --border: #262834;
+    --text: #F4F6FA;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --banner: #141B26;
   }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
-    padding: 20px;
+    padding: 24px;
     background: var(--bg);
     color: var(--text);
-    font: 15px/1.55 "Segoe UI", "Cambria Math", system-ui, sans-serif;
+    font: 15px/1.6 "Segoe UI Variable Text", "Segoe UI", "Cambria Math", system-ui, sans-serif;
   }}
   .wrap {{ max-width: 780px; margin: 0 auto; }}
   header {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }}
@@ -1096,16 +1097,91 @@ def create_default_pipe_callbacks(
 # Persistent Scrollable Dark-Mode Tkinter Viewer
 # ---------------------------------------------------------------------------
 
-class AnswerViewApp:
-    """Persistent dark-mode Tkinter answer window synced with ``answer_view.json``."""
+def _apply_win11_dwm_style(root: Any) -> None:
+    """Best-effort Win11 DWM dark mode, rounded corners, and subtle border."""
+    if sys.platform != "win32":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = int(root.winfo_id())
+        if hwnd <= 0:
+            return
+        user32 = ctypes.windll.user32
+        parent = int(user32.GetParent(hwnd) or 0)
+        target_hwnd = parent if parent > 0 else hwnd
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        dark = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(target_hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        # DWMWA_WINDOW_CORNER_PREFERENCE = 33 -> DWMWCP_ROUND = 2
+        round_pref = ctypes.c_int(2)
+        dwmapi.DwmSetWindowAttribute(target_hwnd, 33, ctypes.byref(round_pref), ctypes.sizeof(round_pref))
+        # DWMWA_BORDER_COLOR = 34 -> COLORREF 0x00BBGGRR for #262834 => 0x00342826
+        border_color = ctypes.c_int(0x00342826)
+        dwmapi.DwmSetWindowAttribute(target_hwnd, 34, ctypes.byref(border_color), ctypes.sizeof(border_color))
+    except Exception:
+        pass
 
-    BG = "#0f1218"
-    SURFACE = "#171b24"
-    BORDER = "#272f3f"
-    TEXT = "#e6edf3"
-    MUTED = "#9aa6b8"
-    ACCENT = "#58a6ff"
-    BANNER = "#1a2638"
+
+def _short_crop_pill(attachment: Optional[dict[str, Any]]) -> str:
+    """Return compact pill text (e.g., ``1 crop``) for the question chip."""
+    if not isinstance(attachment, dict) or not attachment:
+        return ""
+    explicit = _safe_str(attachment.get("label"))
+    if explicit:
+        low = explicit.lower()
+        if "1 crop" in low:
+            return "1 crop"
+        return explicit[:22]
+    return "1 crop"
+
+
+def _get_work_area() -> Optional[tuple[int, int, int, int]]:
+    """Return ``(left, top, right, bottom)`` of primary Windows monitor work area."""
+    if sys.platform != "win32":
+        return None
+    try:
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rect = _RECT()
+        # SPI_GETWORKAREA = 0x0030
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
+
+
+class AnswerViewApp:
+    """Frameless obsidian popover Tkinter viewer synced with ``answer_view.json``."""
+
+    BG = "#0A0A0D"
+    SURFACE = "#14151B"
+    CHIP = "#1A1C24"
+    BORDER = "#262834"
+    TEXT = "#F4F6FA"
+    MUTED = "#94A3B8"
+    ACCENT = "#38BDF8"
+    BANNER = "#141B26"
+    QUESTION_BG = "#161820"
+    EQ_BG = "#0F1016"
+
+    DEFAULT_WIDTH = 460
+    DEFAULT_HEIGHT = 540
 
     def __init__(
         self,
@@ -1131,56 +1207,170 @@ class AnswerViewApp:
         self._topmost_after_id: Any = None
         self._dismiss_called: bool = False
         self._circle_controls_shown: bool = False
+        self._drag_offset: tuple[int, int] = (0, 0)
+        self._font_family: str = "Segoe UI Variable Text"
         self.followup_entry: Any = None
         self.ask_btn: Any = None
         self.stop_btn: Any = None
+        self.close_btn: Any = None
         self._doc: AnswerDocument = doc or read_answer_state(path=self.state_path) or AnswerDocument(title="GIDEON Answer")
 
         self.root = tk.Tk()
         self.root.title("GIDEON — Answer View")
-        self.root.geometry("680x560")
-        self.root.minsize(420, 320)
-        self.root.configure(bg=self.BG)
+        try:
+            self.root.overrideredirect(True)
+        except Exception:
+            pass
+        self._position_popover()
+        self.root.minsize(380, 280)
+        self.root.configure(bg=self.BORDER)
         self.root.attributes("-topmost", False)
         self.root.bind("<Escape>", lambda _e: self.dismiss())
         self.root.protocol("WM_DELETE_WINDOW", self.dismiss)
 
         self._build_ui()
+        _apply_win11_dwm_style(self.root)
         self.update_document(self._doc)
         self.bring_to_front()
         if self.poll_state_ms > 0:
             self._schedule_poll()
 
+    def _position_popover(self) -> None:
+        w, h = self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT
+        work = _get_work_area()
+        if work is not None:
+            left, top, right, bottom = work
+            x = max(left + 16, right - w - 28)
+            y = max(top + 16, min(top + 48, bottom - h - 24))
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+            return
+        try:
+            sw = int(self.root.winfo_screenwidth())
+            sh = int(self.root.winfo_screenheight())
+            x = max(16, sw - w - 28)
+            y = max(16, min(48, sh - h - 48))
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            self.root.geometry(f"{w}x{h}")
+
+    def _font(self, size: int, weight: str = "") -> tuple[Any, ...]:
+        if weight:
+            return (self._font_family, size, weight)
+        return (self._font_family, size)
+
+    def _start_drag(self, event: Any) -> None:
+        try:
+            self._drag_offset = (
+                int(event.x_root) - int(self.root.winfo_x()),
+                int(event.y_root) - int(self.root.winfo_y()),
+            )
+        except Exception:
+            self._drag_offset = (0, 0)
+
+    def _on_drag(self, event: Any) -> None:
+        try:
+            dx, dy = self._drag_offset
+            nx = int(event.x_root) - dx
+            ny = int(event.y_root) - dy
+            self.root.geometry(f"+{nx}+{ny}")
+        except Exception:
+            pass
+
     def _build_ui(self) -> None:
         tk = self._tk
-        # Header
-        self.header_frame = tk.Frame(self.root, bg=self.BG, padx=16, pady=12)
+        # Outer 1px obsidian border shell
+        self.shell_frame = tk.Frame(self.root, bg=self.BG, highlightthickness=0, bd=0)
+        self.shell_frame.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Frameless draggable top bar: luminous orb | title | stop | close
+        self.header_frame = tk.Frame(self.shell_frame, bg=self.BG, padx=16, pady=12)
         self.header_frame.pack(fill="x")
+        self.header_frame.bind("<ButtonPress-1>", self._start_drag)
+        self.header_frame.bind("<B1-Motion>", self._on_drag)
+
+        orb = tk.Canvas(
+            self.header_frame,
+            width=22,
+            height=22,
+            bg=self.BG,
+            highlightthickness=0,
+            bd=0,
+        )
+        orb.pack(side="left", padx=(0, 10))
+        if hasattr(orb, "create_oval"):
+            orb.create_oval(1, 1, 21, 21, fill="#0D223A", outline="#1E4E79", width=1)
+            orb.create_oval(4, 4, 18, 18, fill="#1D6FA5", outline="")
+            orb.create_oval(6, 5, 13, 12, fill=self.ACCENT, outline="")
+            orb.create_oval(8, 6, 11, 9, fill="#E0F2FE", outline="")
+        orb.bind("<ButtonPress-1>", self._start_drag)
+        orb.bind("<B1-Motion>", self._on_drag)
+        self.orb_canvas = orb
+
         self.title_lbl = tk.Label(
             self.header_frame,
             text="",
             bg=self.BG,
             fg=self.TEXT,
-            font=("Segoe UI", 14, "bold"),
+            font=self._font(11, "bold"),
             anchor="w",
         )
         self.title_lbl.pack(side="left", fill="x", expand=True)
+        self.title_lbl.bind("<ButtonPress-1>", self._start_drag)
+        self.title_lbl.bind("<B1-Motion>", self._on_drag)
+
         self.badge_lbl = tk.Label(
             self.header_frame,
             text="",
-            bg="#142235",
-            fg="#8ec5ff",
-            font=("Segoe UI", 9),
-            padx=8,
-            pady=3,
+            bg=self.CHIP,
+            fg=self.MUTED,
+            font=self._font(8),
+            padx=7,
+            pady=2,
         )
 
-        # Scrollable content area
-        body_outer = tk.Frame(self.root, bg=self.BG)
-        body_outer.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        # Header action controls (right side): sleek Stop square & Close ×
+        self.close_btn = tk.Button(
+            self.header_frame,
+            text="×",
+            command=self.dismiss,
+            bg=self.BG,
+            fg=self.MUTED,
+            activebackground=self.CHIP,
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            font=self._font(13),
+            padx=6,
+            pady=0,
+            cursor="hand2",
+        )
+        self.close_btn.pack(side="right", padx=(4, 0))
 
-        self.canvas = tk.Canvas(body_outer, bg=self.BG, highlightthickness=0)
-        self.scrollbar = tk.Scrollbar(body_outer, orient="vertical", command=self.canvas.yview)
+        if self.on_stop is not None:
+            self.stop_btn = tk.Button(
+                self.header_frame,
+                text="■",
+                command=self.on_stop,
+                bg=self.CHIP,
+                fg=self.TEXT,
+                activebackground=self.BORDER,
+                activeforeground=self.TEXT,
+                disabledforeground="#475569",
+                relief="flat",
+                bd=0,
+                font=self._font(8),
+                padx=7,
+                pady=4,
+                cursor="hand2",
+            )
+            self.stop_btn.pack(side="right", padx=(6, 2))
+
+        # Scrollable content area (mouse-wheel scrolling — zero classic grey scrollbar!)
+        body_outer = tk.Frame(self.shell_frame, bg=self.BG)
+        body_outer.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+
+        self.canvas = tk.Canvas(body_outer, bg=self.BG, highlightthickness=0, bd=0)
+        self.scrollbar = None
         self.content_frame = tk.Frame(self.canvas, bg=self.BG)
         self.content_frame.bind(
             "<Configure>",
@@ -1191,107 +1381,124 @@ class AnswerViewApp:
             "<Configure>",
             lambda e: self.canvas.itemconfigure(self._canvas_win, width=e.width),
         )
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
         self.canvas.bind_all(
             "<MouseWheel>",
             lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
         )
 
-        # Pinned footer controls
-        self.footer_container = tk.Frame(self.root, bg=self.SURFACE)
+        # Pinned footer container separated by a crisp 1px border hairline
+        self.footer_container = tk.Frame(self.shell_frame, bg=self.BG)
         self.footer_container.pack(fill="x", side="bottom")
+
+        tk.Frame(self.footer_container, bg=self.BORDER, height=1).pack(fill="x")
 
         self.status_lbl = tk.Label(
             self.footer_container,
             text="",
-            bg="#2b2113",
-            fg="#f3c969",
-            font=("Segoe UI", 9),
+            bg="#261D12",
+            fg="#F6C86E",
+            font=self._font(9),
             anchor="w",
             justify="left",
-            wraplength=640,
-            padx=12,
-            pady=5,
+            wraplength=420,
+            padx=16,
+            pady=6,
         )
 
-        footer = tk.Frame(self.footer_container, bg=self.SURFACE, padx=12, pady=10)
+        footer = tk.Frame(self.footer_container, bg=self.BG, padx=16, pady=10)
         footer.pack(fill="x")
         self.footer = footer
 
-        self.circle_controls_frame = tk.Frame(footer, bg=self.SURFACE)
-
-        if self.on_submit_followup is not None:
-            self.followup_var = tk.StringVar()
-            self.followup_entry = tk.Entry(
-                self.circle_controls_frame,
-                textvariable=self.followup_var,
-                bg=self.BG,
-                fg=self.TEXT,
-                insertbackground=self.TEXT,
-                relief="flat",
-                font=("Segoe UI", 10),
-            )
-            self.followup_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
-            self.followup_entry.bind("<Return>", lambda _e: self._submit_followup())
-            self.ask_btn = tk.Button(
-                self.circle_controls_frame,
-                text="Ask",
-                command=self._submit_followup,
-                bg=self.ACCENT,
-                fg="#0b1220",
-                relief="flat",
-                padx=10,
-                pady=4,
-            )
-            self.ask_btn.pack(side="left", padx=(0, 6))
-
-        if self.on_stop is not None:
-            self.stop_btn = tk.Button(
-                self.circle_controls_frame,
-                text="Stop",
-                command=self.on_stop,
-                bg="#5c2329",
-                fg=self.TEXT,
-                relief="flat",
-                padx=10,
-                pady=4,
-            )
-            self.stop_btn.pack(side="left", padx=(0, 6))
-
-        self.btn_right = tk.Frame(footer, bg=self.SURFACE)
-        self.btn_right.pack(side="right")
+        # Action pill row: "↗ Open answer" + subtle "Copy"
+        self.btn_right = tk.Frame(footer, bg=self.BG)
+        self.btn_right.pack(side="top", fill="x")
+        tk.Button(
+            self.btn_right,
+            text="↗ Open answer",
+            command=self.open_full_view,
+            bg=self.CHIP,
+            fg=self.TEXT,
+            activebackground=self.BORDER,
+            activeforeground=self.TEXT,
+            relief="flat",
+            bd=0,
+            highlightbackground=self.BORDER,
+            highlightthickness=1,
+            font=self._font(9),
+            padx=11,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="left")
         tk.Button(
             self.btn_right,
             text="Copy",
             command=self.copy_text,
-            bg=self.BORDER,
-            fg=self.TEXT,
+            bg=self.BG,
+            fg=self.MUTED,
+            activebackground=self.CHIP,
+            activeforeground=self.TEXT,
             relief="flat",
-            padx=10,
-            pady=4,
-        ).pack(side="left", padx=(0, 6))
-        tk.Button(
-            self.btn_right,
-            text="Open Full View",
-            command=self.open_full_view,
-            bg=self.BORDER,
-            fg=self.TEXT,
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).pack(side="left", padx=(0, 6))
-        tk.Button(
-            self.btn_right,
-            text="Dismiss",
-            command=self.dismiss,
-            bg=self.BORDER,
-            fg=self.TEXT,
-            relief="flat",
-            padx=10,
-            pady=4,
-        ).pack(side="left")
+            bd=0,
+            font=self._font(9),
+            padx=9,
+            pady=5,
+            cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
+
+        # Follow-up input row (shown only when a circle attachment is active)
+        self.circle_controls_frame = tk.Frame(footer, bg=self.BG)
+
+        if self.on_submit_followup is not None:
+            self.followup_var = tk.StringVar()
+            tk.Label(
+                self.circle_controls_frame,
+                text="Ask a follow-up...",
+                bg=self.BG,
+                fg=self.MUTED,
+                font=self._font(8),
+                anchor="w",
+            ).pack(fill="x", pady=(0, 3))
+            input_shell = tk.Frame(
+                self.circle_controls_frame,
+                bg=self.SURFACE,
+                highlightbackground=self.BORDER,
+                highlightthickness=1,
+                padx=8,
+                pady=3,
+            )
+            input_shell.pack(fill="x")
+            self.followup_entry = tk.Entry(
+                input_shell,
+                textvariable=self.followup_var,
+                bg=self.SURFACE,
+                fg=self.TEXT,
+                insertbackground=self.ACCENT,
+                disabledbackground=self.SURFACE,
+                disabledforeground=self.MUTED,
+                relief="flat",
+                bd=0,
+                font=self._font(9),
+            )
+            self.followup_entry.pack(side="left", fill="x", expand=True, padx=(2, 6), ipady=4)
+            self.followup_entry.bind("<Return>", lambda _e: self._submit_followup())
+            self.ask_btn = tk.Button(
+                input_shell,
+                text="Ask",
+                command=self._submit_followup,
+                bg=self.ACCENT,
+                fg="#06101A",
+                activebackground="#7DD3FC",
+                activeforeground="#06101A",
+                disabledforeground="#475569",
+                relief="flat",
+                bd=0,
+                font=self._font(9, "bold"),
+                padx=10,
+                pady=3,
+                cursor="hand2",
+            )
+            self.ask_btn.pack(side="right")
 
     def _set_circle_controls_visible(self, visible: bool) -> None:
         if not (self.on_submit_followup is not None or self.on_stop is not None):
@@ -1302,10 +1509,10 @@ class AnswerViewApp:
         if self.ask_btn is not None:
             self.ask_btn.configure(state=state)
         if self.stop_btn is not None:
-            self.stop_btn.configure(state=state)
+            self.stop_btn.configure(state=state, bg=self.CHIP if visible else self.BG)
         if visible:
             if not self._circle_controls_shown:
-                self.circle_controls_frame.pack(side="left", fill="x", expand=True, before=self.btn_right)
+                self.circle_controls_frame.pack(side="top", fill="x", pady=(10, 0))
                 self._circle_controls_shown = True
         else:
             if self._circle_controls_shown:
@@ -1318,8 +1525,8 @@ class AnswerViewApp:
             self.status_lbl.configure(text="")
             self.status_lbl.pack_forget()
             return
-        bg = "#351c20" if is_error else "#2b2113"
-        fg = "#ffb4b4" if is_error else "#f3c969"
+        bg = "#2A1418" if is_error else "#261D12"
+        fg = "#FCA5A5" if is_error else "#F6C86E"
         self.status_lbl.configure(text=text, bg=bg, fg=fg)
         self.status_lbl.pack(fill="x", before=self.footer)
 
@@ -1387,85 +1594,139 @@ class AnswerViewApp:
         self.title_lbl.configure(text=self._doc.title or "Answer")
 
         att_text = _attachment_label(self._doc.attachment)
-        if att_text:
-            self.badge_lbl.configure(text=att_text)
-            self.badge_lbl.pack(side="right")
+        pill_text = _short_crop_pill(self._doc.attachment)
+        if att_text and not self._doc.question:
+            self.badge_lbl.configure(text=pill_text or att_text)
+            self.badge_lbl.pack(side="right", padx=(6, 4))
         else:
             self.badge_lbl.pack_forget()
 
         for child in self.content_frame.winfo_children():
             child.destroy()
 
+        # Top question chip (#161820) with subtle "1 crop" pill when attachment is active
         if self._doc.question:
-            tk.Label(
+            q_chip = tk.Frame(
                 self.content_frame,
+                bg=self.QUESTION_BG,
+                highlightbackground=self.BORDER,
+                highlightthickness=1,
+                padx=14,
+                pady=10,
+            )
+            q_chip.pack(fill="x", pady=(0, 14))
+            tk.Label(
+                q_chip,
                 text=self._doc.question,
-                bg=self.BG,
-                fg=self.MUTED,
-                font=("Segoe UI", 10),
-                wraplength=620,
+                bg=self.QUESTION_BG,
+                fg=self.TEXT,
+                font=self._font(10),
+                wraplength=310 if pill_text else 390,
                 justify="left",
                 anchor="w",
-            ).pack(fill="x", pady=(0, 8))
+            ).pack(side="left", fill="x", expand=True)
+            if pill_text:
+                tk.Label(
+                    q_chip,
+                    text=pill_text,
+                    bg=self.CHIP,
+                    fg=self.MUTED,
+                    font=self._font(8),
+                    padx=8,
+                    pady=2,
+                ).pack(side="right", padx=(8, 0))
 
+        # Short answer highlight with thin accent bar
         if self._doc.short_answer:
-            banner = tk.Frame(self.content_frame, bg=self.BANNER, padx=12, pady=8)
-            banner.pack(fill="x", pady=(0, 10))
+            banner = tk.Frame(
+                self.content_frame,
+                bg=self.BANNER,
+                highlightbackground="#1F344D",
+                highlightthickness=1,
+            )
+            banner.pack(fill="x", pady=(0, 12))
+            tk.Frame(banner, bg=self.ACCENT, width=3).pack(side="left", fill="y")
             tk.Label(
                 banner,
                 text=self._doc.short_answer,
                 bg=self.BANNER,
                 fg=self.TEXT,
-                font=("Segoe UI", 11, "bold"),
-                wraplength=600,
+                font=self._font(10, "bold"),
+                wraplength=390,
                 justify="left",
                 anchor="w",
-            ).pack(fill="x")
+                padx=12,
+                pady=9,
+            ).pack(side="left", fill="x", expand=True)
 
+        # Clean numbered file rows (# | Name | Size) with subtle horizontal dividers
         if self._doc.items:
-            tbl = tk.Frame(self.content_frame, bg=self.SURFACE, padx=10, pady=8)
-            tbl.pack(fill="x", pady=(0, 10))
-            tk.Label(tbl, text="#", bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 9, "bold"), width=4, anchor="w").grid(row=0, column=0, sticky="w", padx=4, pady=3)
-            tk.Label(tbl, text="Name", bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 9, "bold"), anchor="w").grid(row=0, column=1, sticky="w", padx=4, pady=3)
-            tk.Label(tbl, text="Size", bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 9, "bold"), width=10, anchor="e").grid(row=0, column=2, sticky="e", padx=4, pady=3)
-            tbl.columnconfigure(1, weight=1)
-            for row_i, item in enumerate(self._doc.items, start=1):
-                tk.Label(tbl, text=str(item.index), bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 10), anchor="w").grid(row=row_i, column=0, sticky="w", padx=4, pady=3)
-                tk.Label(tbl, text=item.name, bg=self.SURFACE, fg=self.TEXT, font=("Segoe UI", 10), anchor="w", justify="left", wraplength=440).grid(row=row_i, column=1, sticky="w", padx=4, pady=3)
-                tk.Label(tbl, text=item.size, bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 10), anchor="e").grid(row=row_i, column=2, sticky="e", padx=4, pady=3)
-
-        if self._doc.prose:
-            card = tk.Frame(self.content_frame, bg=self.SURFACE, padx=12, pady=10)
-            card.pack(fill="x", pady=(0, 10))
-            tk.Label(
-                card,
-                text=self._doc.prose,
+            tbl = tk.Frame(
+                self.content_frame,
                 bg=self.SURFACE,
+                highlightbackground=self.BORDER,
+                highlightthickness=1,
+                padx=10,
+                pady=6,
+            )
+            tbl.pack(fill="x", pady=(0, 12))
+            hdr = tk.Frame(tbl, bg=self.SURFACE)
+            hdr.pack(fill="x", pady=(2, 4))
+            tk.Label(hdr, text="#", bg=self.SURFACE, fg=self.MUTED, font=self._font(8, "bold"), width=3, anchor="w").pack(side="left", padx=(2, 4))
+            tk.Label(hdr, text="NAME", bg=self.SURFACE, fg=self.MUTED, font=self._font(8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+            tk.Label(hdr, text="SIZE", bg=self.SURFACE, fg=self.MUTED, font=self._font(8, "bold"), width=8, anchor="e").pack(side="right", padx=(4, 2))
+            for idx_pos, item in enumerate(self._doc.items):
+                tk.Frame(tbl, bg=self.BORDER, height=1).pack(fill="x")
+                row = tk.Frame(tbl, bg=self.SURFACE)
+                row.pack(fill="x", pady=5)
+                tk.Label(row, text=str(item.index), bg=self.SURFACE, fg=self.MUTED, font=self._font(9), width=3, anchor="w").pack(side="left", padx=(2, 4))
+                tk.Label(row, text=item.name, bg=self.SURFACE, fg=self.TEXT, font=self._font(9), anchor="w", justify="left", wraplength=280).pack(side="left", fill="x", expand=True)
+                tk.Label(row, text=item.size, bg=self.SURFACE, fg=self.MUTED, font=self._font(9), width=8, anchor="e").pack(side="right", padx=(4, 2))
+
+        # Clean scrollable body prose directly on pure obsidian ground
+        if self._doc.prose:
+            tk.Label(
+                self.content_frame,
+                text=self._doc.prose,
+                bg=self.BG,
                 fg=self.TEXT,
-                font=("Segoe UI", 10),
-                wraplength=600,
+                font=self._font(10),
+                wraplength=416,
                 justify="left",
                 anchor="w",
-            ).pack(fill="x")
+            ).pack(fill="x", pady=(0, 12))
 
+        # Crisp Cambria Math equation blocks
         if self._doc.equations:
-            eq_card = tk.Frame(self.content_frame, bg=self.SURFACE, padx=12, pady=10)
-            eq_card.pack(fill="x", pady=(0, 10))
             for eq in self._doc.equations:
                 if eq.label:
-                    tk.Label(eq_card, text=eq.label, bg=self.SURFACE, fg=self.MUTED, font=("Segoe UI", 9), anchor="w").pack(fill="x")
+                    tk.Label(
+                        self.content_frame,
+                        text=eq.label,
+                        bg=self.BG,
+                        fg=self.MUTED,
+                        font=self._font(8),
+                        anchor="w",
+                    ).pack(fill="x", pady=(2, 3))
+                eq_box = tk.Frame(
+                    self.content_frame,
+                    bg=self.EQ_BG,
+                    highlightbackground=self.BORDER,
+                    highlightthickness=1,
+                    padx=12,
+                    pady=10,
+                )
+                eq_box.pack(fill="x", pady=(0, 10))
                 tk.Label(
-                    eq_card,
+                    eq_box,
                     text=format_latex_unicode(eq.latex),
-                    bg="#10141c",
+                    bg=self.EQ_BG,
                     fg=self.TEXT,
                     font=("Cambria Math", 12),
-                    padx=10,
-                    pady=8,
                     anchor="w",
                     justify="left",
-                    wraplength=580,
-                ).pack(fill="x", pady=(2, 6))
+                    wraplength=390,
+                ).pack(fill="x")
 
         if self._doc.note:
             tk.Label(
@@ -1473,11 +1734,11 @@ class AnswerViewApp:
                 text=self._doc.note,
                 bg=self.BG,
                 fg=self.MUTED,
-                font=("Segoe UI", 9),
-                wraplength=620,
+                font=self._font(8),
+                wraplength=416,
                 justify="left",
                 anchor="w",
-            ).pack(fill="x", pady=(4, 0))
+            ).pack(fill="x", pady=(2, 4))
 
         self.canvas.yview_moveto(0.0)
         self._set_circle_controls_visible(_has_active_circle_attachment(self._doc))

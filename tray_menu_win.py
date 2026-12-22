@@ -494,6 +494,65 @@ def validate_cleanup_mode(raw: Any, default: str = "off") -> str:
 # ---------------------------------------------------------------------------
 
 
+def _count_gemini_key_file(path: Optional[Path]) -> int:
+    """Count non-comment key lines in a Gemini key-pool file without returning or storing values."""
+    if path is None:
+        return 0
+    try:
+        from decision_router import _read_keys_file
+
+        return len(_read_keys_file(path))
+    except Exception:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return 0
+        count = 0
+        for line in text.splitlines():
+            if line.split("#", 1)[0].strip():
+                count += 1
+        return count
+
+
+def _probe_gemini_key_count(
+    environ: Optional[Mapping[str, str]],
+    *,
+    gemini_key_count: Optional[int] = None,
+) -> tuple[int, int]:
+    """Return ``(key_file_count, total_runtime_gemini_count)`` without storing key text.
+
+    When ``environ`` is explicitly supplied (e.g. in unit tests), never silently
+    probe the host's ``~/.config/gideon/gemini_keys.txt`` unless
+    ``gemini_key_count`` is explicitly passed or ``GIDEON_GEMINI_KEYS_FILE`` is
+    set inside ``environ``.
+    """
+    if gemini_key_count is not None:
+        n = max(0, int(gemini_key_count))
+        return n, n
+
+    if environ is not None:
+        raw_path = str(environ.get("GIDEON_GEMINI_KEYS_FILE") or "").strip()
+        if not raw_path:
+            return 0, 0
+        n = _count_gemini_key_file(Path(raw_path).expanduser())
+        return n, n
+
+    # Live runtime (environ is None): probe decision_router for key-file count only.
+    file_count = 0
+    total_count = 0
+    try:
+        import decision_router
+
+        file_path = decision_router.gemini_keys_file_path()
+        file_count = _count_gemini_key_file(file_path)
+        total_count = len(decision_router.gemini_api_keys())
+    except Exception:
+        fallback_path = Path.home() / ".config" / "gideon" / "gemini_keys.txt"
+        file_count = _count_gemini_key_file(fallback_path)
+        total_count = file_count
+    return file_count, max(file_count, total_count)
+
+
 def _parse_role_override(raw: Any, known_secrets: Sequence[str]) -> dict[str, Any]:
     if raw is None:
         return {}
@@ -504,7 +563,7 @@ def _parse_role_override(raw: Any, known_secrets: Sequence[str]) -> dict[str, An
         return {}
 
     out: dict[str, Any] = {}
-    for key in ("manual_selection", "actual_active_model", "provider"):
+    for key in ("manual_selection", "actual_active_model", "provider", "backend"):
         if key in raw and raw[key] is not None:
             cleaned = _safe_non_secret_model(raw[key], known_secrets=known_secrets)
             if cleaned:
@@ -524,12 +583,14 @@ def inspect_provider_roles(
     active_overrides: Optional[Mapping[str, Any]] = None,
     *,
     env_file: Any = _UNSET,
+    gemini_key_count: Optional[int] = None,
 ) -> dict[str, Any]:
     """Introspect configured providers, models, and credential presence by role.
 
-    Strictly checks credential *presence* (``bool(val.strip())``) from ``environ``
-    and/or ``gideon.env``. Never scans ``PATH`` for keys and never returns, formats,
-    or logs any secret value or substring.
+    Strictly checks credential *presence* (and count for ``gemini_keys.txt``)
+    from ``environ``, ``gideon.env``, and—when ``environ is None``—the Gemini
+    key-pool file via ``decision_router.gemini_api_keys()``. Never scans ``PATH``
+    for keys and never returns, formats, or logs any secret value or substring.
     """
     env = _effective_env(environ, env_file=env_file)
     known_secrets = _collect_env_secrets(env)
@@ -538,13 +599,31 @@ def inspect_provider_roles(
     cred_present: dict[str, bool] = {
         var: _key_present(env, var) for var in _KNOWN_CREDENTIAL_ENV_VARS
     }
-    has_gemini = cred_present["GEMINI_API_KEY"] or cred_present["GEMINI_API_KEYS"]
+    file_gemini_count, total_gemini_count = _probe_gemini_key_count(
+        environ,
+        gemini_key_count=gemini_key_count,
+    )
+    if file_gemini_count > 0:
+        cred_present["gemini_keys.txt"] = True
+    has_gemini = (
+        cred_present["GEMINI_API_KEY"]
+        or cred_present["GEMINI_API_KEYS"]
+        or file_gemini_count > 0
+        or total_gemini_count > 0
+    )
     has_groq = cred_present["GROQ_API_KEY"]
     has_fish = cred_present["FISH_API_KEY"]
     has_cleanup_custom = cred_present["GIDEON_DICTATION_CLEANUP_API_KEY"]
 
     def _cred_list(*names: str) -> list[dict[str, Any]]:
-        return [{"env": n, "present": bool(cred_present.get(n, False))} for n in names]
+        out: list[dict[str, Any]] = []
+        for n in names:
+            if n == "gemini_keys.txt":
+                if file_gemini_count > 0:
+                    out.append({"env": "gemini_keys.txt", "present": True, "count": file_gemini_count})
+            else:
+                out.append({"env": n, "present": bool(cred_present.get(n, False))})
+        return out
 
     def _resolve_role(
         role: str,
@@ -604,41 +683,64 @@ def inspect_provider_roles(
         }
 
     # --- 1. Transcription (STT) ---
-    stt_backend = _safe_non_secret_model(env.get("GIDEON_STT_BACKEND"), known_secrets=known_secrets).lower()
+    stt_ov = _parse_role_override(overrides.get("transcription"), known_secrets)
+    stt_backend = (
+        _safe_non_secret_model(overrides.get("stt_backend") or stt_ov.get("backend"), known_secrets=known_secrets).lower()
+        or _safe_non_secret_model(env.get("GIDEON_STT_BACKEND"), known_secrets=known_secrets).lower()
+        or "auto"
+    )
     groq_stt_model = _safe_non_secret_model(env.get("GIDEON_GROQ_STT_MODEL"), known_secrets=known_secrets) or "whisper-large-v3"
+    live_stt_env = str(env.get("GIDEON_LIVE_STT_ENABLED", "") or "").strip().lower()
+    live_stt_disabled = live_stt_env in {"0", "false", "no", "off"}
+
     stt_manual: Optional[str] = None
-    if stt_backend == "groq":
+    if stt_backend == "live":
+        stt_manual = "gemini-transcribe-live-1"
+    elif stt_backend == "groq":
         stt_manual = f"{groq_stt_model} (groq)"
     elif stt_backend == "whispercpp":
-        stt_manual = "whispercpp (local)"
+        stt_manual = "whisper.cpp"
     elif stt_backend and stt_backend != "auto":
         stt_manual = stt_backend
 
-    stt_fallbacks: list[str] = []
-    if has_groq:
-        stt_fallbacks.append(f"{groq_stt_model} (groq)")
-    stt_fallbacks.append("whispercpp (local)")
-    if stt_backend == "groq" and has_groq:
+    if stt_backend == "live":
+        stt_default = "gemini-transcribe-live-1"
+        stt_fallbacks = [m for m in (f"{groq_stt_model} (groq)" if has_groq else "", "whisper.cpp") if m]
+        stt_provider = "gemini"
+    elif stt_backend == "groq":
         stt_default = f"{groq_stt_model} (groq)"
-    elif has_gemini:
-        stt_default = "models/gemini-transcribe-live-1"
+        stt_fallbacks = ["whisper.cpp"]
+        stt_provider = "groq"
+    elif stt_backend == "whispercpp":
+        stt_default = "whisper.cpp"
+        stt_fallbacks = []
+        stt_provider = "local"
+    elif has_gemini and not live_stt_disabled:
+        stt_default = "gemini-transcribe-live-1"
+        stt_fallbacks = [m for m in (f"{groq_stt_model} (groq)" if has_groq else "", "whisper.cpp") if m]
+        stt_provider = "gemini"
     elif has_groq:
         stt_default = f"{groq_stt_model} (groq)"
+        stt_fallbacks = ["whisper.cpp"]
+        stt_provider = "groq"
     else:
-        stt_default = "whispercpp (local)"
+        stt_default = "whisper.cpp"
+        stt_fallbacks = []
+        stt_provider = "local"
 
     transcription = _resolve_role(
         role="transcription",
         label="Transcription",
-        provider="gemini" if has_gemini else ("groq" if has_groq else "local"),
-        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "GROQ_API_KEY"),
+        provider=stt_provider,
+        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt", "GROQ_API_KEY"),
         any_present=has_gemini or has_groq,
         manual_env=stt_manual,
         default_model=stt_default,
         fallback_chain=stt_fallbacks,
-        options=["auto", "models/gemini-transcribe-live-1", f"{groq_stt_model} (groq)", "whispercpp (local)"],
+        options=["auto", "gemini-transcribe-live-1", f"{groq_stt_model} (groq)", "whisper.cpp"],
         allow_local_without_key=True,
     )
+    transcription["backend"] = stt_backend
 
     # --- 2. Live ---
     live_manual = _safe_non_secret_model(env.get("GIDEON_LIVE_MODEL"), known_secrets=known_secrets) or None
@@ -646,7 +748,7 @@ def inspect_provider_roles(
         role="live",
         label="Live Voice",
         provider="gemini",
-        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS"),
+        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt"),
         any_present=has_gemini,
         manual_env=live_manual,
         default_model=_DEFAULT_LIVE_MODEL,
@@ -662,7 +764,7 @@ def inspect_provider_roles(
         role="routing",
         label="Routing",
         provider="gemini" if has_gemini else "local",
-        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS"),
+        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt"),
         any_present=has_gemini,
         manual_env=routing_manual,
         default_model="gemini-decision-2",
@@ -689,7 +791,7 @@ def inspect_provider_roles(
         role="reasoning",
         label="Reasoning",
         provider="codex",
-        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "OPENAI_API_KEY"),
+        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt", "OPENAI_API_KEY"),
         any_present=has_gemini or cred_present["OPENAI_API_KEY"],
         manual_env=reasoning_manual,
         default_model=codex_model,
@@ -714,8 +816,15 @@ def inspect_provider_roles(
     )
 
     # --- 6. Dictation Cleanup ---
-    cleanup_mode_env = validate_cleanup_mode(env.get("GIDEON_DICTATION_CLEANUP"), default="off")
+    cleanup_ov = _parse_role_override(overrides.get("cleanup"), known_secrets)
+    cleanup_mode_raw = (
+        _safe_non_secret_model(overrides.get("cleanup_mode") or cleanup_ov.get("manual_selection"), known_secrets=known_secrets).lower()
+        or str(env.get("GIDEON_DICTATION_CLEANUP") or "").strip().lower()
+        or "off"
+    )
+    cleanup_mode_env = cleanup_mode_raw if cleanup_mode_raw in {"off", "local", "cloud", "auto"} else "off"
     cleanup_model_env = _safe_non_secret_model(env.get("GIDEON_DICTATION_CLEANUP_MODEL"), known_secrets=known_secrets)
+    cleanup_local_url = bool(str(env.get("GIDEON_DICTATION_CLEANUP_LOCAL_URL") or "").strip())
     if cleanup_mode_env == "off" and not cleanup_model_env:
         cleanup_default = "off (raw)"
         cleanup_manual = None
@@ -736,25 +845,44 @@ def inspect_provider_roles(
             )
             if m and m != cloud_def
         ]
+    elif cleanup_mode_env == "auto":
+        if cleanup_local_url:
+            cleanup_default = "qwen3:1.7b (local)"
+        elif has_groq:
+            cleanup_default = "qwen/qwen3-32b (groq)"
+        elif has_gemini:
+            cleanup_default = "gemini-2.5-flash (gemini)"
+        else:
+            cleanup_default = "raw (passthrough)"
+        cleanup_manual = cleanup_model_env or "auto"
+        cleanup_fb = [
+            m for m in (
+                "qwen/qwen3-32b (groq)" if has_groq else "",
+                "gemini-2.5-flash (gemini)" if has_gemini else "",
+                "raw (passthrough)",
+            )
+            if m and m != cleanup_default
+        ]
     else:
         cleanup_default = "off (raw)"
         cleanup_manual = cleanup_model_env or None
         cleanup_fb = ["raw (passthrough)"]
 
+    cleanup_provider = (
+        "local" if (cleanup_mode_env == "local" or (cleanup_mode_env == "auto" and cleanup_local_url))
+        else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and has_groq)
+              else ("gemini" if (cleanup_mode_env in {"cloud", "auto"} and has_gemini) else "none"))
+    )
     cleanup = _resolve_role(
         role="cleanup",
         label="Dictation Cleanup",
-        provider=(
-            "local" if cleanup_mode_env == "local"
-            else ("groq" if (cleanup_mode_env == "cloud" and has_groq)
-                  else ("gemini" if (cleanup_mode_env == "cloud" and has_gemini) else "none"))
-        ),
-        cred_vars=("GROQ_API_KEY", "GEMINI_API_KEY", "GIDEON_DICTATION_CLEANUP_API_KEY"),
+        provider=cleanup_provider,
+        cred_vars=("GROQ_API_KEY", "GEMINI_API_KEY", "gemini_keys.txt", "GIDEON_DICTATION_CLEANUP_API_KEY"),
         any_present=has_groq or has_gemini or has_cleanup_custom,
         manual_env=cleanup_manual,
         default_model=cleanup_default,
         fallback_chain=cleanup_fb,
-        options=["off", "local", "cloud"],
+        options=["off", "auto", "local", "cloud"],
         allow_local_without_key=True,
     )
 
@@ -770,6 +898,7 @@ def inspect_provider_roles(
         "roles": roles,
         "role_order": list(PROVIDER_ROLES),
         "credentials_present": dict(cred_present),
+        "gemini_key_count": file_gemini_count,
         "keys_scanned_from_path": False,
     }
 
@@ -1521,8 +1650,12 @@ def build_tray_menu_model(
                 continue
             env_name = str(cred.get("env") or "")
             present = bool(cred.get("present"))
+            count = cred.get("count")
             if env_name:
-                cred_summary_parts.append(f"{env_name}: {'present' if present else 'missing'}")
+                if present and isinstance(count, int) and count > 0:
+                    cred_summary_parts.append(f"{env_name}: present ({count} keys)")
+                else:
+                    cred_summary_parts.append(f"{env_name}: {'present' if present else 'missing'}")
 
         sub_items: list[dict[str, Any]] = [
             {

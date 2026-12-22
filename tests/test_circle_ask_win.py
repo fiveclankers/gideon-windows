@@ -808,7 +808,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
             self.assertTrue(cancel_resp["ok"])
             t.join(timeout=2.0)
             self.assertFalse(t.is_alive(), "submit_circle_question hung after cancel")
-            self.assertTrue(cancelled_in_coro.is_set())
+            self.assertTrue(cancelled_in_coro.wait(timeout=1.0))
             self.assertEqual(result_box[0]["status"], "cancelled")
             daemon.dismiss_circle_ask()
         finally:
@@ -823,7 +823,7 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
     def _make_fake_tk_and_imagetk(self, *, on_mainloop=None):
         tk_mod = types.ModuleType("tkinter")
         pil_imagetk = types.ModuleType("PIL.ImageTk")
-        state = {"destroyed": False, "after_polls": 0, "cancelled_ids": [], "bindings": {}}
+        state = {"destroyed": False, "after_polls": 0, "cancelled_ids": [], "bindings": {}, "rects": [], "lines": []}
 
         class _FakeCanvas:
             def __init__(self, *args, **kwargs) -> None:
@@ -836,7 +836,12 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
                 self.images.append(kwargs.get("image"))
                 return 1
 
+            def create_rectangle(self, *args, **kwargs) -> int:
+                state["rects"].append((args, kwargs))
+                return 3
+
             def create_line(self, *args, **kwargs) -> int:
+                state["lines"].append((args, kwargs))
                 return 2
 
             def bind(self, seq: str, fn) -> None:
@@ -873,7 +878,7 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
                 aid = self._next_id
                 self._next_id += 1
                 self._scheduled[aid] = (ms, fn)
-                if ms == 50:
+                if ms in (25, 50):
                     state["after_polls"] += 1
                 return aid
 
@@ -954,6 +959,48 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
         res = overlay.run(cancel_event=cancel_ev, timeout_s=30.0)
         self.assertTrue(res["cancelled"])
         self.assertEqual(res["reason"], "escape")
+        self.assertIsNone(overlay.clean_frame)
+
+    def test_overlay_motion_without_click_and_release_event_finishes(self) -> None:
+        release_ev = threading.Event()
+
+        def drive_mainloop(_root, state) -> None:
+            on_motion = state["bindings"]["<Motion>"]
+            # Move pointer without any <ButtonPress-1>; include tiny < 3px jitter to filter out.
+            on_motion(types.SimpleNamespace(x=100, y=120))
+            on_motion(types.SimpleNamespace(x=101, y=121))  # jitter (< 3px), ignored
+            on_motion(types.SimpleNamespace(x=220, y=120))
+            on_motion(types.SimpleNamespace(x=220, y=240))
+            release_ev.set()
+
+        tk_mod, imagetk_mod, state = self._make_fake_tk_and_imagetk(on_mainloop=drive_mainloop)
+        overlay = ca.CircleTrailOverlay(self.monitor, self.clean_frame, initial_hwnd=77)
+        with mock.patch.dict(sys.modules, {"tkinter": tk_mod, "PIL.ImageTk": imagetk_mod}):
+            res = overlay.run(cancel_event=threading.Event(), release_event=release_ev, timeout_s=30.0)
+
+        self.assertFalse(res["cancelled"])
+        self.assertEqual(res["reason"], "released")
+        self.assertEqual(res["points"], [(100.0, 120.0), (220.0, 120.0), (220.0, 240.0)])
+        # Double-pass glow + core trail: 2 segments * 2 lines = 4 canvas lines
+        self.assertEqual(len(state["lines"]), 4)
+        self.assertEqual(state["lines"][0][1]["fill"], ca.BLUE_TRAIL_GLOW_COLOR)
+        self.assertEqual(state["lines"][1][1]["fill"], ca.BLUE_TRAIL_COLOR)
+        # Subtle 2px armed-frame hairline along monitor border
+        self.assertEqual(len(state["rects"]), 1)
+        self.assertEqual(state["rects"][0][1]["outline"], ca.BLUE_TRAIL_COLOR)
+        self.assertEqual(state["rects"][0][1]["width"], 2)
+        self.assertGreaterEqual(state["after_polls"], 1)
+        self.assertTrue(state["destroyed"])
+        self.assertIsNone(overlay.clean_frame)
+
+    def test_overlay_preset_release_event_skips_tk_and_clears_frame(self) -> None:
+        release_ev = threading.Event()
+        release_ev.set()
+        overlay = ca.CircleTrailOverlay(self.monitor, self.clean_frame, initial_hwnd=99)
+        res = overlay.run(release_event=release_ev, timeout_s=30.0)
+        self.assertFalse(res["cancelled"])
+        self.assertEqual(res["reason"], "released")
+        self.assertEqual(res["points"], [])
         self.assertIsNone(overlay.clean_frame)
 
 
@@ -1273,10 +1320,17 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
             self.assertTrue(daemon._publish_circle_answer({"title": "T", "status": "ok"}))
             mock_launch.assert_called_once_with(force=True)
 
-        # 4. search_files reports answer_written=True, answer_displayed=bool(launched).
+        # 4. search_files reports answer_written=True, answer_displayed=bool(launched) for matched items.
         with tempfile.TemporaryDirectory() as tmp:
             ans_path = Path(tmp) / "answer_view.json"
-            fake_sf = {"ok": True, "count": 0, "results": [], "files": []}
+            sample_pdf = Path(tmp) / "notes.pdf"
+            sample_pdf.write_bytes(b"%PDF-1.4\n")
+            fake_sf = {
+                "ok": True,
+                "count": 1,
+                "results": [{"path": str(sample_pdf), "filename": "notes.pdf", "size": 9}],
+                "files": [{"path": str(sample_pdf), "filename": "notes.pdf", "size": 9}],
+            }
             with (
                 mock.patch.object(answer_view_win, "ANSWER_VIEW_STATE_PATH", ans_path),
                 mock.patch.object(self.gw.local_files_win, "find_local_files", return_value=fake_sf),

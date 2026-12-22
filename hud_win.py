@@ -91,15 +91,15 @@ _COMPACT_BOTTOM_ALIASES = frozenset({
 })
 DEFAULT_BOTTOM_MARGIN_PX = 18
 
-COMPACT_BOTTOM_LISTEN_H_PX = 38
+COMPACT_BOTTOM_LISTEN_H_PX = 34
 COMPACT_BOTTOM_PROC_H_PX = 24
-COMPACT_BOTTOM_ACK_H_PX = 30
-COMPACT_BOTTOM_LISTEN_MIN_W_PX = 256
-COMPACT_BOTTOM_PROC_MIN_W_PX = 132
-COMPACT_BOTTOM_ACK_MIN_W_PX = 116
-COMPACT_BOTTOM_MAX_W_PX = 460
-COMPACT_BOTTOM_PROC_MAX_W_PX = 248
-COMPACT_BOTTOM_LISTEN_FONT_PX = 12.5
+COMPACT_BOTTOM_ACK_H_PX = 28
+COMPACT_BOTTOM_LISTEN_MIN_W_PX = 168
+COMPACT_BOTTOM_PROC_MIN_W_PX = 116
+COMPACT_BOTTOM_ACK_MIN_W_PX = 88
+COMPACT_BOTTOM_MAX_W_PX = 420
+COMPACT_BOTTOM_PROC_MAX_W_PX = 240
+COMPACT_BOTTOM_LISTEN_FONT_PX = 12.0
 COMPACT_BOTTOM_PROC_FONT_PX = 10.5
 COMPACT_BOTTOM_ACK_FONT_PX = 11.5
 COMPACT_BOTTOM_CHIP_FONT_PX = 9.5
@@ -1404,23 +1404,23 @@ def compute_target_pill_width(
         if phase_kind == "listening":
             min_w = int(round(COMPACT_BOTTOM_LISTEN_MIN_W_PX * scale))
             max_w = min(int(round(COMPACT_BOTTOM_MAX_W_PX * scale)), max_allowed)
-            bars_w = (12.0 + 30.0 + 8.0) * scale
-            glyph_w = 16.0 * scale
+            bars_w = (12.0 + 34.0 + 8.0) * scale
+            glyph_w = 15.0 * scale
             lbl_text = model.primary_text or ("Recording · Locked" if model.listen_locked else "Recording")
             lbl_w = _measure_text_width(lbl_text, "primary", COMPACT_BOTTOM_LISTEN_FONT_PX * scale)
             sub_chip = _compact_bottom_substatus_chip(model)
             sub_w = (
-                (_measure_text_width(sub_chip, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 18.0 * scale)
+                (_measure_text_width(sub_chip, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 16.0 * scale)
                 if sub_chip
                 else 0.0
             )
             dest = (model.destination_app or "").strip()
             dest_w = (
-                (_measure_text_width(dest, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 18.0 * scale)
+                (_measure_text_width(dest, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 16.0 * scale)
                 if dest
                 else 0.0
             )
-            needed_w = int(math.ceil(bars_w + glyph_w + lbl_w + sub_w + dest_w + 18.0 * scale))
+            needed_w = int(math.ceil(bars_w + glyph_w + lbl_w + sub_w + dest_w + 16.0 * scale))
             return max(min_w, min(max_w, needed_w))
         if phase_kind == "processing":
             min_w = int(round(COMPACT_BOTTOM_PROC_MIN_W_PX * scale))
@@ -1435,20 +1435,20 @@ def compute_target_pill_width(
                 else 0.0
             )
             ind_w = 24.0 * scale
-            needed_w = int(math.ceil(ind_w + lbl_w + cloud_w + 22.0 * scale))
+            needed_w = int(math.ceil(ind_w + lbl_w + cloud_w + 20.0 * scale))
             return max(min_w, min(max_w, needed_w))
-        # ack
+        # ack — tight, symmetric around icon + label (+ optional destination chip)
         min_w = int(round(COMPACT_BOTTOM_ACK_MIN_W_PX * scale))
         max_w = min(int(round(COMPACT_BOTTOM_MAX_W_PX * scale)), max_allowed)
         lbl_text = model.primary_text or "Done"
         lbl_w = _measure_text_width(lbl_text, "primary", COMPACT_BOTTOM_ACK_FONT_PX * scale)
         dest = (model.destination_app or "").strip() if lbl_text.lower().startswith("pasted") else ""
         dest_w = (
-            (_measure_text_width(dest, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 18.0 * scale)
+            (_measure_text_width(dest, "badge", COMPACT_BOTTOM_CHIP_FONT_PX * scale) + 16.0 * scale)
             if dest
             else 0.0
         )
-        needed_w = int(math.ceil(28.0 * scale + lbl_w + dest_w + 18.0 * scale))
+        needed_w = int(math.ceil(26.0 * scale + lbl_w + dest_w + 16.0 * scale))
         return max(min_w, min(max_w, needed_w))
 
     min_pill_w = int(round(136 * scale))
@@ -2973,97 +2973,63 @@ def _render_compact_bottom_image(
     ar, ag, ab = hex_to_rgb(model.accent_hex)
     canvas = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
 
-    # Soft bottom-anchored drop shadow
+    # Soft grounded drop shadow
     shadow = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     dy = int(round(2.5 * unit))
     ImageDraw.Draw(shadow).rounded_rectangle(
         (px0, py0 + dy, px1, py1 + dy),
         radius=radius,
-        fill=(0, 0, 0, 128),
+        fill=(0, 0, 0, 145),
     )
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2.0, 5.0 * scale)))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2.0, 5.5 * scale)))
     canvas = Image.alpha_composite(canvas, shadow)
 
-    # Dark obsidian pill body clipped to capsule mask
-    pill_mask = Image.new("L", (w2, h2), 0)
-    ImageDraw.Draw(pill_mask).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=255)
+    # Clean matte obsidian capsule (zero neon blobs, zero smeared ellipses)
     pill_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    ImageDraw.Draw(pill_layer).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=(10, 10, 13, 242))
-
-    # Subtle accent ambiance / indeterminate shimmer inside the pill
-    fx_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    fx_draw = ImageDraw.Draw(fx_layer)
-    if phase_kind == "processing":
-        # Smooth indeterminate back-and-forth shimmer band (never a fake progress bar!)
-        sweep = 0.5 - 0.5 * math.cos(float(model.phase) * 2.15)
-        band_w = max(24.0 * unit, float(pw2) * 0.34)
-        cx_band = float(px0) + sweep * float(pw2)
-        fx_draw.rounded_rectangle(
-            (int(round(cx_band - band_w * 0.5)), py0, int(round(cx_band + band_w * 0.5)), py1),
-            radius=radius,
-            fill=(ar, ag, ab, 68),
-        )
-        core_w = band_w * 0.42
-        fx_draw.rounded_rectangle(
-            (int(round(cx_band - core_w * 0.5)), py0 + int(round(2 * unit)), int(round(cx_band + core_w * 0.5)), py1 - int(round(2 * unit))),
-            radius=max(2, radius - 2),
-            fill=(min(255, ar + 70), min(255, ag + 70), min(255, ab + 70), 52),
-        )
-        fx_layer = fx_layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, 6.0 * scale)))
-        # Subtle animated progress sheen rail along the bottom interior edge
-        rail_h = max(2, int(round(1.8 * unit)))
-        rail_draw = ImageDraw.Draw(fx_layer)
-        rail_w = max(18.0 * unit, float(pw2) * 0.28)
-        rail_x0 = float(px0) + sweep * max(0.0, float(pw2) - rail_w)
-        rail_draw.rounded_rectangle(
-            (int(round(rail_x0)), py1 - rail_h - 1, int(round(rail_x0 + rail_w)), py1 - 1),
-            radius=max(1, rail_h // 2),
-            fill=(min(255, ar + 85), min(255, ag + 85), min(255, ab + 85), 185),
-        )
-    else:
-        glow_rx = int(round((28.0 if phase_kind == "listening" else 20.0) * unit))
-        glow_ry = int(round(float(ph2) * 0.65))
-        glow_cx = px0 + int(round(24.0 * unit))
-        fx_draw.ellipse((glow_cx - glow_rx, int(cy) - glow_ry, glow_cx + glow_rx, int(cy) + glow_ry), fill=(ar, ag, ab, 44))
-        fx_layer = fx_layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, 8.0 * scale)))
-
-    fx_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    fx_clipped.paste(fx_layer, (0, 0), pill_mask)
-    pill_layer = Image.alpha_composite(pill_layer, fx_clipped)
+    pill_draw = ImageDraw.Draw(pill_layer)
+    pill_draw.rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=(11, 11, 14, 248))
 
     fg_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     fg_draw = ImageDraw.Draw(fg_layer)
-    border_alpha = 56 if phase_kind == "listening" else 44
+    # Razor-crisp 1px hairline border matching the top HUD's obsidian craft
     fg_draw.rounded_rectangle(
-        (px0 + 1, py0 + 1, px1 - 1, py1 - 1),
-        radius=max(2, radius - 1),
-        outline=(255, 255, 255, border_alpha),
-        width=2,
+        (px0, py0, px1, py1),
+        radius=radius,
+        outline=(255, 255, 255, 34),
+        width=1,
+    )
+    # Subtle top interior hairline sheen (1px, clean glass edge)
+    fg_draw.line(
+        (px0 + radius, py0 + 1, px1 - radius, py0 + 1),
+        fill=(255, 255, 255, 24),
+        width=1,
     )
 
     chip_font = _load_pil_font("badge", max(8, int(round(COMPACT_BOTTOM_CHIP_FONT_PX * unit))))
 
-    def _draw_chip_right(text: str, edge_right: float, rgb: tuple[int, int, int]) -> float:
+    def _draw_chip_right(text: str, edge_right: float, rgb: tuple[int, int, int], *, subtle: bool = False) -> float:
         cr, cg, cb = rgb
         tw = float(chip_font.getlength(text)) if hasattr(chip_font, "getlength") else len(text) * 6.0 * unit
-        cw = tw + 12.0 * unit
-        ch = min(float(ph2) - 8.0 * unit, 17.0 * unit)
+        cw = tw + 11.0 * unit
+        ch = min(float(ph2) - 9.0 * unit, 16.0 * unit)
         bx1 = edge_right
         bx0 = bx1 - cw
         by0 = cy - ch * 0.5
         by1 = cy + ch * 0.5
+        fill_a = 18 if subtle else 30
+        out_a = 42 if subtle else 86
         fg_draw.rounded_rectangle(
             (int(round(bx0)), int(round(by0)), int(round(bx1)), int(round(by1))),
             radius=max(3, int(round(ch * 0.5))),
-            fill=(cr, cg, cb, 40),
-            outline=(cr, cg, cb, 118),
-            width=2,
+            fill=(cr, cg, cb, fill_a),
+            outline=(cr, cg, cb, out_a),
+            width=1,
         )
         fg_draw.text(
             ((bx0 + bx1) * 0.5, cy),
             text,
             font=chip_font,
-            fill=(min(255, cr + 90), min(255, cg + 90), min(255, cb + 90), 255),
+            fill=(min(255, cr + 75), min(255, cg + 75), min(255, cb + 75), 240),
             anchor="mm",
         )
         return bx0 - 5.0 * unit
@@ -3071,51 +3037,55 @@ def _render_compact_bottom_image(
     right_cursor = float(px1) - 10.0 * unit
 
     if phase_kind == "listening":
-        # Responsive 7-bar capsule waveform on the left
+        # Crisp 9-bar Wispr-style clean white/lavender equalizer (no neon smear behind it)
         bars_left = float(px0) + 12.0 * unit
-        n_bars = 7
-        bar_w = max(2.0, 2.2 * unit)
-        bar_step = 4.2 * unit
-        max_bar_h = float(ph2) * 0.54
-        min_bar_h = 3.0 * unit
+        n_bars = 9
+        bar_w = max(2.0, 2.0 * unit)
+        bar_step = 3.7 * unit
+        max_bar_h = float(ph2) * 0.56
+        min_bar_h = 2.6 * unit
         level = max(0.0, min(1.0, float(model.audio_level)))
         kick = max(0.0, min(1.0, float(model.kick)))
         ph = float(model.phase)
         for i in range(n_bars):
             env = math.sin(math.pi * (i + 0.65) / float(n_bars + 0.3))
             if level >= 0.01:
-                ripple = 0.55 + 0.45 * math.sin(ph * 3.1 + i * 0.92)
+                ripple = 0.52 + 0.48 * math.sin(ph * 3.4 + i * 0.85)
                 bar_h = min_bar_h + (max_bar_h - min_bar_h) * min(1.0, env * (level * (0.72 + 0.55 * ripple) + 0.22 * kick))
-                alpha_b = 242
+                # Pure crisp off-white blended lightly toward accent
+                br = int(round(244 * 0.72 + ar * 0.28))
+                bg_c = int(round(246 * 0.72 + ag * 0.28))
+                bb = int(round(252 * 0.72 + ab * 0.28))
+                alpha_b = 248
             else:
-                # Calm minimal dots on silence / disconnected mic
                 bar_h = min_bar_h
-                alpha_b = 148
+                br, bg_c, bb = 160, 168, 182
+                alpha_b = 140
             bx = bars_left + i * bar_step
             fg_draw.rounded_rectangle(
                 (int(round(bx)), int(round(cy - bar_h * 0.5)), int(round(bx + bar_w)), int(round(cy + bar_h * 0.5))),
                 radius=max(1, int(round(bar_w * 0.5))),
-                fill=(min(255, ar + 38), min(255, ag + 38), min(255, ab + 38), alpha_b),
+                fill=(br, bg_c, bb, alpha_b),
             )
 
         cursor_x = bars_left + n_bars * bar_step + 7.0 * unit
         dest_app = (model.destination_app or "").strip()
         if dest_app:
-            right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184))
+            right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184), subtle=True)
         sub_chip = _compact_bottom_substatus_chip(model)
         if sub_chip:
-            right_cursor = _draw_chip_right(sub_chip, right_cursor, (251, 191, 36))
+            right_cursor = _draw_chip_right(sub_chip, right_cursor, (234, 179, 8), subtle=False)
 
         glyph_mode = "locked" if (model.listen_locked or model.dictation_mode == "locked" or model.glyph_kind == "lock") else "mic"
-        _draw_dictation_glyph_pil(fg_draw, cursor_x + 5.5 * unit, cy, 0.72 * unit, glyph_mode)
-        cursor_x += 15.0 * unit
+        _draw_dictation_glyph_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.68 * unit, glyph_mode)
+        cursor_x += 14.0 * unit
 
         lbl_font = _load_pil_font("primary", max(10, int(round(COMPACT_BOTTOM_LISTEN_FONT_PX * unit))))
         lbl_text = model.primary_text or ("Recording · Locked" if glyph_mode == "locked" else "Recording")
         avail_w = max(16.0, right_cursor - cursor_x)
         fitted = _ellipsize_to_width(lbl_text, lbl_font, avail_w)
         if fitted:
-            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(255, 255, 255, 248), anchor="lm")
+            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(246, 248, 252, 246), anchor="lm")
 
     elif phase_kind == "processing":
         lbl_text = model.primary_text or "Processing"
@@ -3123,66 +3093,71 @@ def _render_compact_bottom_image(
         if show_cloud:
             if "· cloud" in lbl_text.lower():
                 lbl_text = re.sub(r"\s*·\s*cloud\b", "", lbl_text, flags=re.IGNORECASE).strip() or "Cleaning up"
-            right_cursor = _draw_chip_right("CLOUD", right_cursor, (125, 211, 252))
+            right_cursor = _draw_chip_right("CLOUD", right_cursor, (125, 211, 252), subtle=False)
 
         cursor_x = float(px0) + 11.0 * unit
         is_cleanup = (model.glyph_kind == "spark") or ("cleaning up" in (model.primary_text or "").lower())
         if is_cleanup:
-            pulse = 0.72 + 0.28 * math.sin(float(model.phase) * 3.8)
+            pulse = 0.78 + 0.22 * math.sin(float(model.phase) * 3.8)
             _draw_compact_spark_pil(
                 fg_draw,
-                cursor_x + 5.5 * unit,
+                cursor_x + 5.0 * unit,
                 cy,
-                5.0 * unit * pulse,
-                (min(255, ar + 80), min(255, ag + 80), min(255, ab + 80), 255),
+                4.6 * unit * pulse,
+                (224, 212, 255, 250),
             )
-            cursor_x += 15.0 * unit
+            cursor_x += 14.0 * unit
         else:
-            # Three crisp indeterminate traveling dots
+            # Three crisp monochrome/soft-lavender indeterminate traveling dots (zero background neon smear)
             for i in range(3):
                 wave = 0.5 + 0.5 * math.sin(float(model.phase) * 4.4 - i * 1.15)
-                dr = (1.5 + 0.9 * wave) * unit
-                da = int(round(105 + 145 * wave))
-                dx = cursor_x + 2.5 * unit + i * 5.2 * unit
+                dr = (1.4 + 0.75 * wave) * unit
+                da = int(round(95 + 155 * wave))
+                dx = cursor_x + 2.5 * unit + i * 5.0 * unit
                 fg_draw.ellipse(
                     (dx - dr, cy - dr, dx + dr, cy + dr),
-                    fill=(min(255, ar + 65), min(255, ag + 65), min(255, ab + 65), da),
+                    fill=(232, 236, 244, da),
                 )
-            cursor_x += 19.0 * unit
+            cursor_x += 18.0 * unit
 
         lbl_font = _load_pil_font("primary", max(9, int(round(COMPACT_BOTTOM_PROC_FONT_PX * unit))))
         avail_w = max(16.0, right_cursor - cursor_x)
         fitted = _ellipsize_to_width(lbl_text, lbl_font, avail_w)
         if fitted:
-            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(242, 244, 248, 245), anchor="lm")
+            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(232, 236, 242, 242), anchor="lm")
 
     else:
-        # Crisp brief acknowledgement pill
+        # Tight, symmetrically balanced acknowledgement micro-pill
         lbl_text = model.primary_text or "Done"
         p_low = lbl_text.lower()
-        cursor_x = float(px0) + 12.0 * unit
-        if p_low.startswith("pasted"):
-            icon_rgb = (52, 211, 153)
-            _draw_compact_check_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.92 * unit, (*icon_rgb, 255))
-            dest_app = (model.destination_app or "").strip()
-            if dest_app:
-                right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184))
-        elif p_low.startswith("copied"):
-            icon_rgb = (56, 189, 248)
-            _draw_compact_check_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.92 * unit, (*icon_rgb, 255))
-        elif p_low in ("audio saved",) or p_low.startswith("audio saved"):
-            _draw_compact_alert_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.92 * unit, (251, 191, 36, 255), error=False)
-        elif p_low in ("needs attention", "audio failed", "copy failed", "mic stalled") or model.state == "error" or model.motion_kind == "error":
-            _draw_compact_alert_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.92 * unit, (251, 113, 133, 255), error=True)
-        else:
-            _draw_compact_check_pil(fg_draw, cursor_x + 5.0 * unit, cy, 0.92 * unit, (ar, ag, ab, 255))
-        cursor_x += 16.0 * unit
+        dest_app = (model.destination_app or "").strip() if p_low.startswith("pasted") else ""
+        if dest_app:
+            right_cursor = _draw_chip_right(dest_app, right_cursor, (148, 163, 184), subtle=True)
 
         lbl_font = _load_pil_font("primary", max(9, int(round(COMPACT_BOTTOM_ACK_FONT_PX * unit))))
+        lbl_w_px = float(lbl_font.getlength(lbl_text)) if hasattr(lbl_font, "getlength") else len(lbl_text) * 6.5 * unit
+        icon_slot = 14.5 * unit
+        total_content = icon_slot + lbl_w_px
+        left_edge = float(px0) + 10.0 * unit
+        avail_span = max(16.0, right_cursor - left_edge)
+        cursor_x = left_edge + max(0.0, (avail_span - total_content) * 0.5)
+
+        if p_low.startswith("pasted"):
+            _draw_compact_check_pil(fg_draw, cursor_x + 4.5 * unit, cy, 0.88 * unit, (52, 211, 153, 255))
+        elif p_low.startswith("copied"):
+            _draw_compact_check_pil(fg_draw, cursor_x + 4.5 * unit, cy, 0.88 * unit, (56, 189, 248, 255))
+        elif p_low in ("audio saved",) or p_low.startswith("audio saved"):
+            _draw_compact_alert_pil(fg_draw, cursor_x + 4.5 * unit, cy, 0.88 * unit, (251, 191, 36, 255), error=False)
+        elif p_low in ("needs attention", "audio failed", "copy failed", "mic stalled") or model.state == "error" or model.motion_kind == "error":
+            _draw_compact_alert_pil(fg_draw, cursor_x + 4.5 * unit, cy, 0.88 * unit, (251, 113, 133, 255), error=True)
+        else:
+            _draw_compact_check_pil(fg_draw, cursor_x + 4.5 * unit, cy, 0.88 * unit, (226, 232, 240, 255))
+        cursor_x += icon_slot
+
         avail_w = max(16.0, right_cursor - cursor_x)
         fitted = _ellipsize_to_width(lbl_text, lbl_font, avail_w)
         if fitted:
-            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(255, 255, 255, 248), anchor="lm")
+            fg_draw.text((cursor_x, cy), fitted, font=lbl_font, fill=(246, 248, 252, 248), anchor="lm")
 
     pill_layer = Image.alpha_composite(pill_layer, fg_layer)
     canvas = Image.alpha_composite(canvas, pill_layer)

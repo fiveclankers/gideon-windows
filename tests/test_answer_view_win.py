@@ -104,13 +104,18 @@ class _FakeTkRoot(_FakeWidget):
         self.cancelled_ids: list[int] = []
         self.lift_count = 0
         self.topmost_history: list[bool] = []
+        self.overrideredirect_calls: list[bool] = []
+        self.geometries: list[str] = []
         self._next_after_id = 1
 
     def title(self, _t: str) -> None:
         pass
 
-    def geometry(self, _g: str) -> None:
-        pass
+    def overrideredirect(self, flag: bool) -> None:
+        self.overrideredirect_calls.append(bool(flag))
+
+    def geometry(self, g: str) -> None:
+        self.geometries.append(g)
 
     def minsize(self, _w: int, _h: int) -> None:
         pass
@@ -423,6 +428,13 @@ class TestPipeCallbacksAndAnswerViewUI(unittest.TestCase):
                     on_dismiss=on_dismiss,
                 )
                 root = created_roots[0]
+
+                # Frameless obsidian popover aesthetics
+                self.assertEqual(root.overrideredirect_calls, [True])
+                self.assertTrue(root.geometries and root.geometries[0].startswith("460x540"))
+                self.assertIsNone(app.scrollbar)
+                self.assertEqual(av.AnswerViewApp.BG, "#0A0A0D")
+                self.assertEqual(av.AnswerViewApp.ACCENT, "#38BDF8")
 
                 # Startup raises briefly with -topmost True + lift(), then schedules False at 300ms
                 self.assertEqual(root.topmost_history, [False, True])

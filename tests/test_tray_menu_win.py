@@ -208,6 +208,64 @@ class ProviderRolesTests(unittest.TestCase):
         self.assertNotIn(secret, serialized)
         self.assertNotIn("ACCIDENTAL_OVERRIDE", serialized)
 
+    def test_gemini_keys_file_count_and_transcription_resolution(self) -> None:
+        # Explicit environ={} must NOT probe host ~/.config/gideon/gemini_keys.txt.
+        isolated = tray_menu_win.inspect_provider_roles(environ={})
+        self.assertEqual(isolated["gemini_key_count"], 0)
+        self.assertFalse(isolated["roles"]["live"]["any_credential_present"])
+        self.assertEqual(isolated["roles"]["transcription"]["actual_active_model"], "whisper.cpp")
+
+        # Explicit gemini_key_count enables Gemini across Transcription, Live, Routing, Reasoning, Cleanup.
+        with_count = tray_menu_win.inspect_provider_roles(
+            environ={"GROQ_API_KEY": "gsk_TEST_ONLY_0000000000"},
+            active_overrides={"cleanup_mode": "auto"},
+            gemini_key_count=4,
+        )
+        self.assertEqual(with_count["gemini_key_count"], 4)
+        self.assertEqual(with_count["roles"]["transcription"]["actual_active_model"], "gemini-transcribe-live-1")
+        self.assertEqual(with_count["roles"]["transcription"]["provider"], "gemini")
+        self.assertIn(
+            {"env": "gemini_keys.txt", "present": True, "count": 4},
+            with_count["roles"]["transcription"]["credentials"],
+        )
+        for role_name in ("live", "routing", "reasoning", "cleanup"):
+            self.assertTrue(with_count["roles"][role_name]["any_credential_present"], role_name)
+            self.assertIn(
+                {"env": "gemini_keys.txt", "present": True, "count": 4},
+                with_count["roles"][role_name]["credentials"],
+                role_name,
+            )
+
+        # Manual STT backend selection via overrides.
+        for backend, expected in (
+            ("live", "gemini-transcribe-live-1"),
+            ("groq", "whisper-large-v3 (groq)"),
+            ("whispercpp", "whisper.cpp"),
+        ):
+            r = tray_menu_win.inspect_provider_roles(
+                environ={"GROQ_API_KEY": "gsk_TEST_ONLY_0000000000"},
+                active_overrides={"stt_backend": backend},
+                gemini_key_count=4,
+            )
+            self.assertEqual(r["roles"]["transcription"]["actual_active_model"], expected)
+            self.assertEqual(r["roles"]["transcription"]["selection_source"], "manual")
+
+        # GIDEON_GEMINI_KEYS_FILE inside explicit environ is read safely without leaking secrets.
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_file = Path(tmp) / "gemini_keys.txt"
+            secret_a = "AIzaSyFILE_SECRET_ALPHA_1111111111"
+            secret_b = "AIzaSyFILE_SECRET_BETA_22222222222"
+            keys_file.write_text(f"# comment\n{secret_a}\n\n{secret_b} # inline\n", encoding="utf-8")
+            file_report = tray_menu_win.inspect_provider_roles(
+                environ={"GIDEON_GEMINI_KEYS_FILE": str(keys_file)},
+            )
+            serialized = json.dumps(file_report)
+            self.assertNotIn(secret_a, serialized)
+            self.assertNotIn(secret_b, serialized)
+            self.assertEqual(file_report["gemini_key_count"], 2)
+            self.assertEqual(file_report["roles"]["transcription"]["actual_active_model"], "gemini-transcribe-live-1")
+            self.assertEqual(file_report["roles"]["live"]["selection_source"], "default")
+
 
 class OptionalServicesTests(unittest.TestCase):
     def test_omits_uninstalled_and_reports_warm_idle_timer(self) -> None:
@@ -694,7 +752,7 @@ class DaemonTrayWiringTests(unittest.TestCase):
             self.assertEqual(len(worker_tid), 1)
             self.assertNotEqual(worker_tid[0], caller_tid, "Quick health must run off caller thread")
             self.assertEqual(len(written_payloads), 1)
-            daemon._launch_answer_view_if_enabled.assert_called_once()
+            daemon._launch_answer_view_if_enabled.assert_called_once_with(force=True)
 
             raw_json = state_path.read_text(encoding="utf-8")
             self.assertNotIn(secret, raw_json)
@@ -888,7 +946,8 @@ class DaemonTrayWiringTests(unittest.TestCase):
             for pitem in provider_items:
                 all_labels.append(pitem.label())
                 for sub in pitem.action.items:
-                    all_labels.append(sub.label())
+                    if sub is not _FakeMenu.SEPARATOR:
+                        all_labels.append(sub.label())
 
             joined = "\n".join(all_labels)
             self.assertIn("present", joined)
@@ -900,6 +959,62 @@ class DaemonTrayWiringTests(unittest.TestCase):
             svc_items = ctrl["callbacks"]["build_optional_service_items"]()
             self.assertEqual([it.label() for it in svc_items], ["Codex CLI — Warm (exits in 25s)"])
             self.assertFalse(svc_items[0].enabled)
+
+    def test_providers_submenu_items_are_interactive_and_update_daemon(self) -> None:
+        daemon = self._make_daemon()
+        daemon.stt.backend = "auto"
+        daemon.dictation_cleanup_mode = "off"
+        daemon.voice_mode = "live"
+        loop = _RecordingLoop()
+
+        ctrl = gideon_win._create_tray_controller(
+            loop,  # type: ignore[arg-type]
+            daemon,
+            MagicMock(),
+            threading.Event(),
+            pystray_module=_FakePystray,
+            provider_roles_fn=lambda active_overrides=None: tray_menu_win.inspect_provider_roles(
+                environ={"GROQ_API_KEY": "gsk_TEST_KEY_00000000000"},
+                active_overrides=active_overrides,
+                gemini_key_count=4,
+            ),
+            dark_menu_fn=lambda: False,
+            icon_builder_fn=lambda **_kw: Image.new("RGBA", (64, 64), (0, 0, 0, 255)),
+        )
+
+        provider_items = ctrl["callbacks"]["build_provider_items"]()
+        stt_menu = next(it for it in provider_items if it.label().startswith("Transcription:"))
+        stt_actions = [sub for sub in stt_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        groq_item = next(it for it in stt_actions if it.label().startswith("Groq Whisper"))
+        live_item = next(it for it in stt_actions if it.label().startswith("Gemini Live"))
+        auto_item = next(it for it in stt_actions if it.label().startswith("Auto"))
+        self.assertTrue(auto_item.is_checked())
+        groq_item.action()
+        self.assertEqual(daemon.stt.backend, "groq")
+        self.assertTrue(groq_item.is_checked())
+        live_item.action()
+        self.assertEqual(daemon.stt.backend, "live")
+        self.assertTrue(live_item.is_checked())
+
+        cleanup_menu = next(it for it in provider_items if it.label().startswith("Dictation Cleanup:"))
+        cleanup_actions = [sub for sub in cleanup_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        cloud_item = next(it for it in cleanup_actions if it.label().startswith("Cloud"))
+        cloud_item.action()
+        self.assertEqual(daemon.dictation_cleanup_mode, "cloud")
+        self.assertTrue(cloud_item.is_checked())
+
+        live_menu = next(it for it in provider_items if it.label().startswith("Live Voice:"))
+        live_actions = [sub for sub in live_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        classic_item = next(it for it in live_actions if it.label().startswith("Classic"))
+        classic_item.action()
+        self.assertEqual(daemon.voice_mode, "classic")
+        self.assertTrue(classic_item.is_checked())
+
+        # Verify _collect_tray_provider_overrides includes stt_backend, voice_mode, cleanup_mode.
+        ov = gideon_win._collect_tray_provider_overrides(daemon)
+        self.assertEqual(ov["stt_backend"], "live")
+        self.assertEqual(ov["voice_mode"], "classic")
+        self.assertEqual(ov["cleanup_mode"], "cloud")
 
 
 if __name__ == "__main__":

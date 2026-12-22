@@ -92,6 +92,21 @@ class TestCleanupConfig(unittest.TestCase):
             ("cloud", True),
         )
 
+    def test_resolve_cleanup_destination_live_runtime_uses_gemini_key_file(self) -> None:
+        from unittest.mock import patch
+        import os
+        import decision_router
+        import transcript_cleanup_win
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(transcript_cleanup_win, "DEFAULT_ENV_FILE", Path("__nonexistent_gideon__.env")),
+            patch.object(decision_router, "gemini_api_keys", return_value=("fake-key-from-file",)),
+        ):
+            self.assertEqual(resolve_cleanup_destination("auto"), ("cloud", True))
+            # Explicit empty environ must NOT touch decision_router.gemini_api_keys.
+            self.assertEqual(resolve_cleanup_destination("auto", environ={}), ("fallback_raw", False))
+
 
 class TestHardSafetyBypasses(unittest.TestCase):
     def test_snippet_match_bypasses_cleanup(self) -> None:

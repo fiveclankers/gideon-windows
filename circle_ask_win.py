@@ -780,12 +780,21 @@ class CircleTrailOverlay:
         self,
         cancel_event: Optional[threading.Event] = None,
         timeout_s: float = 30.0,
+        release_event: Optional[threading.Event] = None,
     ) -> dict[str, Any]:
-        """Open the modal overlay, track the circle gesture, and return the result."""
+        """Open the modal overlay, track the circle gesture, and return the result.
+
+        Supports both click-free hold-and-move (``<Motion>`` while the hotkey is
+        held, finishing immediately when ``release_event`` is set) and traditional
+        click-drag (``<ButtonPress-1>`` / ``<B1-Motion>`` / ``<ButtonRelease-1>``).
+        """
         self.state.arm(monitor=self.monitor, initial_hwnd=self.initial_hwnd)
         if cancel_event is not None and cancel_event.is_set():
             self.clean_frame = None
             return self.state.cancel("escape")
+        if release_event is not None and release_event.is_set():
+            self.clean_frame = None
+            return self.state.finish()
 
         import tkinter as tk
         from PIL import ImageTk
@@ -801,6 +810,7 @@ class CircleTrailOverlay:
         poll_after_id: list[Any] = [None]
         started_at = time.monotonic()
         eff_timeout = float(timeout_s)
+        min_step_sq = 9  # ignore tiny < 3px pointer jitter
 
         try:
             root.overrideredirect(True)
@@ -826,6 +836,16 @@ class CircleTrailOverlay:
             tk_img = ImageTk.PhotoImage(pil_img, master=root)
             photo_ref.append(tk_img)
             canvas.create_image(0, 0, anchor="nw", image=tk_img)
+            # Subtle 2px armed-frame hairline around monitor border (drawn over frozen frame).
+            if hasattr(canvas, "create_rectangle"):
+                canvas.create_rectangle(
+                    1,
+                    1,
+                    max(1, self.monitor.width - 2),
+                    max(1, self.monitor.height - 2),
+                    outline=self.trail_color,
+                    width=2,
+                )
 
             def _cancel_poll_timer() -> None:
                 if poll_after_id[0] is not None:
@@ -857,28 +877,37 @@ class CircleTrailOverlay:
                 except Exception:
                     pass
 
-            def _poll_cancel() -> None:
+            def _poll_events() -> None:
                 poll_after_id[0] = None
                 if closed[0] or result:
                     return
                 if cancel_event is not None and cancel_event.is_set():
                     _close_cancel(reason="escape")
                     return
+                if release_event is not None and release_event.is_set():
+                    _close_finish()
+                    return
                 if (time.monotonic() - started_at) >= eff_timeout:
                     _close_cancel(reason="timeout")
                     return
                 try:
-                    poll_after_id[0] = root.after(50, _poll_cancel)
+                    poll_after_id[0] = root.after(25, _poll_events)
                 except Exception:
                     pass
 
             def _record(event: Any) -> None:
                 lx, ly = int(event.x), int(event.y)
+                prev = last_local[0]
+                if prev is not None:
+                    dx = lx - prev[0]
+                    dy = ly - prev[1]
+                    if (dx * dx + dy * dy) < min_step_sq:
+                        return
                 vx = float(self.monitor.left + lx)
                 vy = float(self.monitor.top + ly)
                 self.state.add_point(vx, vy)
-                prev = last_local[0]
-                if prev is not None and prev != (lx, ly):
+                if prev is not None:
+                    # Double-pass smooth blue trail: soft glow under-stroke + crisp core stroke.
                     canvas.create_line(
                         prev[0],
                         prev[1],
@@ -906,8 +935,8 @@ class CircleTrailOverlay:
                 _record(event)
 
             def _on_motion(event: Any) -> None:
-                if drawing[0]:
-                    _record(event)
+                # Zero-click hold-and-circle: record any pointer motion while overlay is active.
+                _record(event)
 
             def _on_release(event: Any) -> None:
                 if drawing[0]:
@@ -915,13 +944,14 @@ class CircleTrailOverlay:
                     drawing[0] = False
                 _close_finish()
 
+            canvas.bind("<Motion>", _on_motion)
             canvas.bind("<ButtonPress-1>", _on_press)
             canvas.bind("<B1-Motion>", _on_motion)
             canvas.bind("<ButtonRelease-1>", _on_release)
             root.bind("<Escape>", _close_cancel)
             root.protocol("WM_DELETE_WINDOW", _close_cancel)
             root.focus_force()
-            poll_after_id[0] = root.after(50, _poll_cancel)
+            poll_after_id[0] = root.after(25, _poll_events)
             root.mainloop()
         finally:
             closed[0] = True

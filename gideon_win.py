@@ -288,6 +288,7 @@ import phone_pull_win  # noqa: E402
 import phone_transfer_win  # noqa: E402
 import snippets_win  # noqa: E402
 import transcript_cleanup_win  # noqa: E402
+import tray_menu_win  # noqa: E402
 import whatsapp_win  # noqa: E402
 from reflex_win import (  # noqa: E402
     is_dismissal,
@@ -544,9 +545,17 @@ class CodexJobState:
 
 def _normalize_hud_style(raw: str) -> str:
     val = str(raw or "").strip().lower()
-    if val in {"compact_bottom", "wispr", "bottom_pill", "compact-bottom", "bottom-pill", "bottom"}:
+    if val in {
+        "compact_bottom",
+        "compact_bottom_pill",
+        "wispr",
+        "bottom_pill",
+        "compact-bottom",
+        "bottom-pill",
+        "bottom",
+    }:
         return "compact_bottom"
-    if val in {"plasma", "default", "island", "dynamic_island"}:
+    if val in {"plasma", "plasma_pill", "default", "island", "dynamic_island"}:
         return "plasma"
     return val
 
@@ -4167,7 +4176,24 @@ class GideonWindows:
         self._last_codex_dispatch: dict[str, Any] = {}
         self._last_hydrogen_dispatch: dict[str, Any] = {}
         self._hud_pid: Optional[int] = None
+        self._hud_proc: Optional[subprocess.Popen[Any]] = None
+        self._hud_relaunch_fn: Optional[Callable[[], Optional[subprocess.Popen[Any]]]] = None
+        raw_hud_enabled = os.environ.get("GIDEON_HUD_ENABLED", "1").strip().lower()
+        self.hud_enabled: bool = raw_hud_enabled not in {"0", "false", "no", "off"}
+        raw_av_enabled = os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower()
+        self.answer_view_enabled: bool = raw_av_enabled in {"1", "true", "yes", "on"}
+        self._answer_view_enabled_override: Optional[bool] = None
         self._answer_view_proc: Optional[subprocess.Popen[Any]] = None
+        self._gaming_saved_hud_enabled: Optional[bool] = None
+        self._gaming_saved_hud_style: Optional[str] = None
+        self._gaming_saved_cleanup_mode: Optional[str] = None
+        self._gaming_saved_answer_view_enabled: Optional[bool] = None
+        self._gaming_saved_av_override: Optional[bool] = None
+        self.gaming_mode = tray_menu_win.GamingModeController(
+            get_preferences=self._get_gaming_preferences,
+            apply_preferences=self._apply_gaming_preferences,
+            unload_idle_fn=self._schedule_gaming_dismiss,
+        )
         self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
         self._circle_loop_local = threading.local()
         self.circle_ask = circle_ask_win.CircleAskController(
@@ -4412,6 +4438,156 @@ class GideonWindows:
 
     def set_hud_style(self, style: str) -> str:
         return self.bus.set_hud_style(style)
+
+    @property
+    def hud_alive(self) -> bool:
+        proc = getattr(self, "_hud_proc", None)
+        return bool(proc is not None and proc.poll() is None)
+
+    @property
+    def answer_view_open(self) -> bool:
+        proc = getattr(self, "_answer_view_proc", None)
+        return bool(proc is not None and proc.poll() is None)
+
+    def _effective_answer_view_enabled(self) -> bool:
+        if self.gaming_mode.active:
+            return False
+        override = getattr(self, "_answer_view_enabled_override", None)
+        if override is not None:
+            return bool(override)
+        return os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+
+    def _terminate_optional_ui(self) -> None:
+        hud_proc = getattr(self, "_hud_proc", None)
+        if hud_proc is not None:
+            try:
+                if hud_proc.poll() is None:
+                    hud_proc.terminate()
+            except Exception as exc:
+                logger.warning("[HUD] Could not terminate HUD for Gaming Mode: %s", exc)
+            self._hud_proc = None
+            self._hud_pid = None
+
+        av_proc = getattr(self, "_answer_view_proc", None)
+        if av_proc is not None:
+            try:
+                if av_proc.poll() is None:
+                    av_proc.terminate()
+            except Exception as exc:
+                logger.warning("[AnswerView] Could not terminate Answer View for Gaming Mode: %s", exc)
+            self._answer_view_proc = None
+
+    def _get_gaming_preferences(self) -> dict[str, Any]:
+        norm_style = _normalize_hud_style(self.bus.hud_style or "plasma")
+        tray_style = "compact_bottom_pill" if norm_style == "compact_bottom" else "plasma_pill"
+        exact_cleanup = str(self.dictation_cleanup_mode or "off").strip().lower()
+        if not self.gaming_mode.active:
+            self._gaming_saved_hud_style = self.bus.hud_style
+            self._gaming_saved_cleanup_mode = exact_cleanup
+            self._gaming_saved_hud_enabled = bool(self.hud_enabled)
+            self._gaming_saved_answer_view_enabled = bool(self.answer_view_enabled)
+            self._gaming_saved_av_override = self._answer_view_enabled_override
+        tray_cleanup = exact_cleanup if exact_cleanup in {"off", "local", "cloud"} else "off"
+        return {
+            "hud_enabled": bool(self.hud_enabled),
+            "hud_style": tray_style,
+            "cleanup_mode": tray_cleanup,
+            "answer_view_enabled": bool(self._effective_answer_view_enabled()),
+        }
+
+    def _apply_gaming_preferences(self, prefs: dict[str, Any]) -> None:
+        if self.gaming_mode.active:
+            self.hud_enabled = False
+            self.answer_view_enabled = False
+            self._answer_view_enabled_override = False
+            self.dictation_cleanup_mode = "off"
+            self.bus.set_hud_style(_normalize_hud_style(prefs.get("hud_style", "compact_bottom")))
+            self._terminate_optional_ui()
+            logger.info("[Mode] Gaming Mode ENABLED (optional UI shed; dictation & hotkeys active)")
+            return
+
+        saved_hud_enabled = self._gaming_saved_hud_enabled
+        saved_hud_style = self._gaming_saved_hud_style
+        saved_cleanup = self._gaming_saved_cleanup_mode
+        saved_av_enabled = self._gaming_saved_answer_view_enabled
+        saved_av_override = self._gaming_saved_av_override
+
+        self._gaming_saved_hud_enabled = None
+        self._gaming_saved_hud_style = None
+        self._gaming_saved_cleanup_mode = None
+        self._gaming_saved_answer_view_enabled = None
+        self._gaming_saved_av_override = None
+
+        self.hud_enabled = (
+            bool(prefs.get("hud_enabled", True))
+            if saved_hud_enabled is None
+            else bool(saved_hud_enabled)
+        )
+        self.answer_view_enabled = (
+            bool(prefs.get("answer_view_enabled", False))
+            if saved_av_enabled is None
+            else bool(saved_av_enabled)
+        )
+        self._answer_view_enabled_override = saved_av_override
+
+        restored_style = (
+            saved_hud_style
+            if saved_hud_style is not None
+            else _normalize_hud_style(prefs.get("hud_style", "plasma"))
+        )
+        self.bus.set_hud_style(restored_style)
+
+        restored_cleanup = (
+            saved_cleanup
+            if saved_cleanup is not None
+            else str(prefs.get("cleanup_mode", "off"))
+        )
+        if restored_cleanup in transcript_cleanup_win.VALID_MODES:
+            self.dictation_cleanup_mode = restored_cleanup
+        else:
+            self.dictation_cleanup_mode = "off"
+
+        if self.hud_enabled and callable(self._hud_relaunch_fn):
+            try:
+                self._hud_relaunch_fn()
+            except Exception as exc:
+                logger.warning("[Mode] Could not relaunch HUD after exiting Gaming Mode: %s", exc)
+        logger.info(
+            "[Mode] Gaming Mode DISABLED (restored hud_enabled=%s, hud_style=%s, cleanup_mode=%s)",
+            self.hud_enabled,
+            self.bus.hud_style or "plasma",
+            self.dictation_cleanup_mode,
+        )
+
+    def _schedule_gaming_dismiss(self) -> None:
+        loop = self._daemon_loop
+        if loop is not None and loop.is_running():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                task = loop.create_task(self.handle_dismiss(play_clip=False), name="gaming_mode_dismiss")
+                self._track_live_bg_task(task)
+            else:
+                asyncio.run_coroutine_threadsafe(self.handle_dismiss(play_clip=False), loop)
+
+    def toggle_gaming_mode(self) -> dict[str, Any]:
+        res = self.gaming_mode.toggle()
+        if not res.get("active") and res.get("restored_preferences") is not None:
+            res = dict(res)
+            res["restored_preferences"] = {
+                "hud_enabled": self.hud_enabled,
+                "hud_style": self.bus.hud_style,
+                "cleanup_mode": self.dictation_cleanup_mode,
+                "answer_view_enabled": self.answer_view_enabled,
+            }
+        return res
 
     def is_gideon_warm(self) -> bool:
         return time.monotonic() < self._gideon_warm_until
@@ -7117,8 +7293,7 @@ class GideonWindows:
             self.tts.queue_sentence(clean)
 
     def _launch_answer_view_if_enabled(self) -> Optional[subprocess.Popen[Any]]:
-        enabled = os.environ.get("GIDEON_ANSWER_VIEW_ENABLED", "0").strip().lower()
-        if enabled not in {"1", "true", "yes", "on"}:
+        if not self._effective_answer_view_enabled():
             return None
         if _is_headless_test_env():
             return None
@@ -8928,53 +9103,289 @@ class GideonWindows:
 # Tray Icon + Daemon Loop
 # ---------------------------------------------------------------------------
 
-def _start_tray(loop: asyncio.AbstractEventLoop, daemon: GideonWindows, capture: WinAudioCapture, stop_event: threading.Event):
+_TRAY_HUD_STYLES: tuple[tuple[str, str], ...] = (
+    ("plasma", "Plasma Pill"),
+    ("compact_bottom", "Compact Bottom Pill"),
+)
+
+_TRAY_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
+    ("off", "Off"),
+    ("local", "Local"),
+    ("cloud", "Cloud"),
+    ("auto", "Auto"),
+)
+
+
+def _dispatch_to_loop(loop: Optional[asyncio.AbstractEventLoop], fn: Callable[[], Any]) -> None:
+    """Marshal a short synchronous callback onto the daemon asyncio loop when running."""
+    if loop is not None and loop.is_running():
+        try:
+            loop.call_soon_threadsafe(fn)
+            return
+        except RuntimeError:
+            pass
+    fn()
+
+
+def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
+    """Return non-secret runtime model overrides for the tray Providers & Models submenu."""
+    overrides: dict[str, Any] = {}
+    if daemon is None:
+        return overrides
     try:
-        import pystray
-        from PIL import Image
-    except Exception as exc:
-        logger.warning("Tray disabled (%s)", exc)
-        return None
+        live_model = str(getattr(getattr(daemon, "live", None), "model", "") or "").strip()
+        if live_model:
+            overrides["live"] = {"actual_active_model": live_model}
+    except Exception:
+        pass
+    try:
+        codex_model = str(getattr(getattr(daemon, "codex", None), "model", "") or "").strip()
+        last_engine = str(getattr(daemon, "_last_engine", "") or "").strip().lower()
+        last_h = getattr(daemon, "_last_hydrogen_dispatch", None) or {}
+        quota_until = float(getattr(daemon, "_codex_quota_until", 0.0) or 0.0)
+        if last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("actual_model"):
+            overrides["reasoning"] = {
+                "manual_selection": codex_model or None,
+                "actual_active_model": str(last_h["actual_model"]),
+                "fallback_active": quota_until > time.monotonic(),
+            }
+        elif codex_model:
+            overrides["reasoning"] = {"actual_active_model": codex_model}
+    except Exception:
+        pass
+    try:
+        cleanup_mode = str(getattr(daemon, "dictation_cleanup_mode", "") or "").strip().lower()
+        if cleanup_mode in transcript_cleanup_win.VALID_MODES:
+            overrides["cleanup"] = {
+                "manual_selection": cleanup_mode if getattr(daemon, "_dictation_cleanup_mode_explicit", False) else None,
+                "actual_active_model": cleanup_mode,
+            }
+    except Exception:
+        pass
+    return overrides
 
-    icon_path = ROOT / "icon.png"
-    if icon_path.is_file():
-        img = Image.open(icon_path).resize((64, 64))
-    else:
-        img = Image.new("RGB", (64, 64), color=(32, 160, 210))
 
-    def on_toggle_voice_mode(icon, item):
-        next_mode = "classic" if daemon.voice_mode == "live" else "live"
-        daemon.set_voice_mode(next_mode)
+def _create_tray_controller(
+    loop: asyncio.AbstractEventLoop,
+    daemon: GideonWindows,
+    capture: WinAudioCapture,
+    stop_event: threading.Event,
+    *,
+    pystray_module: Any = None,
+    health_runner: Optional[Callable[[], dict[str, Any]]] = None,
+    answer_state_writer: Optional[Callable[..., Any]] = None,
+    restart_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    provider_roles_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    optional_services_fn: Optional[Callable[..., list[dict[str, Any]]]] = None,
+    dark_menu_fn: Optional[Callable[[], bool]] = None,
+    icon_builder_fn: Optional[Callable[..., Any]] = None,
+    music_opener_fn: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Build the Windows tray icon, dynamic pystray menu, and callbacks without starting the loop."""
+    if pystray_module is None:
+        import pystray as pystray_module
+
+    dark_fn = tray_menu_win.enable_windows_dark_menus if dark_menu_fn is None else dark_menu_fn
+    dark_enabled = False
+    try:
+        dark_enabled = bool(dark_fn())
+    except Exception:
+        dark_enabled = False
+
+    img_fn = tray_menu_win.build_tray_icon_image if icon_builder_fn is None else icon_builder_fn
+    img = img_fn(size=64, icon_path=ROOT / "icon.png")
+
+    icon_ref: list[Any] = [None]
+    last_health_thread: list[Optional[threading.Thread]] = [None]
+    _health_runner = tray_menu_win.run_quick_health_summary if health_runner is None else health_runner
+    _answer_writer = answer_view_win.write_answer_state if answer_state_writer is None else answer_state_writer
+    _restart_fn = tray_menu_win.trigger_clean_restart if restart_fn is None else restart_fn
+    _roles_fn = tray_menu_win.inspect_provider_roles if provider_roles_fn is None else provider_roles_fn
+    _services_fn = tray_menu_win.inspect_optional_services if optional_services_fn is None else optional_services_fn
+
+    def on_toggle_voice_mode(icon=None, item=None):
+        def _apply():
+            next_mode = "classic" if daemon.voice_mode == "live" else "live"
+            daemon.set_voice_mode(next_mode)
+
+        _dispatch_to_loop(loop, _apply)
 
     def _make_voice_item(voice_name: str):
-        def _on_select(icon, item):
-            daemon.set_live_voice(voice_name)
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda v=voice_name: daemon.set_live_voice(v))
 
-        return pystray.MenuItem(
+        return pystray_module.MenuItem(
             voice_name,
             _on_select,
             checked=lambda item, v=voice_name: daemon.live.voice == v,
             radio=True,
         )
 
-    voice_submenu = pystray.Menu(*[_make_voice_item(v) for v in LIVE_VOICES])
+    voice_items = [_make_voice_item(v) for v in LIVE_VOICES]
+    voice_submenu = pystray_module.Menu(*voice_items)
 
-    def on_dismiss(icon, item):
-        asyncio.run_coroutine_threadsafe(daemon.handle_dismiss(play_clip=False), loop)
+    def _make_hud_style_item(style_key: str, style_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda s=style_key: daemon.set_hud_style(s))
 
-    def on_open_music(icon, item):
+        return pystray_module.MenuItem(
+            style_label,
+            _on_select,
+            checked=lambda item, s=style_key: _normalize_hud_style(daemon.bus.hud_style or "plasma") == s,
+            radio=True,
+        )
+
+    hud_style_items = [_make_hud_style_item(k, lbl) for k, lbl in _TRAY_HUD_STYLES]
+    hud_style_submenu = pystray_module.Menu(*hud_style_items)
+
+    def _make_cleanup_item(mode_key: str, mode_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_dictation_cleanup_mode(m))
+
+        return pystray_module.MenuItem(
+            mode_label,
+            _on_select,
+            checked=lambda item, m=mode_key: str(daemon.dictation_cleanup_mode or "off").strip().lower() == m,
+            radio=True,
+        )
+
+    cleanup_items = [_make_cleanup_item(k, lbl) for k, lbl in _TRAY_CLEANUP_MODES]
+    cleanup_submenu = pystray_module.Menu(*cleanup_items)
+
+    def on_toggle_gaming_mode(icon=None, item=None):
+        _dispatch_to_loop(loop, daemon.toggle_gaming_mode)
+
+    def _build_provider_items():
         try:
-            os.startfile(str(Path.home() / "Music"))
+            report = _roles_fn(active_overrides=_collect_tray_provider_overrides(daemon))
+        except Exception:
+            report = {"roles": {}, "role_order": []}
+        roles_map = report.get("roles", {}) if isinstance(report, dict) and isinstance(report.get("roles"), dict) else {}
+        role_order = list(report.get("role_order") or tray_menu_win.PROVIDER_ROLES) if isinstance(report, dict) else []
+        items: list[Any] = []
+        for role_key in role_order:
+            info = roles_map.get(role_key)
+            if not isinstance(info, dict):
+                continue
+            role_label = str(info.get("label") or role_key.title())
+            active_model = str(info.get("actual_active_model") or "unconfigured")
+            source = str(info.get("selection_source") or "default")
+            manual = info.get("manual_selection") or "auto"
+            fallbacks = [str(f) for f in (info.get("automatic_fallback") or [])]
+            creds = info.get("credentials") or []
+            cred_parts = [
+                f"{c.get('env')}: {'present' if c.get('present') else 'missing'}"
+                for c in creds
+                if isinstance(c, dict) and c.get("env")
+            ]
+            sub_items = [
+                pystray_module.MenuItem(f"Active: {active_model} ({source})", None, enabled=False),
+                pystray_module.MenuItem(f"Manual: {manual}", None, enabled=False),
+                pystray_module.MenuItem(
+                    f"Fallback: {', '.join(fallbacks) if fallbacks else 'none'}",
+                    None,
+                    enabled=False,
+                ),
+            ]
+            if cred_parts:
+                sub_items.append(
+                    pystray_module.MenuItem("Keys: " + ", ".join(cred_parts), None, enabled=False)
+                )
+            items.append(
+                pystray_module.MenuItem(
+                    f"{role_label}: {active_model}",
+                    pystray_module.Menu(*sub_items),
+                )
+            )
+        if not items:
+            items.append(pystray_module.MenuItem("No provider data", None, enabled=False))
+        return tuple(items)
+
+    def _build_optional_service_items():
+        try:
+            services = list(_services_fn(daemon=daemon, root=ROOT) or [])
+        except Exception:
+            services = []
+        items = [
+            pystray_module.MenuItem(
+                f"{svc.get('label') or svc.get('id') or 'Service'} — {svc.get('detail') or svc.get('status') or 'installed'}",
+                None,
+                enabled=False,
+            )
+            for svc in services
+            if isinstance(svc, dict) and bool(svc.get("installed", True))
+        ]
+        if not items:
+            items.append(pystray_module.MenuItem("No optional services installed", None, enabled=False))
+        return tuple(items)
+
+    providers_submenu = pystray_module.Menu(_build_provider_items)
+    services_submenu = pystray_module.Menu(_build_optional_service_items)
+
+    def on_quick_health_check(icon=None, item=None):
+        def _worker():
+            try:
+                summary = _health_runner()
+                payload = summary.get("answer_payload") if isinstance(summary, dict) else None
+                if payload:
+                    _answer_writer(payload)
+                    launch_fn = getattr(daemon, "_launch_answer_view_if_enabled", None)
+                    if callable(launch_fn):
+                        launch_fn()
+                logger.info(
+                    "[Tray] Quick health check completed: %s",
+                    summary.get("short_summary") if isinstance(summary, dict) else "done",
+                )
+            except Exception as exc:
+                logger.warning("[Tray] Quick health check failed: %s", exc)
+
+        worker = threading.Thread(target=_worker, name="gideon-tray-health", daemon=True)
+        last_health_thread[0] = worker
+        worker.start()
+
+    def on_dismiss(icon=None, item=None):
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(daemon.handle_dismiss(play_clip=False), loop)
+        elif loop is not None and not loop.is_closed():
+            loop.run_until_complete(daemon.handle_dismiss(play_clip=False))
+
+    def on_open_music(icon=None, item=None):
+        music_dir = str(Path.home() / "Music")
+        opener = os.startfile if music_opener_fn is None else music_opener_fn
+        try:
+            opener(music_dir)
         except OSError:
             pass
 
-    def on_quit(icon, item):
-        stop_event.set()
-        icon.stop()
+    def on_restart(icon=None, item=None):
+        target_icon = icon if icon is not None else icon_ref[0]
+        try:
+            res = _restart_fn(stop_event, manage_script=ROOT / "manage_gideon.ps1")
+            if isinstance(res, dict) and not res.get("ok"):
+                logger.warning("[Tray] Clean restart failed: %s", res.get("error") or "unknown error")
+                return
+        except Exception as exc:
+            logger.warning("[Tray] Clean restart raised: %s", exc)
+            return
+        if target_icon is not None:
+            try:
+                target_icon.stop()
+            except Exception:
+                pass
 
-    menu = pystray.Menu(
-        pystray.MenuItem("Gideon (Windows)", None, enabled=False),
-        pystray.MenuItem(
+    def on_quit(icon=None, item=None):
+        target_icon = icon if icon is not None else icon_ref[0]
+        stop_event.set()
+        if target_icon is not None:
+            try:
+                target_icon.stop()
+            except Exception:
+                pass
+
+    sep = getattr(pystray_module.Menu, "SEPARATOR", None)
+    menu_items: list[Any] = [
+        pystray_module.MenuItem("Gideon (Windows)", None, enabled=False),
+        pystray_module.MenuItem(
             lambda item: (
                 "Voice Mode: Gemini Live"
                 if daemon.voice_mode == "live"
@@ -8982,12 +9393,75 @@ def _start_tray(loop: asyncio.AbstractEventLoop, daemon: GideonWindows, capture:
             ),
             on_toggle_voice_mode,
         ),
-        pystray.MenuItem("Live Voice", voice_submenu),
-        pystray.MenuItem("Unload Engines (Bye Bye)", on_dismiss),
-        pystray.MenuItem("Open Music Folder", on_open_music),
-        pystray.MenuItem("Quit", on_quit),
+        pystray_module.MenuItem("Live Voice", voice_submenu),
+        pystray_module.MenuItem("HUD Style", hud_style_submenu),
+        pystray_module.MenuItem("Dictation Cleanup", cleanup_submenu),
+        pystray_module.MenuItem(
+            "Gaming Mode",
+            on_toggle_gaming_mode,
+            checked=lambda item: bool(daemon.gaming_mode.active),
+        ),
+    ]
+    if sep is not None:
+        menu_items.append(sep)
+    menu_items.extend([
+        pystray_module.MenuItem("Providers & Models", providers_submenu),
+        pystray_module.MenuItem("Optional Services", services_submenu),
+    ])
+    if sep is not None:
+        menu_items.append(sep)
+    menu_items.extend([
+        pystray_module.MenuItem("Health Check (Quick)", on_quick_health_check),
+        pystray_module.MenuItem("Unload Engines (Bye Bye)", on_dismiss),
+        pystray_module.MenuItem("Open Music Folder", on_open_music),
+        pystray_module.MenuItem("Restart GIDEON", on_restart),
+    ])
+    if sep is not None:
+        menu_items.append(sep)
+    menu_items.append(pystray_module.MenuItem("Quit", on_quit))
+
+    menu = pystray_module.Menu(*menu_items)
+    tray = pystray_module.Icon("gideon-win", img, "Gideon Windows", menu)
+    icon_ref[0] = tray
+
+    return {
+        "tray": tray,
+        "menu": menu,
+        "items": tuple(menu_items),
+        "dark_menus_enabled": dark_enabled,
+        "last_health_thread": last_health_thread,
+        "callbacks": {
+            "toggle_voice_mode": on_toggle_voice_mode,
+            "voice_items": tuple(voice_items),
+            "hud_style_items": tuple(hud_style_items),
+            "cleanup_items": tuple(cleanup_items),
+            "toggle_gaming_mode": on_toggle_gaming_mode,
+            "build_provider_items": _build_provider_items,
+            "build_optional_service_items": _build_optional_service_items,
+            "quick_health_check": on_quick_health_check,
+            "unload_engines": on_dismiss,
+            "open_music_folder": on_open_music,
+            "restart_gideon": on_restart,
+            "quit": on_quit,
+        },
+    }
+
+
+def _start_tray(loop: asyncio.AbstractEventLoop, daemon: GideonWindows, capture: WinAudioCapture, stop_event: threading.Event):
+    try:
+        import pystray
+    except Exception as exc:
+        logger.warning("Tray disabled (%s)", exc)
+        return None
+
+    controller = _create_tray_controller(
+        loop,
+        daemon,
+        capture,
+        stop_event,
+        pystray_module=pystray,
     )
-    tray = pystray.Icon("gideon-win", img, "Gideon Windows", menu)
+    tray = controller["tray"]
     t = threading.Thread(target=tray.run, name="gideon-tray", daemon=True)
     t.start()
     return tray
@@ -9092,7 +9566,7 @@ class AgyCompletionMonitor:
         return False
 
 
-def _launch_hud_if_enabled(*, cli_mode: bool) -> Optional[subprocess.Popen[Any]]:
+def _launch_hud_if_enabled(*, cli_mode: bool, hud_style: Optional[str] = None) -> Optional[subprocess.Popen[Any]]:
     if cli_mode:
         return None
     enabled = os.environ.get("GIDEON_HUD_ENABLED", "1").strip().lower()
@@ -9106,7 +9580,7 @@ def _launch_hud_if_enabled(*, cli_mode: bool) -> Optional[subprocess.Popen[Any]]
     exe = str(pyw if pyw.is_file() else (py if py.is_file() else Path(sys.executable)))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     cmd = [exe, str(hud_script), "--parent-pid", str(os.getpid())]
-    hud_style_env = _normalize_hud_style(os.environ.get("GIDEON_HUD_STYLE", ""))
+    hud_style_env = _normalize_hud_style(hud_style or os.environ.get("GIDEON_HUD_STYLE", ""))
     if hud_style_env:
         cmd.extend(["--hud-style", hud_style_env])
     try:
@@ -9227,9 +9701,26 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     cmd_pipe.start()
 
     hud_proc = _launch_hud_if_enabled(cli_mode=cli_mode)
+    hud_proc_ref = [hud_proc]
     if hud_proc is not None:
         daemon._hud_pid = hud_proc.pid
+        daemon._hud_proc = hud_proc
         daemon._write_runtime_pid_file()
+
+    def _relaunch_hud() -> Optional[subprocess.Popen[Any]]:
+        if cli_mode or not daemon.hud_enabled:
+            return None
+        existing = daemon._hud_proc
+        if existing is not None and existing.poll() is None:
+            return existing
+        proc = _launch_hud_if_enabled(cli_mode=cli_mode, hud_style=daemon.bus.hud_style or None)
+        hud_proc_ref[0] = proc
+        daemon._hud_proc = proc
+        daemon._hud_pid = proc.pid if proc is not None else None
+        daemon._write_runtime_pid_file()
+        return proc
+
+    daemon._hud_relaunch_fn = _relaunch_hud
 
     mpv_active_ref = [await asyncio.to_thread(music_win.mpv_has_active_media)]
     turn_active_ref = [False]
@@ -11390,13 +11881,14 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 tray.stop()
             except Exception:
                 pass
-        if hud_proc is not None and hud_proc.poll() is None:
+        active_hud = daemon._hud_proc or hud_proc_ref[0]
+        if active_hud is not None and active_hud.poll() is None:
             try:
-                hud_proc.terminate()
-                hud_proc.wait(timeout=1.5)
+                active_hud.terminate()
+                active_hud.wait(timeout=1.5)
             except Exception:
                 try:
-                    hud_proc.kill()
+                    active_hud.kill()
                 except Exception:
                     pass
         await asyncio.to_thread(music_win.quit_mpv)

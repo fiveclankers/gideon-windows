@@ -599,7 +599,12 @@ class TestEchoShieldAudioGateAndFallback(unittest.TestCase):
             finally:
                 loop.close()
         m_thr.assert_called_once()
-        radio_voices = [t for (t, _a, kw) in created_items if kw.get("radio") is True]
+        live_voice_entry = next(
+            (a for (t, a, _kw) in created_items if t == "Live Voice"),
+            None,
+        )
+        self.assertIsNotNone(live_voice_entry)
+        radio_voices = [it.text for it in live_voice_entry if it.kwargs.get("radio") is True]
         self.assertEqual(tuple(radio_voices), live_engine_win.LIVE_VOICES)
 
     def test_signal_bus_listening_clears_reply_and_reconcile_respects_queued_or_live_busy(self) -> None:

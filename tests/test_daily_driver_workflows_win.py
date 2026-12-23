@@ -1130,6 +1130,50 @@ class TestPdfWalkthroughEndToEnd(unittest.TestCase):
                 self.assertIn("expired", r6["reply"].lower())
                 m_start.assert_not_called()
 
+    def test_ordinary_answer_followup_updates_hud_without_circle_hijack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "answer_view.json"
+            daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+            daemon.handle_utterance = AsyncMock(  # type: ignore[method-assign]
+                return_value={
+                    "reply": "Because Gauss's law equates net flux to enclosed charge over epsilon-nought.",
+                    "intent": "question",
+                    "engine": "codex",
+                }
+            )
+            loop = asyncio.new_event_loop()
+            th = threading.Thread(target=loop.run_forever, daemon=True)
+            th.start()
+            orig_write = answer_view_win.write_answer_state
+            try:
+                pipe = gideon_win.WinCmdPipeServer(daemon, loop, threading.Event())
+                with patch.object(
+                    answer_view_win,
+                    "write_answer_state",
+                    side_effect=lambda doc, *, path=None: orig_write(doc, path=state_path),
+                ):
+                    resp = pipe._process_request(
+                        json.dumps({
+                            "cmd": "answer_followup",
+                            "question": "Why does flux cancel outside?",
+                            "answer_id": "ans_prev_1",
+                            "revision": 1,
+                        })
+                    )
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["route"], "utterance")
+                self.assertEqual(resp["domain"], "reasoning")
+                self.assertTrue(resp["answer_written"])
+                updated = answer_view_win.read_answer_state(path=state_path)
+                self.assertIsNotNone(updated)
+                assert updated is not None
+                self.assertIn("Gauss's law", updated.short_answer)
+                self.assertEqual(updated.revision, 2)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                th.join(timeout=2.0)
+                loop.close()
+
 
 if __name__ == "__main__":
     unittest.main()

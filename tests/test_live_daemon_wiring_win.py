@@ -67,6 +67,44 @@ class TestDualModeStateAndSwitching(unittest.TestCase):
         with self.assertRaises(ValueError):
             d_live.set_live_voice("NotAVoice")
 
+    def test_set_live_model_and_scarce_model_no_prewarm_and_codex_cooldown_web_search(self) -> None:
+        daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.voice_mode = "classic"
+        daemon.live.preconnect = AsyncMock(return_value=True)
+
+        # Allowlist accepts known models and rejects unknown models
+        self.assertEqual(daemon.set_live_model("gemini-live-1"), "gemini-live-1")
+        self.assertEqual(daemon.live.model, "gemini-live-1")
+        self.assertEqual(daemon.set_live_model("gemini-live-duplex-1"), "gemini-live-duplex-1")
+        self.assertEqual(daemon.live.model, "gemini-live-duplex-1")
+        with self.assertRaises(ValueError):
+            daemon.set_live_model("not-a-live-model")
+
+        # Switching to live mode with scarce model MUST NOT speculatively prewarm
+        async def _switch() -> None:
+            daemon.set_voice_mode("live")
+            await asyncio.sleep(0.05)
+
+        asyncio.run(_switch())
+        daemon.live.preconnect.assert_not_awaited()
+
+        # Shared _codex_in_cooldown() blocks web_search and voice handoff from hammering Codex
+        daemon._codex_quota_until = time.monotonic() + 120.0
+        self.assertTrue(daemon._codex_in_cooldown())
+        daemon.codex.send_prompt = AsyncMock(side_effect=AssertionError("Codex must not be called during cooldown"))
+        with patch.dict(os.environ, {"GIDEON_WEB_SEARCH_BACKEND": "codex"}, clear=False):
+            with patch("httpx.post", side_effect=RuntimeError("offline")):
+                ws_res = asyncio.run(daemon._execute_live_tool("web_search", {"query": "test cooldown"}))
+        self.assertFalse(ws_res["ok"])
+        daemon.codex.send_prompt.assert_not_awaited()
+
+        # _dispatch_to_codex also honors cooldown even when allow_hydrogen_fallback=False
+        cd_reply = asyncio.run(
+            daemon._dispatch_to_codex("hello", speak=False, allow_hydrogen_fallback=False)
+        )
+        self.assertIn("usage limit", cd_reply.lower())
+        daemon.codex.send_prompt.assert_not_awaited()
+
     def test_classic_voice_reflex_mode_and_voice_switching(self) -> None:
         daemon = gideon_win.GideonWindows(speak_enabled=False, track_pids=False)
         daemon.decision.classify = MagicMock(side_effect=AssertionError("must not call Decision 1"))

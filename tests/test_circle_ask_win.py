@@ -427,8 +427,10 @@ class TestPromptAndMathParsing(unittest.TestCase):
         self.assertEqual(parsed["status"], "ok")
         self.assertEqual(parsed["provider"], "Codex")
         self.assertEqual(parsed["domain"], "screen")
-        self.assertEqual(parsed["attachment"]["label"], "1 cropped region")
+        self.assertEqual(parsed["attachment"]["label"], "1 cropped region · Codex")
         self.assertEqual(parsed["attachment"]["provider"], "Codex")
+        self.assertEqual(parsed["attachment"]["model"], "")
+        self.assertEqual(parsed["attachment"]["expires_at"], crop.expires_at)
         self.assertTrue(parsed["attachment"]["ephemeral"])
 
         eq0 = parsed["equations"][0]["latex"]
@@ -467,7 +469,15 @@ class TestPromptAndMathParsing(unittest.TestCase):
         self.assertEqual(parsed["status"], "fallback_text")
         self.assertEqual(parsed["domain"], "screen")
         self.assertEqual(parsed["short_answer"], "Option C is correct.")
-        self.assertEqual(parsed["attachment"], {"label": "1 cropped region", "provider": "Codex", "ephemeral": True})
+        self.assertEqual(
+            parsed["attachment"],
+            {
+                "label": "1 cropped region · Codex",
+                "provider": "Codex",
+                "model": "",
+                "ephemeral": True,
+            },
+        )
         self.assertEqual(len(parsed["equations"]), 2)
         for tok in (r"\nabla", r"\partial", r"\frac", r"\hat{i}", r"\hat{j}", "-"):
             self.assertIn(tok, parsed["equations"][0]["latex"])
@@ -770,7 +780,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertEqual(after["status"], "crop_expired")
                     self.assertEqual(len(seen_payloads), 3)
 
-                    # Re-submit a crop, verify answer_followup routes to circle when crop is active
+                    # Re-submit a crop, verify answer_followup routes to circle ONLY when crop_id matches
                     res4 = daemon.submit_circle_question(
                         [(150, 120), (350, 290)],
                         question="New crop",
@@ -781,11 +791,51 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertEqual(res4["status"], "ok")
                     self.assertTrue(daemon.bus.answer_active)
                     self.assertEqual(daemon.bus.answer_domain, "screen")
+                    active_crop_for_fu = daemon.circle_ask.get_active_crop()
+                    assert active_crop_for_fu is not None
                     af_circle = pipe._process_request(
-                        json.dumps({"cmd": "answer_followup", "question": "Check domain"})
+                        json.dumps({
+                            "cmd": "answer_followup",
+                            "question": "Check domain",
+                            "crop_id": active_crop_for_fu.crop_id,
+                        })
                     )
                     self.assertTrue(af_circle["ok"])
                     self.assertEqual(af_circle["route"], "circle")
+                    self.assertEqual(len(seen_payloads), 5)
+
+                    # answer_followup with mismatched crop_id returns crop_expired without hijacking
+                    af_bad_crop = pipe._process_request(
+                        json.dumps({
+                            "cmd": "answer_followup",
+                            "question": "Stale crop",
+                            "crop_id": "crop_nonexistent",
+                        })
+                    )
+                    self.assertFalse(af_bad_crop["ok"])
+                    self.assertEqual(af_bad_crop["status"], "crop_expired")
+                    self.assertEqual(len(seen_payloads), 5)
+
+                    # Ordinary answer_followup WITHOUT crop_id does NOT get hijacked by active circle crop!
+                    daemon.handle_utterance = mock.AsyncMock(  # type: ignore[method-assign]
+                        return_value={"reply": "Ordinary reply.", "intent": "general", "engine": "codex"}
+                    )
+                    af_no_hijack = pipe._process_request(
+                        json.dumps({
+                            "cmd": "answer_followup",
+                            "question": "Follow up ordinary card",
+                            "answer_id": "ans_ordinary_1",
+                            "revision": 2,
+                        })
+                    )
+                    self.assertTrue(af_no_hijack["ok"])
+                    self.assertEqual(af_no_hijack["route"], "utterance")
+                    self.assertTrue(af_no_hijack["answer_written"])
+                    self.assertEqual(af_no_hijack["domain"], "reasoning")
+                    published_fu = answer_view_win.read_answer_state(path=state_path)
+                    assert published_fu is not None
+                    self.assertEqual(published_fu.short_answer, "Ordinary reply.")
+                    self.assertEqual(published_fu.revision, 3)
                     self.assertEqual(len(seen_payloads), 5)
 
                     # answer_dismiss retracts HUD answer AND releases active circle crop
@@ -798,7 +848,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertTrue(active_crop2.dismissed)
                     self.assertEqual(active_crop2.png_bytes, b"")
 
-                    # Without active crop, answer_followup dispatches to daemon.handle_utterance
+                    # Without active crop, answer_followup dispatches to daemon.handle_utterance and publishes to HUD
                     daemon.handle_utterance = mock.AsyncMock(  # type: ignore[method-assign]
                         return_value={"reply": "Followup handled.", "intent": "general", "engine": "codex"}
                     )
@@ -808,6 +858,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertTrue(af_utt["ok"])
                     self.assertEqual(af_utt["route"], "utterance")
                     self.assertEqual(af_utt["reply"], "Followup handled.")
+                    self.assertTrue(af_utt["answer_written"])
                     daemon.handle_utterance.assert_awaited_once()
         finally:
             self._stop_bg_loop(loop, loop_thread)
@@ -866,7 +917,16 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
     def _make_fake_tk_and_imagetk(self, *, on_mainloop=None):
         tk_mod = types.ModuleType("tkinter")
         pil_imagetk = types.ModuleType("PIL.ImageTk")
-        state = {"destroyed": False, "after_polls": 0, "cancelled_ids": [], "bindings": {}, "rects": [], "lines": []}
+        state = {
+            "destroyed": False,
+            "after_polls": 0,
+            "cancelled_ids": [],
+            "bindings": {},
+            "rects": [],
+            "lines": [],
+            "image_updates": 0,
+            "focus_force_calls": 0,
+        }
 
         class _FakeCanvas:
             def __init__(self, *args, **kwargs) -> None:
@@ -878,6 +938,11 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
             def create_image(self, *args, **kwargs) -> int:
                 self.images.append(kwargs.get("image"))
                 return 1
+
+            def itemconfigure(self, _item_id: int, **kwargs) -> None:
+                if "image" in kwargs:
+                    self.images.append(kwargs["image"])
+                    state["image_updates"] += 1
 
             def create_rectangle(self, *args, **kwargs) -> int:
                 state["rects"].append((args, kwargs))
@@ -915,13 +980,16 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
                 state["bindings"][name] = fn
 
             def focus_force(self) -> None:
+                state["focus_force_calls"] += 1
+
+            def update_idletasks(self) -> None:
                 pass
 
             def after(self, ms: int, fn):
                 aid = self._next_id
                 self._next_id += 1
                 self._scheduled[aid] = (ms, fn)
-                if ms in (25, 50):
+                if ms in (16, 25, 50):
                     state["after_polls"] += 1
                 return aid
 
@@ -1024,14 +1092,10 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
         self.assertFalse(res["cancelled"])
         self.assertEqual(res["reason"], "released")
         self.assertEqual(res["points"], [(100.0, 120.0), (220.0, 120.0), (220.0, 240.0)])
-        # Double-pass glow + core trail: 2 segments * 2 lines = 4 canvas lines
-        self.assertEqual(len(state["lines"]), 4)
-        self.assertEqual(state["lines"][0][1]["fill"], ca.BLUE_TRAIL_GLOW_COLOR)
-        self.assertEqual(state["lines"][1][1]["fill"], ca.BLUE_TRAIL_COLOR)
-        # Subtle 2px armed-frame hairline along monitor border
-        self.assertEqual(len(state["rects"]), 1)
-        self.assertEqual(state["rects"][0][1]["outline"], ca.BLUE_TRAIL_COLOR)
-        self.assertEqual(state["rects"][0][1]["width"], 2)
+        # Pillow-composited preview updates the canvas image (no Tk create_line/create_rectangle RGBA hacks)
+        self.assertGreaterEqual(state["image_updates"], 1)
+        # Never steals foreground focus via focus_force()
+        self.assertEqual(state["focus_force_calls"], 0)
         self.assertGreaterEqual(state["after_polls"], 1)
         self.assertTrue(state["destroyed"])
         self.assertIsNone(overlay.clean_frame)
@@ -1374,12 +1438,16 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
                     _frame,
                     *,
                     initial_hwnd=0,
+                    initial_points=None,
+                    owns_capture=False,
+                    audio_level_path=None,
+                    status_queue=None,
                     cancel_event=None,
                     release_event=None,
                     timeout_s=30.0,
                     python_exe=None,
                 ) -> dict:
-                    del initial_hwnd, release_event, timeout_s, python_exe
+                    del initial_hwnd, initial_points, owns_capture, audio_level_path, status_queue, release_event, timeout_s, python_exe
                     overlay_cancel_evs.append(cancel_event)
                     overlay_started.set()
                     if mode == "cancel":
@@ -1668,6 +1736,347 @@ class TestCircleVoiceBridgeAndAnswerViewLaunch(unittest.TestCase):
         self.assertEqual(hk._handle_key_event(0x1B, False, True), 1)
         evs = _drain_events(hk)
         self.assertEqual([k for k, _ in evs], ["circle_cancel"])
+
+
+class TestTrackCCircleUxOverhaul(unittest.TestCase):
+    """Regression tests for Track C adaptive crop, preview pill, model tag, Fish tags, stop/Esc."""
+
+    def test_adaptive_crop_geometry_155x104_underline_and_edge_translation(self) -> None:
+        mon_100 = ca.MonitorRect(left=0, top=0, right=1920, bottom=1080, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+
+        # 1. Former 155x104 case (99x48 gesture at 100% DPI) expands to at least 480x240
+        box, status = ca.compute_circle_crop_box([(500, 400), (599, 448)], mon_100)
+        self.assertEqual(status, "ok")
+        assert box is not None
+        x0, y0, x1, y1 = box
+        self.assertGreaterEqual(x1 - x0, 480)
+        self.assertGreaterEqual(y1 - y0, 240)
+        self.assertEqual((x1 - x0, y1 - y0), (480, 240))
+
+        # 2. Thin horizontal underline (350x2) is accepted with >=104px above and >=48px below
+        u_box, u_status = ca.compute_circle_crop_box([(600, 500), (950, 502)], mon_100)
+        self.assertEqual(u_status, "ok")
+        assert u_box is not None
+        ux0, uy0, ux1, uy1 = u_box
+        self.assertGreaterEqual(ux1 - ux0, 480)
+        self.assertLessEqual(uy0, 500 - 104)
+        self.assertGreaterEqual(uy1, 502 + 48)
+
+        # 3. Tiny dot/blob (<8 logical px on both axes) is still rejected
+        t_box, t_status = ca.compute_circle_crop_box([(500, 500), (506, 505)], mon_100)
+        self.assertIsNone(t_box)
+        self.assertEqual(t_status, "empty_selection")
+
+        # 4. Near left/top edge translates rectangle inward preserving full 480x240
+        e_box, e_status = ca.compute_circle_crop_box([(10, 10), (100, 50)], mon_100)
+        self.assertEqual(e_status, "ok")
+        assert e_box is not None
+        self.assertEqual(e_box, (0, 0, 480, 240))
+
+        # 5. Controller uses adaptive default (no hardcoded pad_px=28, min_size_px=24)
+        ctrl = ca.CircleAskController(provider_destination="Gemini")
+        self.assertIsNone(ctrl.pad_px)
+        self.assertIsNone(ctrl.min_size_px)
+
+    def test_render_circle_overlay_preview_has_pill_crop_box_and_keeps_clean_frame_immutable(self) -> None:
+        mon = ca.MonitorRect(left=0, top=0, right=960, bottom=540, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+        clean = Image.new("RGB", (960, 540), (245, 245, 245))
+        before_bytes = clean.tobytes()
+        pts = [(300.0, 250.0), (420.0, 310.0)]
+
+        preview = ca.render_circle_overlay_preview(
+            clean,
+            pts,
+            mon,
+            listening_state="listening",
+            audio_level=0.72,
+        )
+        self.assertEqual(preview.size, (960, 540))
+        self.assertEqual(clean.tobytes(), before_bytes)
+
+        # Outside crop area is dimmed (~14% darker than 245 -> ~211)
+        outside_px = preview.getpixel((20, 200))
+        self.assertLess(outside_px[0], 225)
+        self.assertGreater(outside_px[0], 195)
+
+        # Top-center Listening pill surface is near-black (around y=20..56, x=480)
+        pill_px = preview.getpixel((480, 25))
+        self.assertLess(pill_px[0], 35)
+        self.assertLess(pill_px[1], 35)
+        self.assertLess(pill_px[2], 35)
+
+        # Other pill states render cleanly without error
+        for st in ("starting", "no_mic", "processing"):
+            img_st = ca.render_circle_overlay_preview(clean, pts, mon, listening_state=st, audio_level=0.0)
+            self.assertEqual(img_st.size, (960, 540))
+
+    def test_model_attribution_expiry_fish_tag_cleanup_and_empty_rejection(self) -> None:
+        import asyncio
+        import gideon_win as gw
+
+        mon = ca.MonitorRect(left=0, top=0, right=1280, bottom=720, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+        frame = Image.new("RGB", (1280, 720), (20, 24, 32))
+
+        # 1. Fish stage tags stripped while math brackets & citations survive
+        self.assertEqual(
+            ca.strip_fish_stage_tags("[chuckle] The interval is [0, 1] and f([x]) = [ x ] [sigh]."),
+            "The interval is [0, 1] and f([x]) = [ x ].",
+        )
+        self.assertEqual(
+            ca.strip_fish_stage_tags("[whisper] See [1] and [pause] [Smith 2024]."),
+            "See [1] and [Smith 2024].",
+        )
+
+        # 2. Empty vision response rejected as error instead of fallback_text success
+        empty_parsed = ca.parse_circle_ask_response("   ", provider="Gemini", model="gemini-helium")
+        self.assertEqual(empty_parsed["status"], "error")
+        self.assertEqual(empty_parsed["attachment"]["label"], "1 cropped region · Gemini (gemini-helium)")
+
+        # 3. Daemon vision callback captures actual model from last_call_meta & populates expires_at
+        daemon = gw.GideonWindows(speak_enabled=False, track_pids=False)
+        eng = daemon._ensure_circle_vision_engine()
+
+        async def _fake_ask(prompt: str, png_bytes: bytes, *, mime_type: str = "image/png", cancel_event=None):
+            del prompt, png_bytes, mime_type, cancel_event
+            eng.last_call_meta = {"model": "gemini-helium"}
+            return json.dumps({
+                "title": "Interval",
+                "short_answer": "x is in [0, 1]",
+                "prose": "Solve on [0, 1].",
+                "equations": [],
+                "speech_summary": "[chuckle] The solution lies in [0, 1] [sigh].",
+            })
+
+        eng.ask_with_ephemeral_image = _fake_ask  # type: ignore[method-assign]
+        loop = asyncio.new_event_loop()
+        th = threading.Thread(target=loop.run_forever, daemon=True)
+        th.start()
+        try:
+            res = daemon.submit_circle_question(
+                [(200, 200), (320, 260)],
+                question="Where is x?",
+                monitor=mon,
+                clean_frame=frame,
+                loop=loop,
+                publish_answer=False,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["model"], "gemini-helium")
+            self.assertEqual(res["attachment"]["label"], "1 cropped region · Gemini (gemini-helium)")
+            self.assertEqual(res["attachment"]["model"], "gemini-helium")
+            self.assertGreater(res["attachment"]["expires_at"], 0.0)
+            self.assertEqual(res["speech_summary"], "The solution lies in [0, 1].")
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            th.join(timeout=2.0)
+            loop.close()
+
+    def test_pipe_circle_stop_and_answer_stop_cancel_and_interrupt(self) -> None:
+        import asyncio
+        import gideon_win as gw
+
+        daemon = gw.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.cancel_circle_ask = mock.MagicMock(return_value={"status": "cancelled"})  # type: ignore[method-assign]
+        daemon.interrupt_active_turn = mock.AsyncMock()  # type: ignore[method-assign]
+
+        loop = asyncio.new_event_loop()
+        th = threading.Thread(target=loop.run_forever, daemon=True)
+        th.start()
+        try:
+            pipe = gw.WinCmdPipeServer(daemon, loop, threading.Event())
+            for cmd in ("circle_stop", "answer_stop"):
+                daemon.cancel_circle_ask.reset_mock()
+                daemon.interrupt_active_turn.reset_mock()
+                resp = pipe._process_request(json.dumps({"cmd": cmd}))
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["status"], "cancelled")
+                daemon.cancel_circle_ask.assert_called_once()
+                # Wait briefly for coroutine scheduled onto loop
+                fut = asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop)
+                fut.result(timeout=1.0)
+                daemon.interrupt_active_turn.assert_awaited_once()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            th.join(timeout=2.0)
+            loop.close()
+
+    def test_escape_passes_through_when_followup_popup_is_foreground(self) -> None:
+        import gideon_win as gw
+
+        answer_state = {"active": True}
+        hk = gw.WinHotkeyListener(
+            "alt+space",
+            on_press=lambda: None,
+            on_release=lambda _h=0.0: None,
+            should_dismiss_answer=lambda: answer_state["active"],
+            on_answer_dismiss=lambda _r="escape": answer_state.__setitem__("active", False),
+        )
+        # First Escape while follow-up editor popup is foreground: NOT swallowed, NO dismiss
+        with mock.patch.object(gw, "_is_followup_popup_foreground", return_value=True):
+            self.assertIsNone(hk._handle_key_event(0x1B, True, False))
+            self.assertIsNone(hk._handle_key_event(0x1B, False, True))
+        self.assertTrue(hk._cb_queue.empty())
+        self.assertTrue(answer_state["active"])
+
+        # Second Escape after popup closes: swallowed and emits answer_dismiss
+        with mock.patch.object(gw, "_is_followup_popup_foreground", return_value=False):
+            self.assertEqual(hk._handle_key_event(0x1B, True, False), 1)
+            self.assertEqual(hk._handle_key_event(0x1B, False, True), 1)
+        evs = []
+        while not hk._cb_queue.empty():
+            ev = hk._cb_queue.get_nowait()
+            if ev is not None:
+                evs.append(ev)
+        self.assertEqual([k for k, _ in evs], ["answer_dismiss"])
+
+    def test_preset_release_preserves_buffered_initial_points(self) -> None:
+        mon = ca.MonitorRect(left=0, top=0, right=1920, bottom=1080, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+        frame = Image.new("RGB", (1920, 1080), (10, 10, 10))
+        rel_ev = threading.Event()
+        rel_ev.set()
+        with mock.patch.object(ca.subprocess, "Popen") as mock_popen:
+            res = ca.run_overlay_subprocess(
+                mon,
+                frame,
+                initial_points=[(100, 100), (200, 150), (300, 200)],
+                release_event=rel_ev,
+            )
+        mock_popen.assert_not_called()
+        self.assertFalse(res["cancelled"])
+        self.assertEqual(res["points"], [(100.0, 100.0), (200.0, 150.0), (300.0, 200.0)])
+
+    def test_superseded_circle_generation_cannot_publish_or_speak(self) -> None:
+        import asyncio
+        from contextlib import ExitStack
+        import gideon_win as gw
+
+        mon = ca.MonitorRect(left=0, top=0, right=1280, bottom=720, scale_x=1.0, scale_y=1.0, index=0, is_primary=True)
+        frame = Image.new("RGB", (1280, 720), (15, 18, 22))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            stop_file = tmpdir / "stop.signal"
+            log_dir = tmpdir / "logs"
+            runtime_dir = tmpdir / "runtime"
+            log_dir.mkdir()
+            runtime_dir.mkdir()
+
+            daemon = gw.GideonWindows(speak_enabled=True, track_pids=False)
+            daemon.voice_mode = "classic"
+            daemon.codex.start = mock.AsyncMock()
+            daemon.close = mock.AsyncMock()
+            daemon.tts.queue_sentence = mock.MagicMock()
+            published: list[dict] = []
+            daemon._publish_circle_answer = lambda r: (published.append(r), True)[1]  # type: ignore[method-assign]
+            daemon.stt.live_streaming_enabled = mock.MagicMock(return_value=False)
+            daemon.stt.create_live_session = mock.MagicMock(return_value=None)
+            daemon.stt.active_backend = mock.MagicMock(return_value="groq")
+
+            fake_cap = mock.MagicMock()
+            fake_cap.sample_rate = 16000
+            fake_cap.block_frames = 1280
+            fake_cap._ptt_active = threading.Event()
+            fake_cap._hot_mic_capturing = False
+            fake_cap._utterance_queue = mock.MagicMock()
+            fake_cap._utterance_queue.empty.return_value = True
+            fake_cap.recording = None
+            fake_cap.begin_ptt.side_effect = lambda **_kw: fake_cap._ptt_active.set()
+            fake_cap.end_ptt.side_effect = lambda: (fake_cap._ptt_active.clear(), False)[1]
+            fake_cap.cancel_ptt.side_effect = lambda: fake_cap._ptt_active.clear()
+            fake_cap.get_utterance.return_value = None
+
+            callbacks: dict = {}
+
+            def _fake_hk(_spec, on_press, on_release, **kw):
+                callbacks["circle_press"] = kw["on_circle_press"]
+                callbacks["circle_release"] = kw["on_circle_release"]
+                callbacks["circle_cancel"] = kw["on_circle_cancel"]
+                return mock.MagicMock()
+
+            first_in_vision = threading.Event()
+            allow_first_return = threading.Event()
+            second_done = threading.Event()
+            call_count = [0]
+
+            def _fake_submit(pts, question="", **kw):
+                del pts, question, kw
+                call_count[0] += 1
+                idx = call_count[0]
+                if idx == 1:
+                    first_in_vision.set()
+                    allow_first_return.wait(timeout=2.0)
+                    return {"status": "ok", "short_answer": "STALE", "speech_summary": "[chuckle] STALE"}
+                second_done.set()
+                return {"status": "ok", "short_answer": "FRESH", "speech_summary": "[chuckle] FRESH [0, 1]"}
+
+            daemon.submit_circle_question = _fake_submit  # type: ignore[method-assign]
+
+            def _fake_overlay(*_a, **_kw):
+                return {"cancelled": False, "reason": "released", "points": [(100.0, 100.0), (260.0, 220.0)]}
+
+            async def _driver():
+                try:
+                    for _ in range(100):
+                        if "circle_press" in callbacks:
+                            break
+                        await asyncio.sleep(0.01)
+                    callbacks["circle_press"]()
+                    callbacks["circle_release"](0.2)
+                    await asyncio.to_thread(first_in_vision.wait, 2.0)
+                    # Supersede gen 1 with gen 2 before gen 1 finishes!
+                    callbacks["circle_press"]()
+                    callbacks["circle_release"](0.2)
+                    allow_first_return.set()
+                    await asyncio.sleep(0.25)
+                finally:
+                    stop_file.write_text("stop", encoding="utf-8")
+
+            orig_log_dir = gw.LOG_DIR
+            orig_runtime = gw.RUNTIME_ROOT
+            orig_pid = gw.PID_FILE
+
+            async def _runner():
+                drv = asyncio.create_task(_driver())
+                await gw.run_daemon(cli_mode=False)
+                await drv
+
+            with ExitStack() as stack:
+                for ctx in (
+                    mock.patch.dict("os.environ", {"GIDEON_STATE_FILE": str(runtime_dir / "state.json")}, clear=False),
+                    mock.patch.object(gw, "STOP_SIGNAL_FILE", stop_file),
+                    mock.patch.object(gw, "GideonWindows", return_value=daemon),
+                    mock.patch.object(gw, "WinAudioCapture", return_value=fake_cap),
+                    mock.patch.object(gw, "WinCmdPipeServer", return_value=mock.MagicMock()),
+                    mock.patch.object(gw, "WinHotkeyListener", side_effect=_fake_hk),
+                    mock.patch.object(gw, "AudioDucker", return_value=mock.MagicMock(is_ducked=False)),
+                    mock.patch.object(gw, "_launch_hud_if_enabled", return_value=None),
+                    mock.patch.object(gw, "_start_tray", return_value=None),
+                    mock.patch.object(gw, "_is_headless_test_env", return_value=False),
+                    mock.patch.object(gw.lastfm_win, "start_scrobbler", return_value=None),
+                    mock.patch.object(gw.music_win, "mpv_has_active_media", return_value=False),
+                    mock.patch.object(gw.music_win, "quit_mpv", return_value=None),
+                    mock.patch.object(gw.music_win, "load_library", return_value=[]),
+                    mock.patch.object(ca, "enable_per_monitor_dpi_awareness"),
+                    mock.patch.object(ca, "enumerate_monitors", return_value=[mon]),
+                    mock.patch.object(ca, "monitor_for_point", return_value=mon),
+                    mock.patch.object(ca, "get_foreground_hwnd", return_value=111),
+                    mock.patch.object(ca, "capture_monitor_image", return_value=frame),
+                    mock.patch.object(ca, "run_overlay_subprocess", side_effect=_fake_overlay),
+                ):
+                    stack.enter_context(ctx)
+                try:
+                    gw.LOG_DIR = log_dir
+                    gw.RUNTIME_ROOT = runtime_dir
+                    gw.PID_FILE = tmpdir / "runtime.pid.json"
+                    asyncio.run(_runner())
+                finally:
+                    gw.LOG_DIR = orig_log_dir
+                    gw.RUNTIME_ROOT = orig_runtime
+                    gw.PID_FILE = orig_pid
+
+            self.assertFalse(any(p.get("short_answer") == "STALE" for p in published))
+            for call in daemon.tts.queue_sentence.call_args_list:
+                self.assertNotIn("STALE", call.args[0])
+                self.assertNotIn("[chuckle]", call.args[0])
 
 
 if __name__ == "__main__":

@@ -711,7 +711,7 @@ class TestHydrogenFallbackCodexCooldownAndAudioLevel(unittest.TestCase):
         self.assertEqual(engines_win.DEFAULT_HYDROGEN_MODEL, "gemini-helium")
         self.assertEqual(
             engines_win.DEFAULT_HYDROGEN_FALLBACK_MODELS,
-            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"),
         )
         helium_payload = engines_win.WinGeminiAPIEngine(
             _Bus(), _TTS(), api_keys=("k1",), client=_Client("503_then_25")
@@ -836,13 +836,14 @@ class TestHydrogenFallbackCodexCooldownAndAudioLevel(unittest.TestCase):
                 daemon.codex.send_prompt.assert_not_awaited()
                 daemon.hydrogen.send_prompt.assert_awaited_once()
 
-                # Turn 3: Tool-heavy desktop_task still routes to Codex even during quota cooldown
+                # Turn 3: During Codex quota cooldown, desktop_task also honors cooldown instead of hammering Codex
                 daemon.codex.send_prompt = AsyncMock(return_value="Checked files.")
                 daemon.hydrogen.send_prompt.reset_mock()
                 daemon.decision.classify = MagicMock(return_value=("desktop_task", 0.99, {}))
                 r3 = asyncio.run(daemon.handle_utterance("List my downloads folder"))
                 self.assertEqual(r3["engine"], "codex")
-                daemon.codex.send_prompt.assert_awaited_once()
+                daemon.codex.send_prompt.assert_not_awaited()
+                self.assertIn("usage limit", r3["reply"].lower())
                 daemon.hydrogen.send_prompt.assert_not_awaited()
             finally:
                 gideon_win.LOG_DIR = orig_log_dir

@@ -21,19 +21,58 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 import uuid
 
 DEFAULT_CIRCLE_HOTKEY = "lctrl+lalt"
 DEFAULT_CROP_TTL_SECONDS = 600.0
 BLUE_TRAIL_COLOR = "#38BDF8"
 BLUE_TRAIL_GLOW_COLOR = "#0284C7"
+CROP_PREVIEW_OUTLINE_COLOR = "#C4B5FD"
+_PREVIEW_INTERVAL_S = 0.033
+_AUDIO_LEVEL_FRESH_S = 0.35
+_AUDIO_ATTACK_TAU_S = 0.045
+_AUDIO_RELEASE_TAU_S = 0.140
+_MAX_OUTPUT_POINTS = 512
+
+_FISH_STAGE_TAGS: frozenset[str] = frozenset({
+    "chuckle", "chuckles", "chuckling",
+    "laugh", "laughs", "laughing", "laughter", "soft laugh", "light laugh",
+    "sigh", "sighs", "sighing",
+    "snicker", "snickers", "snickering",
+    "gasp", "gasps", "gasping",
+    "pause", "short pause", "long pause", "beat",
+    "whisper", "whispers", "whispering",
+    "groan", "groans", "groaning",
+    "giggle", "giggles", "giggling",
+    "scoff", "scoffs", "scoffing",
+    "smirk", "smirks",
+    "clear throat", "clears throat", "throat clear",
+    "cough", "coughs", "coughing",
+    "yawn", "yawns", "yawning",
+    "sniff", "sniffs", "sniffle", "sniffles",
+    "sob", "sobs", "sobbing", "crying", "cry",
+    "exhale", "exhales", "inhale", "inhales", "deep breath", "takes a breath",
+    "excited", "nervous", "hesitant", "sarcastic", "serious", "empathetic",
+    "amused", "surprised", "sad", "happy", "angry", "calm",
+    "softly", "quietly", "loudly", "slowly", "quickly", "warmly",
+    "deadpan", "deadpan tone", "cheerful", "relieved", "curious",
+    "thoughtful", "confident", "embarrassed", "disappointed", "proud",
+    "dramatic", "low voice", "hushed", "mutter", "mutters", "muttering",
+    "chortle", "chortles", "hum", "hums", "hmm", "uh", "um",
+    "emphasis", "breathy", "gentle", "gently", "stern", "sternly",
+})
+_BRACKET_TAG_RE = re.compile(r"\[([^\[\]]{1,32})\](?!\()")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:])")
+_FONT_CACHE: dict[int, Any] = {}
 
 _KEY_ALIASES: dict[str, str] = {
     "ctrl": "ctrl",
@@ -96,7 +135,7 @@ _DISPLAY_EQ_RE = re.compile(r"\$\$(.*?)\$\$|\\\[(.*?)\\\]", re.DOTALL)
 _MATH_FENCE_RE = re.compile(r"```(?:latex|tex|math)\s*\n(.*?)\n\s*```", re.DOTALL | re.IGNORECASE)
 _INVALID_JSON_ESCAPE_RE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
 
-VisionFn = Callable[[str, bytes, threading.Event], str]
+VisionFn = Callable[[str, bytes, threading.Event], Any]
 CaptureFn = Callable[["MonitorRect"], Any]
 
 
@@ -205,20 +244,103 @@ def validate_circle_hotkey(
 # 2. Per-Monitor v2 DPI Awareness & Mixed-DPI / Negative-Origin Geometry
 # ---------------------------------------------------------------------------
 
+_WIN_USER32_CACHE: list[Any] = []
+_WIN_USER32_LOCK = threading.Lock()
+_ERROR_ACCESS_DENIED = 5
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+_HWND_TOPMOST = ctypes.c_void_p(-1)
+_SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
+_GA_ROOT = 2
+
+
+def _win_user32() -> Any:
+    """Return a WinDLL(user32, use_last_error=True) handle with Win64-safe signatures."""
+    if os.name != "nt":
+        return None
+    if _WIN_USER32_CACHE:
+        return _WIN_USER32_CACHE[0]
+    with _WIN_USER32_LOCK:
+        if _WIN_USER32_CACHE:
+            return _WIN_USER32_CACHE[0]
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        user32.MonitorFromPoint.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.EnumDisplayMonitors.argtypes = [
+            wintypes.HDC,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.LPARAM,
+        ]
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if hasattr(user32, "SetProcessDPIAware"):
+            user32.SetProcessDPIAware.argtypes = []
+            user32.SetProcessDPIAware.restype = wintypes.BOOL
+        if hasattr(user32, "GetThreadDpiAwarenessContext"):
+            user32.GetThreadDpiAwarenessContext.argtypes = []
+            user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        if hasattr(user32, "AreDpiAwarenessContextsEqual"):
+            user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            user32.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
+        _WIN_USER32_CACHE.append(user32)
+        return user32
+
+
 def enable_per_monitor_dpi_awareness() -> str:
-    """Enable Per-Monitor v2 DPI awareness with fallback to system DPI aware."""
+    """Enable Per-Monitor v2 DPI awareness, checking API return values honestly."""
     if os.name != "nt":
         return "unavailable"
     try:
-        user32 = ctypes.windll.user32
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        return "per_monitor_v2"
+        user32 = _win_user32()
+        if user32 is not None and hasattr(user32, "SetProcessDpiAwarenessContext"):
+            ctypes.set_last_error(0)
+            ok = bool(user32.SetProcessDpiAwarenessContext(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+            if ok:
+                return "per_monitor_v2"
+            err = ctypes.get_last_error()
+            if (
+                err == _ERROR_ACCESS_DENIED
+                and hasattr(user32, "GetThreadDpiAwarenessContext")
+                and hasattr(user32, "AreDpiAwarenessContextsEqual")
+            ):
+                cur_ctx = user32.GetThreadDpiAwarenessContext()
+                if cur_ctx and bool(
+                    user32.AreDpiAwarenessContextsEqual(
+                        cur_ctx, _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                    )
+                ):
+                    return "per_monitor_v2"
     except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-            return "system_aware"
-        except Exception:
-            return "unavailable"
+        pass
+    try:
+        user32 = _win_user32()
+        if user32 is not None and hasattr(user32, "SetProcessDPIAware"):
+            if bool(user32.SetProcessDPIAware()):
+                return "system_aware"
+    except Exception:
+        pass
+    return "unavailable"
 
 
 def get_foreground_hwnd() -> int:
@@ -226,9 +348,28 @@ def get_foreground_hwnd() -> int:
     if os.name != "nt":
         return 0
     try:
-        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        user32 = _win_user32()
+        if user32 is None:
+            return 0
+        return int(user32.GetForegroundWindow() or 0)
     except Exception:
         return 0
+
+
+def get_cursor_pos() -> Optional[tuple[float, float]]:
+    """Return the current virtual-screen cursor position (or ``None`` if unavailable)."""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = _win_user32()
+        if user32 is None:
+            return None
+        pt = wintypes.POINT()
+        if bool(user32.GetCursorPos(ctypes.byref(pt))):
+            return (float(pt.x), float(pt.y))
+    except Exception:
+        pass
+    return None
 
 
 @dataclass(frozen=True)
@@ -281,10 +422,17 @@ def enumerate_monitors() -> list[MonitorRect]:
     monitors: list[MonitorRect] = []
     if os.name == "nt":
         try:
-            user32 = ctypes.windll.user32
+            user32 = _win_user32()
             shcore = None
             try:
-                shcore = ctypes.windll.shcore
+                shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                shcore.GetDpiForMonitor.argtypes = [
+                    wintypes.HMONITOR,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint),
+                    ctypes.POINTER(ctypes.c_uint),
+                ]
+                shcore.GetDpiForMonitor.restype = ctypes.c_long
             except Exception:
                 shcore = None
 
@@ -418,22 +566,48 @@ def map_point_to_monitor(
     return rx, ry
 
 
+def _translate_span(start: int, size: int, limit: int) -> tuple[int, int]:
+    """Translate ``[start, start + size)`` into ``[0, limit]`` preserving width when possible."""
+    eff = min(int(size), int(limit))
+    if eff <= 0:
+        return 0, 0
+    s = int(start)
+    if s < 0:
+        s = 0
+    elif s + eff > limit:
+        s = int(limit) - eff
+    return s, s + eff
+
+
 def compute_circle_crop_box(
     points: Sequence[tuple[float, float]],
     monitor: MonitorRect,
     *,
-    pad_px: int = 28,
-    min_size_px: int = 24,
+    pad_px: Optional[int] = None,
+    min_size_px: Optional[int] = None,
     dpi_scale_input: bool = False,
 ) -> tuple[Optional[tuple[int, int, int, int]], str]:
-    """Compute a DPI-padded, single-monitor-clamped physical crop box.
+    """Compute a DPI-aware, single-monitor-clamped physical crop box.
 
-    Returns ``((x0, y0, x1, y1), "ok")`` in monitor-relative physical pixels
-    suitable for ``image.crop((x0, y0, x1, y1))``, or
-    ``(None, "empty_selection")`` when fewer than 2 valid points are given or
-    the selected span is smaller than ``min_size_px``.
+    When both ``pad_px`` and ``min_size_px`` are ``None`` (the adaptive default):
+    - Rejects fewer than 2 distinct points or gestures where both axes span
+      ``< 8`` logical px (thin horizontal underlines are accepted!).
+    - Applies adaptive logical padding:
+      ``pad_x = clamp(0.30 * span_x, 96, 220)``
+      ``pad_y = clamp(0.40 * span_y, 72, 160)``
+      ``target_w = max(480, span_x + 2 * pad_x)``
+      ``target_h = max(240, span_y + 2 * pad_y)``
+    - For thin underlines (``span_x > 48`` and ``span_y < 20`` logical px),
+      expands at least ``160`` logical px above and ``80`` logical px below.
+    - Centers the rectangle over the gesture and translates it inside the
+      monitor bounds preserving target dimensions wherever possible.
+
+    When ``pad_px`` or ``min_size_px`` is explicitly supplied, honors them
+    directly for deterministic backward-compatible callers.
     """
     valid_pts: list[tuple[int, int]] = []
+    raw_xs: list[int] = []
+    raw_ys: list[int] = []
     for pt in points or ():
         if not isinstance(pt, (tuple, list)) or len(pt) < 2:
             continue
@@ -445,29 +619,79 @@ def compute_circle_crop_box(
         if not (math.isfinite(fx) and math.isfinite(fy)):
             continue
         rx, ry = map_point_to_monitor(fx, fy, monitor, clamp=False, dpi_scale_input=dpi_scale_input)
+        raw_xs.append(rx)
+        raw_ys.append(ry)
         # Clamp point bounds strictly within this single monitor.
         cx = max(0, min(monitor.width, rx))
         cy = max(0, min(monitor.height, ry))
         valid_pts.append((cx, cy))
 
-    if len(valid_pts) < 2:
+    if len(valid_pts) < 2 or len(set(valid_pts)) < 2:
+        return None, "empty_selection"
+
+    # Reject gestures completely outside this monitor's rectangle.
+    if (
+        max(raw_xs) <= 0
+        or min(raw_xs) >= monitor.width
+        or max(raw_ys) <= 0
+        or min(raw_ys) >= monitor.height
+    ):
         return None, "empty_selection"
 
     xs = [p[0] for p in valid_pts]
     ys = [p[1] for p in valid_pts]
     raw_min_x, raw_max_x = min(xs), max(xs)
     raw_min_y, raw_max_y = min(ys), max(ys)
+    span_x_px = raw_max_x - raw_min_x
+    span_y_px = raw_max_y - raw_min_y
 
-    if (raw_max_x - raw_min_x) < min_size_px or (raw_max_y - raw_min_y) < min_size_px:
+    # Explicit override path for backward-compatible deterministic callers.
+    if pad_px is not None or min_size_px is not None:
+        eff_pad_px = 28 if pad_px is None else int(pad_px)
+        eff_min_px = 24 if min_size_px is None else int(min_size_px)
+        if span_x_px < eff_min_px or span_y_px < eff_min_px:
+            return None, "empty_selection"
+        px = max(0, int(round(eff_pad_px * monitor.scale_x)))
+        py = max(0, int(round(eff_pad_px * monitor.scale_y)))
+        x0 = max(0, raw_min_x - px)
+        y0 = max(0, raw_min_y - py)
+        x1 = min(monitor.width, raw_max_x + px)
+        y1 = min(monitor.height, raw_max_y + py)
+        if x1 <= x0 or y1 <= y0:
+            return None, "empty_selection"
+        return (int(x0), int(y0), int(x1), int(y1)), "ok"
+
+    # Adaptive smart crop geometry (logical px before scaling to monitor DPI).
+    sx = max(0.5, float(monitor.scale_x))
+    sy = max(0.5, float(monitor.scale_y))
+    span_x_log = span_x_px / sx
+    span_y_log = span_y_px / sy
+
+    if span_x_log < 8.0 and span_y_log < 8.0:
         return None, "empty_selection"
 
-    pad_x = max(0, int(round(pad_px * monitor.scale_x)))
-    pad_y = max(0, int(round(pad_px * monitor.scale_y)))
+    pad_x_log = max(96.0, min(220.0, 0.30 * span_x_log))
+    pad_y_log = max(72.0, min(160.0, 0.40 * span_y_log))
+    target_w_log = max(480.0, span_x_log + 2.0 * pad_x_log)
+    target_h_log = max(240.0, span_y_log + 2.0 * pad_y_log)
 
-    x0 = max(0, raw_min_x - pad_x)
-    y0 = max(0, raw_min_y - pad_y)
-    x1 = min(monitor.width, raw_max_x + pad_x)
-    y1 = min(monitor.height, raw_max_y + pad_y)
+    target_w_px = min(monitor.width, max(1, int(round(target_w_log * sx))))
+    center_x = (raw_min_x + raw_max_x) / 2.0
+    x0, x1 = _translate_span(int(round(center_x - target_w_px / 2.0)), target_w_px, monitor.width)
+
+    is_underline = span_x_log > 48.0 and span_y_log < 20.0
+    if is_underline:
+        above_px = int(round(104.0 * sy))
+        below_px = int(round(48.0 * sy))
+        needed_h_px = span_y_px + above_px + below_px
+        target_h_px = min(monitor.height, max(int(round(168.0 * sy)), needed_h_px))
+        extra_h = max(0, target_h_px - needed_h_px)
+        start_y = raw_min_y - above_px - (extra_h // 2)
+        y0, y1 = _translate_span(start_y, target_h_px, monitor.height)
+    else:
+        target_h_px = min(monitor.height, max(1, int(round(target_h_log * sy))))
+        center_y = (raw_min_y + raw_max_y) / 2.0
+        y0, y1 = _translate_span(int(round(center_y - target_h_px / 2.0)), target_h_px, monitor.height)
 
     if x1 <= x0 or y1 <= y0:
         return None, "empty_selection"
@@ -477,6 +701,34 @@ def compute_circle_crop_box(
 # ---------------------------------------------------------------------------
 # 3. Clean Pre-Trail Pixel Capture & Ephemeral In-Memory Storage
 # ---------------------------------------------------------------------------
+
+def format_circle_attachment_label(provider: str, model: str = "") -> str:
+    """Format the single canonical Circle-and-Ask attachment disclosure label."""
+    prov = str(provider or "").strip()
+    mod = str(model or "").strip()
+    if prov and mod:
+        return f"1 cropped region · {prov} ({mod})"
+    if prov:
+        return f"1 cropped region · {prov}"
+    return "1 cropped region"
+
+
+def strip_fish_stage_tags(text: str) -> str:
+    """Strip known Fish Audio inline emotion/stage tags while preserving math brackets."""
+    if not text:
+        return ""
+
+    def _replace(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        norm = " ".join(inner.strip().lower().replace("_", " ").replace("-", " ").split())
+        if norm in _FISH_STAGE_TAGS:
+            return " "
+        return match.group(0)
+
+    cleaned = _BRACKET_TAG_RE.sub(_replace, str(text))
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    return " ".join(cleaned.split()).strip()
+
 
 @dataclass
 class EphemeralCrop:
@@ -491,6 +743,7 @@ class EphemeralCrop:
     height: int
     monitor_index: int
     crop_rect: tuple[int, int, int, int]
+    model: str = ""
     dismissed: bool = False
 
     def is_expired(self, now: Optional[float] = None) -> bool:
@@ -505,13 +758,16 @@ class EphemeralCrop:
         self.png_bytes = b""
         self.dismissed = True
 
-    def attachment_dict(self, provider_override: str = "") -> dict[str, Any]:
+    def attachment_dict(self, provider_override: str = "", model_override: str = "") -> dict[str, Any]:
         provider = (provider_override or self.provider_destination or "").strip()
+        model = (model_override or self.model or "").strip()
         return {
-            "label": "1 cropped region",
+            "label": format_circle_attachment_label(provider, model),
             "provider": provider,
+            "model": model,
             "ephemeral": True,
             "crop_id": self.crop_id,
+            "expires_at": float(self.expires_at),
             "width": int(self.width),
             "height": int(self.height),
             "monitor_index": int(self.monitor_index),
@@ -521,7 +777,7 @@ class EphemeralCrop:
         return (
             f"EphemeralCrop(crop_id={self.crop_id!r}, size=({self.width}x{self.height}), "
             f"bytes={len(self.png_bytes)}, provider={self.provider_destination!r}, "
-            f"dismissed={self.dismissed})"
+            f"model={self.model!r}, dismissed={self.dismissed})"
         )
 
 
@@ -541,6 +797,37 @@ class EphemeralCropStore:
         self._clock = clock
         self._lock = threading.Lock()
         self._crops: dict[str, EphemeralCrop] = {}
+        self._expiry_timer: Optional[threading.Timer] = None
+
+    def _cancel_timer_locked(self) -> None:
+        timer = self._expiry_timer
+        self._expiry_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_expiry_locked(self, now: float) -> None:
+        if self._clock is not time.time:
+            return
+        self._cancel_timer_locked()
+        if not self._crops:
+            return
+        soonest = min(c.expires_at for c in self._crops.values())
+        delay = max(0.05, float(soonest - now) + 0.05)
+
+        def _on_timer() -> None:
+            with self._lock:
+                self._expiry_timer = None
+                cur_now = float(self._clock())
+                self._purge_locked(cur_now)
+                self._schedule_expiry_locked(cur_now)
+
+        timer = threading.Timer(delay, _on_timer)
+        timer.daemon = True
+        self._expiry_timer = timer
+        timer.start()
 
     def _purge_locked(self, now: float) -> int:
         expired_ids = [cid for cid, crop in self._crops.items() if crop.is_expired(now) or not crop.is_active(now)]
@@ -555,6 +842,7 @@ class EphemeralCropStore:
         with self._lock:
             self._purge_locked(now)
             self._crops[crop.crop_id] = crop
+            self._schedule_expiry_locked(now)
         return crop
 
     def get(self, crop_id: str) -> Optional[EphemeralCrop]:
@@ -579,10 +867,12 @@ class EphemeralCropStore:
             if crop is None:
                 return False
             crop.release()
+            self._schedule_expiry_locked(float(self._clock()))
             return True
 
     def dismiss_all(self) -> int:
         with self._lock:
+            self._cancel_timer_locked()
             count = len(self._crops)
             for crop in self._crops.values():
                 crop.release()
@@ -754,12 +1044,378 @@ class CircleTrailState:
         }
 
 
-class CircleTrailOverlay:
-    """Borderless per-monitor Tkinter overlay showing a frozen pre-trail frame.
+def _hex_to_rgb(color: str, default: tuple[int, int, int] = (56, 189, 248)) -> tuple[int, int, int]:
+    raw = str(color or "").strip().lstrip("#")
+    if len(raw) == 6:
+        try:
+            return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+        except ValueError:
+            pass
+    return default
 
-    The caller captures ``clean_frame`` BEFORE calling :meth:`run` so the blue
-    trail (``#38BDF8``) is drawn strictly on top of the frozen overlay and is
-    never included in the submitted PNG crop.
+
+def _load_pill_font(size_px: int) -> Any:
+    sz = max(9, int(size_px))
+    cached = _FONT_CACHE.get(sz)
+    if cached is not None:
+        return cached
+    from PIL import ImageFont
+
+    candidates: list[str] = []
+    if os.name == "nt":
+        win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        candidates.extend([
+            str(win_fonts / "seguisb.ttf"),
+            str(win_fonts / "segoeui.ttf"),
+            str(win_fonts / "arial.ttf"),
+        ])
+    else:
+        candidates.extend([
+            "SFProDisplay-Semibold.otf",
+            "SegoeUI-Semibold.ttf",
+            "DejaVuSans.ttf",
+        ])
+    font: Any = None
+    for cand in candidates:
+        try:
+            font = ImageFont.truetype(cand, sz)
+            break
+        except Exception:
+            continue
+    if font is None:
+        font = ImageFont.load_default()
+    _FONT_CACHE[sz] = font
+    return font
+
+
+def _read_audio_level_bin(path: Optional[Union[str, Path]]) -> Optional[float]:
+    """Read live audio RMS level from ``audio_level.bin`` (``<dd`` level, unix_ts)."""
+    if not path:
+        return None
+    try:
+        with Path(path).open("rb") as fh:
+            raw = fh.read(16)
+    except OSError:
+        return None
+    if len(raw) != 16:
+        return None
+    try:
+        level, unix_ts = struct.unpack("<dd", raw)
+    except struct.error:
+        return None
+    if not (math.isfinite(level) and math.isfinite(unix_ts)):
+        return None
+    if abs(time.time() - unix_ts) > _AUDIO_LEVEL_FRESH_S:
+        return None
+    return max(0.0, min(1.0, float(level)))
+
+
+def _smooth_audio_level(current: float, target: float, dt_s: float) -> float:
+    """Apply ~45ms attack / ~140ms release exponential smoothing to audio RMS."""
+    cur = max(0.0, min(1.0, float(current)))
+    tgt = max(0.0, min(1.0, float(target)))
+    dt = max(0.0, float(dt_s))
+    if dt <= 0.0:
+        return cur
+    tau = _AUDIO_ATTACK_TAU_S if tgt > cur else _AUDIO_RELEASE_TAU_S
+    alpha = 1.0 - math.exp(-dt / tau)
+    return max(0.0, min(1.0, cur + (tgt - cur) * alpha))
+
+
+def _normalize_listening_state(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in {"starting", "listening", "no_mic", "processing"}:
+        return val
+    return "listening"
+
+
+def _decimate_points_preserving_bounds(
+    points: Sequence[tuple[float, float]],
+    max_points: int = _MAX_OUTPUT_POINTS,
+) -> list[tuple[float, float]]:
+    """Keep extreme min/max points while bounding serialized point count."""
+    pts = list(points)
+    if len(pts) <= max_points:
+        return pts
+    keep_idx: set[int] = {0, len(pts) - 1}
+    keep_idx.add(min(range(len(pts)), key=lambda i: pts[i][0]))
+    keep_idx.add(max(range(len(pts)), key=lambda i: pts[i][0]))
+    keep_idx.add(min(range(len(pts)), key=lambda i: pts[i][1]))
+    keep_idx.add(max(range(len(pts)), key=lambda i: pts[i][1]))
+    remaining = max(0, max_points - len(keep_idx))
+    if remaining > 0:
+        step = float(len(pts) - 1) / float(remaining + 1)
+        for k in range(1, remaining + 1):
+            keep_idx.add(min(len(pts) - 1, int(round(k * step))))
+    return [pts[i] for i in sorted(keep_idx)]
+
+
+def _merge_initial_points(
+    initial_points: Optional[Sequence[Any]],
+    *,
+    min_step_sq: int = 9,
+) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for pt in initial_points or ():
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            continue
+        try:
+            fx, fy = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        if merged:
+            dx = fx - merged[-1][0]
+            dy = fy - merged[-1][1]
+            if (dx * dx + dy * dy) < min_step_sq:
+                continue
+        merged.append((fx, fy))
+    return merged
+
+
+def _draw_listening_pill(
+    canvas_img: Any,
+    monitor: MonitorRect,
+    *,
+    listening_state: str = "listening",
+    audio_level: float = 0.0,
+) -> None:
+    """Composite the sleek 166x36 logical px jet-black top-center Listening pill."""
+    from PIL import Image, ImageDraw
+
+    w, h = canvas_img.size
+    sx = max(0.5, float(monitor.scale_x))
+    sy = max(0.5, float(monitor.scale_y))
+    scale = sx
+
+    state = _normalize_listening_state(listening_state)
+    label_map = {
+        "starting": "Starting mic...",
+        "listening": "Listening",
+        "no_mic": "Select region",
+        "processing": "Processing...",
+    }
+    label = label_map[state]
+
+    pw = min(w - 8, max(120, int(round(166.0 * sx))))
+    ph = min(h - 8, max(28, int(round(36.0 * sy))))
+    if pw <= 0 or ph <= 0:
+        return
+    px0 = max(0, (w - pw) // 2)
+    py0 = max(0, int(round(20.0 * sy)))
+    if py0 + ph > h:
+        py0 = max(0, h - ph)
+    pad = max(6, int(round(10.0 * scale)))
+    sx0 = max(0, px0 - pad)
+    sy0 = max(0, py0 - pad)
+    sx1 = min(w, px0 + pw + pad)
+    sy1 = min(h, py0 + ph + pad)
+    patch_w = sx1 - sx0
+    patch_h = sy1 - sy0
+    ox = px0 - sx0
+    oy = py0 - sy0
+    radius = max(1, ph // 2)
+
+    pill_layer = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(pill_layer)
+
+    # Soft multi-ring drop shadow (fast zero-blur for responsive 30fps updates).
+    for spread, y_off, alpha in ((5, 4, 22), (3, 3, 36), (1, 2, 52)):
+        sp = max(1, int(round(spread * scale)))
+        yo = max(1, int(round(y_off * scale)))
+        draw.rounded_rectangle(
+            (ox - sp, oy + yo - sp // 2, ox + pw + sp, oy + ph + yo + sp // 2),
+            radius=radius + sp,
+            fill=(0, 0, 0, alpha),
+        )
+
+    # Jet-black pill surface with 1px frosted white rim.
+    rim_w = max(1, int(round(1.0 * scale)))
+    draw.rounded_rectangle(
+        (ox, oy, ox + pw - 1, oy + ph - 1),
+        radius=radius,
+        fill=(0, 0, 0, 240),
+        outline=(255, 255, 255, 36),
+        width=rim_w,
+    )
+
+    cy = oy + ph / 2.0
+    mic_cx = ox + int(round(20.0 * sx))
+    mic_color = (148, 163, 184, 185) if state == "no_mic" else (241, 245, 249, 245)
+    if state == "processing":
+        mic_color = (56, 189, 248, 245)
+
+    # Vector microphone glyph.
+    mw = max(3, int(round(3.2 * scale)))
+    mh_top = int(round(cy - 6.5 * sy))
+    mh_bot = int(round(cy + 1.5 * sy))
+    draw.rounded_rectangle(
+        (mic_cx - mw, mh_top, mic_cx + mw, mh_bot),
+        radius=mw,
+        fill=mic_color,
+    )
+    arc_r = max(4, int(round(5.4 * scale)))
+    draw.arc(
+        (mic_cx - arc_r, int(round(cy - 4.0 * sy)), mic_cx + arc_r, int(round(cy + 4.0 * sy))),
+        start=0,
+        end=180,
+        fill=mic_color,
+        width=max(1, int(round(1.4 * scale))),
+    )
+    stem_top = int(round(cy + 4.0 * sy))
+    stem_bot = int(round(cy + 7.2 * sy))
+    draw.line((mic_cx, stem_top, mic_cx, stem_bot), fill=mic_color, width=max(1, int(round(1.4 * scale))))
+    base_half = max(2, int(round(3.2 * scale)))
+    draw.line((mic_cx - base_half, stem_bot, mic_cx + base_half, stem_bot), fill=mic_color, width=max(1, int(round(1.4 * scale))))
+    if state == "no_mic":
+        slash_dx = int(round(6.5 * scale))
+        slash_dy = int(round(6.5 * sy))
+        draw.line(
+            (mic_cx - slash_dx, int(round(cy + slash_dy)), mic_cx + slash_dx, int(round(cy - slash_dy))),
+            fill=(248, 113, 113, 225),
+            width=max(1, int(round(1.6 * scale))),
+        )
+
+    # Label text (12px semibold).
+    font = _load_pill_font(int(round(12.0 * scale)))
+    text_x = ox + int(round(34.0 * sx))
+    text_color = (226, 232, 240, 220) if state == "no_mic" else (248, 250, 252, 245)
+    try:
+        draw.text((text_x, cy), label, font=font, fill=text_color, anchor="lm")
+    except TypeError:
+        draw.text((text_x, int(round(cy - 7.0 * sy))), label, font=font, fill=text_color)
+
+    # 5-bar real-time waveform (#9B72CF -> #38BDF8) for "listening" (muted/resting otherwise).
+    if state == "listening":
+        bar_colors = (
+            (155, 114, 207, 235),  # #9B72CF
+            (118, 144, 224, 240),
+            (56, 189, 248, 255),   # #38BDF8
+            (118, 144, 224, 240),
+            (155, 114, 207, 235),  # #9B72CF
+        )
+        bar_weights = (0.55, 0.85, 1.0, 0.80, 0.50)
+        lvl = max(0.0, min(1.0, float(audio_level)))
+        bar_w = max(2, int(round(2.5 * sx)))
+        bar_gap = max(2, int(round(3.0 * sx)))
+        total_bw = 5 * bar_w + 4 * bar_gap
+        bx_start = ox + pw - int(round(16.0 * sx)) - total_bw
+        max_bh = float(ph) * 0.52
+        min_bh = max(2.5, 3.0 * sy)
+        for idx, (weight, col) in enumerate(zip(bar_weights, bar_colors)):
+            bh = min_bh + (max_bh - min_bh) * min(1.0, lvl * weight * 1.15)
+            bx0 = bx_start + idx * (bar_w + bar_gap)
+            by0 = int(round(cy - bh / 2.0))
+            by1 = int(round(cy + bh / 2.0))
+            draw.rounded_rectangle((bx0, by0, bx0 + bar_w, by1), radius=max(1, bar_w // 2), fill=col)
+
+    base_patch = canvas_img.crop((sx0, sy0, sx1, sy1))
+    composited_patch = Image.alpha_composite(base_patch, pill_layer)
+    canvas_img.paste(composited_patch, (sx0, sy0))
+
+
+def render_circle_overlay_preview(
+    clean_frame: Any,
+    points: Sequence[tuple[float, float]],
+    monitor: MonitorRect,
+    *,
+    listening_state: str = "listening",
+    audio_level: float = 0.0,
+    trail_color: str = BLUE_TRAIL_COLOR,
+    crop_box: Optional[tuple[int, int, int, int]] = None,
+) -> Any:
+    """Render the live Circle-and-Ask overlay preview onto a copy of ``clean_frame``.
+
+    Never mutates ``clean_frame``. Always uses :func:`compute_circle_crop_box`
+    when ``crop_box`` is not explicitly provided so preview and final crop
+    rectangles match identically.
+    """
+    from PIL import Image, ImageDraw
+
+    frame_copy = _coerce_pil_image(clean_frame)
+    if frame_copy.size != (monitor.width, monitor.height):
+        frame_copy = frame_copy.resize((monitor.width, monitor.height))
+    base = frame_copy.convert("RGBA")
+    w, h = base.size
+    sx = max(0.5, float(monitor.scale_x))
+
+    eff_crop = crop_box
+    if eff_crop is None and points:
+        eff_crop, _ = compute_circle_crop_box(points, monitor)
+
+    # Single RGBA overlay buffer: 14% outer dim + 8% lavender interior tint + crisp 2px outline.
+    if eff_crop is not None:
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 36))
+        ov_draw = ImageDraw.Draw(overlay)
+        radius = max(4, int(round(14.0 * sx)))
+        border_w = max(1, int(round(1.5 * sx)))
+        x0, y0, x1, y1 = (int(eff_crop[0]), int(eff_crop[1]), int(eff_crop[2]), int(eff_crop[3]))
+        if x1 > x0 and y1 > y0:
+            ov_draw.rounded_rectangle(
+                (x0, y0, max(x0, x1 - 1), max(y0, y1 - 1)),
+                radius=radius,
+                fill=(196, 181, 253, 18),
+                outline=(196, 181, 253, 178),
+                width=border_w,
+            )
+    else:
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ov_draw = ImageDraw.Draw(overlay)
+        tr, tg, tb = _hex_to_rgb(trail_color)
+        ov_draw.rectangle(
+            (1, 1, max(1, w - 2), max(1, h - 2)),
+            outline=(tr, tg, tb, 140),
+            width=max(1, int(round(2.0 * sx))),
+        )
+
+    composited = Image.alpha_composite(base, overlay)
+
+    # Luminous cyan trail drawn cleanly ABOVE the crop preview.
+    local_pts: list[tuple[int, int]] = []
+    for pt in points or ():
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            continue
+        try:
+            fx, fy = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        local_pts.append(map_point_to_monitor(fx, fy, monitor, clamp=True))
+
+    if len(local_pts) >= 2:
+        trail_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        t_draw = ImageDraw.Draw(trail_layer)
+        tr, tg, tb = _hex_to_rgb(trail_color)
+        glow_outer_w = max(5, int(round(9.0 * sx)))
+        glow_mid_w = max(3, int(round(5.0 * sx)))
+        core_w = max(2, int(round(3.0 * sx)))
+        t_draw.line(local_pts, fill=(tr, tg, tb, 55), width=glow_outer_w, joint="curve")
+        t_draw.line(local_pts, fill=(tr, tg, tb, 115), width=glow_mid_w, joint="curve")
+        t_draw.line(local_pts, fill=(tr, tg, tb, 255), width=core_w, joint="curve")
+        # Round end-caps
+        cr = max(1, core_w // 2)
+        for ex, ey in (local_pts[0], local_pts[-1]):
+            t_draw.ellipse((ex - cr, ey - cr, ex + cr, ey + cr), fill=(tr, tg, tb, 255))
+        composited = Image.alpha_composite(composited, trail_layer)
+
+    # Top-center sleek 166x36 jet-black Listening pill.
+    _draw_listening_pill(
+        composited,
+        monitor,
+        listening_state=listening_state,
+        audio_level=audio_level,
+    )
+    return composited
+
+
+class CircleTrailOverlay:
+    """Borderless per-monitor Tkinter overlay showing a live translucent crop preview.
+
+    The caller captures ``clean_frame`` BEFORE calling :meth:`run` so the preview
+    dimming, lavender border, cyan trail (``#38BDF8``), and top-center pill are
+    composited onto a disposable copy and never included in the submitted PNG crop.
     """
 
     def __init__(
@@ -768,6 +1424,10 @@ class CircleTrailOverlay:
         clean_frame: Any,
         *,
         initial_hwnd: int = 0,
+        initial_points: Optional[Sequence[tuple[float, float]]] = None,
+        owns_capture: bool = False,
+        audio_level_path: Optional[Union[str, Path]] = None,
+        initial_listening_state: Optional[str] = None,
         trail_color: str = BLUE_TRAIL_COLOR,
         glow_color: str = BLUE_TRAIL_GLOW_COLOR,
         line_width: int = 3,
@@ -775,24 +1435,57 @@ class CircleTrailOverlay:
         self.monitor = monitor
         self.clean_frame = clean_frame
         self.initial_hwnd = int(initial_hwnd or 0)
+        self.initial_points: list[tuple[float, float]] = _merge_initial_points(initial_points)
+        self.owns_capture = bool(owns_capture)
+        self.audio_level_path: Optional[Path] = Path(audio_level_path) if audio_level_path else None
+        if initial_listening_state:
+            self.initial_listening_state = _normalize_listening_state(initial_listening_state)
+        else:
+            self.initial_listening_state = "starting" if self.owns_capture else "no_mic"
         self.trail_color = trail_color
         self.glow_color = glow_color
         self.line_width = max(1, int(line_width))
         self.state = CircleTrailState()
+
+    def _position_overlay_hwnd(self, root: Any) -> None:
+        """Position top-level overlay via typed SetWindowPos (supports negative origins, no focus theft)."""
+        if os.name != "nt":
+            return
+        try:
+            user32 = _win_user32()
+            if user32 is None:
+                return
+            root.update_idletasks()
+            raw_id = int(root.winfo_id() or 0)
+            if not raw_id:
+                return
+            hwnd = user32.GetAncestor(wintypes.HWND(raw_id), _GA_ROOT) or wintypes.HWND(raw_id)
+            user32.SetWindowPos(
+                hwnd,
+                _HWND_TOPMOST,
+                int(self.monitor.left),
+                int(self.monitor.top),
+                int(self.monitor.width),
+                int(self.monitor.height),
+                _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+            )
+        except Exception:
+            pass
 
     def run(
         self,
         cancel_event: Optional[threading.Event] = None,
         timeout_s: float = 30.0,
         release_event: Optional[threading.Event] = None,
+        *,
+        mic_state_ref: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        """Open the modal overlay, track the circle gesture, and return the result.
-
-        Supports both click-free hold-and-move (``<Motion>`` while the hotkey is
-        held, finishing immediately when ``release_event`` is set) and traditional
-        click-drag (``<ButtonPress-1>`` / ``<B1-Motion>`` / ``<ButtonRelease-1>``).
-        """
+        """Open the borderless non-activating overlay, track gesture, and return points."""
         self.state.arm(monitor=self.monitor, initial_hwnd=self.initial_hwnd)
+        # Seed pre-overlay buffered cursor positions immediately so quick gestures are never lost.
+        for pt in self.initial_points:
+            self.state.add_point(pt[0], pt[1])
+
         if cancel_event is not None and cancel_event.is_set():
             self.clean_frame = None
             return self.state.cancel("escape")
@@ -806,11 +1499,37 @@ class CircleTrailOverlay:
         result: dict[str, Any] = {}
         root = tk.Tk()
         photo_ref: list[Any] = []
-        pil_img: Any = None
-        tk_img: Any = None
+        canvas_img_id: list[Any] = [None]
+        immutable_clean = _coerce_pil_image(self.clean_frame)
+        if immutable_clean.size != (self.monitor.width, self.monitor.height):
+            immutable_clean = immutable_clean.resize((self.monitor.width, self.monitor.height))
+
         last_local: list[Optional[tuple[int, int]]] = [None]
+        bounds: list[Optional[float]] = [None, None, None, None]  # min_x, max_x, min_y, max_y
+        for pt in self.state.points:
+            lx, ly = map_point_to_monitor(pt[0], pt[1], self.monitor, clamp=True)
+            last_local[0] = (lx, ly)
+            if bounds[0] is None:
+                bounds[0], bounds[1], bounds[2], bounds[3] = pt[0], pt[0], pt[1], pt[1]
+            else:
+                if pt[0] < bounds[0]:  # type: ignore[operator]
+                    bounds[0] = pt[0]
+                if pt[0] > bounds[1]:  # type: ignore[operator]
+                    bounds[1] = pt[0]
+                if pt[1] < bounds[2]:  # type: ignore[operator]
+                    bounds[2] = pt[1]
+                if pt[1] > bounds[3]:  # type: ignore[operator]
+                    bounds[3] = pt[1]
+
         drawing = [False]
         closed = [False]
+        dirty = [True]
+        last_draw_ts = [0.0]
+        last_level_poll_ts = [time.monotonic()]
+        smoothed_level = [0.0]
+        listening_state = [self.initial_listening_state]
+        if mic_state_ref is not None and mic_state_ref:
+            listening_state[0] = _normalize_listening_state(mic_state_ref[0])
         poll_after_id: list[Any] = [None]
         started_at = time.monotonic()
         eff_timeout = float(timeout_s)
@@ -834,22 +1553,41 @@ class CircleTrailOverlay:
             )
             canvas.pack(fill="both", expand=True)
 
-            pil_img = _coerce_pil_image(self.clean_frame)
-            if pil_img.size != (self.monitor.width, self.monitor.height):
-                pil_img = pil_img.resize((self.monitor.width, self.monitor.height))
-            tk_img = ImageTk.PhotoImage(pil_img, master=root)
-            photo_ref.append(tk_img)
-            canvas.create_image(0, 0, anchor="nw", image=tk_img)
-            # Subtle 2px armed-frame hairline around monitor border (drawn over frozen frame).
-            if hasattr(canvas, "create_rectangle"):
-                canvas.create_rectangle(
-                    1,
-                    1,
-                    max(1, self.monitor.width - 2),
-                    max(1, self.monitor.height - 2),
-                    outline=self.trail_color,
-                    width=2,
+            def _current_crop_box() -> Optional[tuple[int, int, int, int]]:
+                if bounds[0] is None or len(self.state.points) < 2:
+                    return None
+                extreme_pts = [
+                    (float(bounds[0]), float(bounds[2])),
+                    (float(bounds[1]), float(bounds[3])),
+                ]
+                box, _ = compute_circle_crop_box(extreme_pts, self.monitor)
+                return box
+
+            def _redraw(*, force: bool = False) -> None:
+                now = time.monotonic()
+                if not force and (now - last_draw_ts[0]) < _PREVIEW_INTERVAL_S:
+                    return
+                preview = render_circle_overlay_preview(
+                    immutable_clean,
+                    self.state.points,
+                    self.monitor,
+                    listening_state=listening_state[0],
+                    audio_level=smoothed_level[0],
+                    trail_color=self.trail_color,
+                    crop_box=_current_crop_box(),
                 )
+                tk_img = ImageTk.PhotoImage(preview.convert("RGB"), master=root)
+                if canvas_img_id[0] is None:
+                    canvas_img_id[0] = canvas.create_image(0, 0, anchor="nw", image=tk_img)
+                else:
+                    canvas.itemconfigure(canvas_img_id[0], image=tk_img)
+                photo_ref.clear()
+                photo_ref.append(tk_img)
+                dirty[0] = False
+                last_draw_ts[0] = now
+
+            _redraw(force=True)
+            self._position_overlay_hwnd(root)
 
             def _cancel_poll_timer() -> None:
                 if poll_after_id[0] is not None:
@@ -872,6 +1610,13 @@ class CircleTrailOverlay:
 
             def _close_finish(_event: Any = None) -> None:
                 nonlocal result
+                if listening_state[0] != "processing":
+                    listening_state[0] = "processing"
+                    try:
+                        _redraw(force=True)
+                        root.update_idletasks()
+                    except Exception:
+                        pass
                 closed[0] = True
                 _cancel_poll_timer()
                 if not result:
@@ -891,11 +1636,39 @@ class CircleTrailOverlay:
                 if release_event is not None and release_event.is_set():
                     _close_finish()
                     return
-                if (time.monotonic() - started_at) >= eff_timeout:
+                now = time.monotonic()
+                if (now - started_at) >= eff_timeout:
                     _close_cancel(reason="timeout")
                     return
+
+                # Sync daemon-sent mic state updates over stdin.
+                if mic_state_ref is not None and mic_state_ref:
+                    ext_state = _normalize_listening_state(mic_state_ref[0])
+                    if ext_state != listening_state[0]:
+                        listening_state[0] = ext_state
+                        dirty[0] = True
+
+                # Poll audio RMS level with 45ms attack / 140ms release when owning capture.
+                dt = max(0.0, now - last_level_poll_ts[0])
+                last_level_poll_ts[0] = now
+                if self.owns_capture and self.audio_level_path is not None and listening_state[0] in {"starting", "listening"}:
+                    live_lvl = _read_audio_level_bin(self.audio_level_path)
+                    if live_lvl is not None:
+                        if listening_state[0] == "starting":
+                            listening_state[0] = "listening"
+                            dirty[0] = True
+                        new_lvl = _smooth_audio_level(smoothed_level[0], live_lvl, dt)
+                    else:
+                        new_lvl = _smooth_audio_level(smoothed_level[0], 0.0, dt)
+                    if abs(new_lvl - smoothed_level[0]) > 0.015:
+                        smoothed_level[0] = new_lvl
+                        dirty[0] = True
+
+                if dirty[0]:
+                    _redraw(force=False)
+
                 try:
-                    poll_after_id[0] = root.after(25, _poll_events)
+                    poll_after_id[0] = root.after(16, _poll_events)
                 except Exception:
                     pass
 
@@ -909,37 +1682,26 @@ class CircleTrailOverlay:
                         return
                 vx = float(self.monitor.left + lx)
                 vy = float(self.monitor.top + ly)
-                self.state.add_point(vx, vy)
-                if prev is not None:
-                    # Double-pass smooth blue trail: soft glow under-stroke + crisp core stroke.
-                    canvas.create_line(
-                        prev[0],
-                        prev[1],
-                        lx,
-                        ly,
-                        fill=self.glow_color,
-                        width=self.line_width + 4,
-                        capstyle="round",
-                        joinstyle="round",
-                    )
-                    canvas.create_line(
-                        prev[0],
-                        prev[1],
-                        lx,
-                        ly,
-                        fill=self.trail_color,
-                        width=self.line_width,
-                        capstyle="round",
-                        joinstyle="round",
-                    )
-                last_local[0] = (lx, ly)
+                if self.state.add_point(vx, vy):
+                    if bounds[0] is None:
+                        bounds[0], bounds[1], bounds[2], bounds[3] = vx, vx, vy, vy
+                    else:
+                        if vx < bounds[0]:  # type: ignore[operator]
+                            bounds[0] = vx
+                        if vx > bounds[1]:  # type: ignore[operator]
+                            bounds[1] = vx
+                        if vy < bounds[2]:  # type: ignore[operator]
+                            bounds[2] = vy
+                        if vy > bounds[3]:  # type: ignore[operator]
+                            bounds[3] = vy
+                    last_local[0] = (lx, ly)
+                    dirty[0] = True
 
             def _on_press(event: Any) -> None:
                 drawing[0] = True
                 _record(event)
 
             def _on_motion(event: Any) -> None:
-                # Zero-click hold-and-circle: record any pointer motion while overlay is active.
                 _record(event)
 
             def _on_release(event: Any) -> None:
@@ -954,8 +1716,8 @@ class CircleTrailOverlay:
             canvas.bind("<ButtonRelease-1>", _on_release)
             root.bind("<Escape>", _close_cancel)
             root.protocol("WM_DELETE_WINDOW", _close_cancel)
-            root.focus_force()
-            poll_after_id[0] = root.after(25, _poll_events)
+            # Never call focus_force(): non-activating overlay preserves target foreground HWND.
+            poll_after_id[0] = root.after(16, _poll_events)
             root.mainloop()
         finally:
             closed[0] = True
@@ -966,8 +1728,7 @@ class CircleTrailOverlay:
                     pass
                 poll_after_id[0] = None
             photo_ref.clear()
-            tk_img = None
-            pil_img = None
+            immutable_clean = None
             self.clean_frame = None
             try:
                 root.destroy()
@@ -1044,6 +1805,10 @@ def run_overlay_subprocess(
     clean_frame: Any,
     *,
     initial_hwnd: int = 0,
+    initial_points: Optional[Sequence[tuple[float, float]]] = None,
+    owns_capture: bool = False,
+    audio_level_path: Optional[Union[str, Path]] = None,
+    status_queue: Optional[queue.Queue[str]] = None,
     cancel_event: Optional[threading.Event] = None,
     release_event: Optional[threading.Event] = None,
     timeout_s: float = 30.0,
@@ -1052,17 +1817,21 @@ def run_overlay_subprocess(
     """Run :class:`CircleTrailOverlay` in an isolated subprocess (Tk main thread).
 
     Prevents ``tkinter`` / ``tcl86t.dll`` from ever being imported inside the
-    daemon process. Temporary frame and config files are created strictly in
+    daemon process. Drains stdout concurrently on a background thread to avoid
+    pipe deadlocks on long gestures. Temporary files are created strictly in
     ``tempfile.gettempdir()`` and deleted unconditionally in ``finally``.
     """
+    init_pts = _merge_initial_points(initial_points)
     if cancel_event is not None and cancel_event.is_set():
         return {"points": [], "cancelled": True, "reason": "escape"}
     if release_event is not None and release_event.is_set():
-        return {"points": [], "cancelled": False, "reason": "release"}
+        return {"points": init_pts, "cancelled": False, "reason": "release"}
 
     png_path: Optional[Path] = None
     cfg_path: Optional[Path] = None
     proc: Any = None
+    stdout_chunks: list[str] = []
+    stdout_thread: Optional[threading.Thread] = None
     try:
         tmp_dir = tempfile.gettempdir()
         fd_png, raw_png = tempfile.mkstemp(prefix="gideon_circle_", suffix=".png", dir=tmp_dir)
@@ -1076,10 +1845,13 @@ def run_overlay_subprocess(
         os.close(fd_cfg)
         cfg_path = Path(raw_cfg)
 
-        session_cfg = {
+        session_cfg: dict[str, Any] = {
             "monitor": monitor.to_dict(),
             "image_path": str(png_path),
             "initial_hwnd": int(initial_hwnd or 0),
+            "initial_points": [[float(p[0]), float(p[1])] for p in init_pts],
+            "owns_capture": bool(owns_capture),
+            "audio_level_path": str(audio_level_path) if audio_level_path else "",
             "timeout_s": float(timeout_s),
         }
         cfg_path.write_text(json.dumps(session_cfg), encoding="utf-8")
@@ -1101,6 +1873,22 @@ def run_overlay_subprocess(
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
 
+        # Drain stdout concurrently so long gestures can never fill the OS pipe and deadlock exit.
+        proc_stdout = getattr(proc, "stdout", None)
+        if proc_stdout is not None:
+            def _drain_stdout() -> None:
+                try:
+                    data = proc_stdout.read()
+                    if data:
+                        stdout_chunks.append(data)
+                except Exception:
+                    pass
+
+            stdout_thread = threading.Thread(
+                target=_drain_stdout, name="circle-overlay-stdout", daemon=True
+            )
+            stdout_thread.start()
+
         hard_deadline = time.monotonic() + max(0.1, float(timeout_s)) + 3.0
         cancel_sent = False
         cancel_deadline = 0.0
@@ -1112,6 +1900,15 @@ def run_overlay_subprocess(
             if rc is not None:
                 break
             now = time.monotonic()
+            if status_queue is not None:
+                while True:
+                    try:
+                        msg = status_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    clean_msg = str(msg or "").strip()
+                    if clean_msg:
+                        _write_stdin_line(proc, clean_msg + "\n")
             if cancel_event is not None and cancel_event.is_set():
                 if not cancel_sent:
                     _write_stdin_line(proc, "cancel\n")
@@ -1131,12 +1928,9 @@ def run_overlay_subprocess(
             time.sleep(0.02)
 
         rc = proc.poll()
-        raw_stdout = ""
-        if getattr(proc, "stdout", None) is not None:
-            try:
-                raw_stdout = proc.stdout.read() or ""
-            except Exception:
-                raw_stdout = ""
+        if stdout_thread is not None:
+            stdout_thread.join(timeout=1.0)
+        raw_stdout = "".join(stdout_chunks)
 
         if aborted or rc != 0:
             return {"points": [], "cancelled": True, "reason": "overlay_error"}
@@ -1190,10 +1984,14 @@ def _run_overlay_session(cfg_path: str) -> int:
         clean_frame = im.convert("RGB").copy()
 
     initial_hwnd = int(cfg.get("initial_hwnd", 0) or 0)
+    initial_points = cfg.get("initial_points") or []
+    owns_capture = bool(cfg.get("owns_capture", False))
+    audio_level_path = str(cfg.get("audio_level_path") or "").strip() or None
     timeout_s = float(cfg.get("timeout_s", 30.0))
 
     cancel_ev = threading.Event()
     release_ev = threading.Event()
+    mic_state_ref = ["starting" if owns_capture else "no_mic"]
 
     def _stdin_reader() -> None:
         try:
@@ -1203,7 +2001,13 @@ def _run_overlay_session(cfg_path: str) -> int:
                     cancel_ev.set()
                     return
                 if cmd == "release":
+                    mic_state_ref[0] = "processing"
                     release_ev.set()
+                elif cmd == "processing":
+                    mic_state_ref[0] = "processing"
+                elif cmd.startswith("mic_state:"):
+                    new_state = cmd.split(":", 1)[1].strip()
+                    mic_state_ref[0] = _normalize_listening_state(new_state)
             if not release_ev.is_set():
                 cancel_ev.set()
         except Exception:
@@ -1214,13 +2018,29 @@ def _run_overlay_session(cfg_path: str) -> int:
     reader.start()
 
     try:
-        overlay = CircleTrailOverlay(monitor, clean_frame, initial_hwnd=initial_hwnd)
-        raw_res = overlay.run(cancel_event=cancel_ev, release_event=release_ev, timeout_s=timeout_s)
+        overlay = CircleTrailOverlay(
+            monitor,
+            clean_frame,
+            initial_hwnd=initial_hwnd,
+            initial_points=initial_points,
+            owns_capture=owns_capture,
+            audio_level_path=audio_level_path,
+            initial_listening_state=mic_state_ref[0],
+        )
+        raw_res = overlay.run(
+            cancel_event=cancel_ev,
+            release_event=release_ev,
+            timeout_s=timeout_s,
+            mic_state_ref=mic_state_ref,
+        )
     finally:
         clean_frame = None
 
+    bounded_pts = _decimate_points_preserving_bounds(
+        [(float(p[0]), float(p[1])) for p in (raw_res.get("points") or [])]
+    )
     payload = {
-        "points": [[float(p[0]), float(p[1])] for p in (raw_res.get("points") or [])],
+        "points": [[p[0], p[1]] for p in bounded_pts],
         "cancelled": bool(raw_res.get("cancelled", False)),
         "reason": str(raw_res.get("reason") or ""),
     }
@@ -1355,16 +2175,37 @@ def parse_circle_ask_response(
     *,
     question: str = "",
     provider: str = "",
+    model: str = "",
     crop: Optional[EphemeralCrop] = None,
 ) -> dict[str, Any]:
     """Parse vision response JSON (or markdown fallback) into ``answer_view_win`` dict."""
     text = str(raw_text or "").strip()
     resolved_provider = str(provider or (crop.provider_destination if crop is not None else "")).strip()
-    attachment = (
-        crop.attachment_dict(provider_override=resolved_provider)
-        if crop is not None
-        else {"label": "1 cropped region", "provider": resolved_provider, "ephemeral": True}
-    )
+    resolved_model = str(model or (crop.model if crop is not None else "")).strip()
+    if crop is not None:
+        attachment = crop.attachment_dict(provider_override=resolved_provider, model_override=resolved_model)
+    else:
+        attachment = {
+            "label": format_circle_attachment_label(resolved_provider, resolved_model),
+            "provider": resolved_provider,
+            "model": resolved_model,
+            "ephemeral": True,
+        }
+
+    if not text:
+        return {
+            "title": "Circle and Ask",
+            "question": str(question or "").strip(),
+            "short_answer": "Vision backend returned an empty response.",
+            "prose": "",
+            "equations": [],
+            "speech_summary": "The vision backend returned an empty response.",
+            "attachment": attachment,
+            "provider": resolved_provider,
+            "model": resolved_model,
+            "domain": "screen",
+            "status": "error",
+        }
 
     fence_m = _FENCE_RE.match(text)
     candidate = fence_m.group(1).strip() if fence_m else text
@@ -1387,9 +2228,24 @@ def parse_circle_ask_response(
         equations = _normalize_equations_list(parsed.get("equations"))
         if not equations and prose:
             equations = _extract_display_equations(prose)
-        speech_summary = str(parsed.get("speech_summary") or "").strip() or _derive_speech_summary(
-            short_answer or prose
-        )
+        raw_speech = str(parsed.get("speech_summary") or "").strip()
+        speech_summary = strip_fish_stage_tags(raw_speech) if raw_speech else ""
+        if not speech_summary:
+            speech_summary = strip_fish_stage_tags(_derive_speech_summary(short_answer or prose))
+        if not short_answer and not prose and not equations:
+            return {
+                "title": title,
+                "question": str(question or "").strip(),
+                "short_answer": "Vision backend returned an empty response.",
+                "prose": "",
+                "equations": [],
+                "speech_summary": "The vision backend returned an empty response.",
+                "attachment": attachment,
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "domain": "screen",
+                "status": "error",
+            }
         return {
             "title": title,
             "question": str(question or "").strip(),
@@ -1399,6 +2255,7 @@ def parse_circle_ask_response(
             "speech_summary": speech_summary,
             "attachment": attachment,
             "provider": resolved_provider,
+            "model": resolved_model,
             "domain": "screen",
             "status": "ok",
         }
@@ -1406,7 +2263,7 @@ def parse_circle_ask_response(
     # Graceful plain-markdown fallback preserving all LaTeX expressions intact.
     equations = _extract_display_equations(text)
     short_answer = _extract_first_short_answer(text)
-    speech_summary = _derive_speech_summary(short_answer or text)
+    speech_summary = strip_fish_stage_tags(_derive_speech_summary(short_answer or text))
     return {
         "title": "Circle and Ask",
         "question": str(question or "").strip(),
@@ -1416,6 +2273,7 @@ def parse_circle_ask_response(
         "speech_summary": speech_summary,
         "attachment": attachment,
         "provider": resolved_provider,
+        "model": resolved_model,
         "domain": "screen",
         "status": "fallback_text",
     }
@@ -1433,8 +2291,8 @@ class CircleAskController:
         store: Optional[EphemeralCropStore] = None,
         provider_destination: str = "Gemini",
         ttl_s: float = DEFAULT_CROP_TTL_SECONDS,
-        pad_px: int = 28,
-        min_size_px: int = 24,
+        pad_px: Optional[int] = None,
+        min_size_px: Optional[int] = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._vision_fn = vision_fn
@@ -1444,8 +2302,8 @@ class CircleAskController:
         self._ttl_s = max(1.0, float(ttl_s))
         self.store = store if store is not None else EphemeralCropStore(default_ttl_s=self._ttl_s, clock=clock)
         self.provider_destination = str(provider_destination or "Gemini").strip()
-        self.pad_px = int(pad_px)
-        self.min_size_px = int(min_size_px)
+        self.pad_px: Optional[int] = None if pad_px is None else int(pad_px)
+        self.min_size_px: Optional[int] = None if min_size_px is None else int(min_size_px)
 
         self._lock = threading.Lock()
         self._armed_monitor: Optional[MonitorRect] = None
@@ -1554,7 +2412,7 @@ class CircleAskController:
                     "domain": "screen",
                     "status": "cancelled",
                 }
-            raw_text = self._vision_fn(prompt, crop.png_bytes, event)
+            raw_result = self._vision_fn(prompt, crop.png_bytes, event)
             if event.is_set():
                 return {
                     "title": "Circle and Ask",
@@ -1568,10 +2426,19 @@ class CircleAskController:
                     "domain": "screen",
                     "status": "cancelled",
                 }
+            model_used = ""
+            if isinstance(raw_result, Mapping):
+                raw_text = str(raw_result.get("text") or "")
+                model_used = str(raw_result.get("model") or "").strip()
+            else:
+                raw_text = str(raw_result or "")
+            if model_used:
+                crop.model = model_used
             return parse_circle_ask_response(
                 raw_text,
                 question=question,
                 provider=self.provider_destination,
+                model=model_used or crop.model,
                 crop=crop,
             )
         except Exception as exc:
@@ -1759,6 +2626,7 @@ class CircleAskController:
 __all__ = [
     "BLUE_TRAIL_COLOR",
     "BLUE_TRAIL_GLOW_COLOR",
+    "CROP_PREVIEW_OUTLINE_COLOR",
     "DEFAULT_CIRCLE_HOTKEY",
     "DEFAULT_CROP_TTL_SECONDS",
     "CircleAskController",
@@ -1773,12 +2641,16 @@ __all__ = [
     "compute_circle_crop_box",
     "enable_per_monitor_dpi_awareness",
     "enumerate_monitors",
+    "format_circle_attachment_label",
     "get_configured_circle_hotkey",
+    "get_cursor_pos",
     "get_foreground_hwnd",
     "map_point_to_monitor",
     "monitor_for_point",
     "parse_circle_ask_response",
+    "render_circle_overlay_preview",
     "run_overlay_subprocess",
+    "strip_fish_stage_tags",
     "validate_circle_hotkey",
 ]
 

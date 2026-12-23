@@ -294,6 +294,69 @@ from live_engine_win import (  # noqa: E402
     WinGeminiLiveEngine,
     normalize_side_effect_key,
 )
+import live_engine_win  # noqa: E402
+
+_DEFAULT_LIVE_MODEL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("gemini-4-live", "gemini-4-live (Default)"),
+    ("gemini-live-1", "gemini-live-1 (20 RPD)"),
+    ("gemini-live-duplex-1", "gemini-live-duplex-1 (5 RPD)"),
+)
+_SCARCE_LIVE_MODELS: frozenset[str] = frozenset({
+    "gemini-live-1",
+    "gemini-live-duplex-1",
+})
+
+
+def _get_live_model_allowlist() -> tuple[str, ...]:
+    cat = getattr(live_engine_win, "LIVE_MODEL_CATALOG", None)
+    if isinstance(cat, dict) and cat:
+        keys = tuple(str(k).strip().lower() for k in cat.keys() if str(k).strip())
+        if keys:
+            return keys
+    if isinstance(cat, (list, tuple, set, frozenset)) and cat:
+        out: list[str] = []
+        for item in cat:
+            if isinstance(item, dict) and item.get("id"):
+                out.append(str(item["id"]).strip().lower())
+            elif isinstance(item, str) and item.strip():
+                out.append(item.strip().lower())
+        if out:
+            return tuple(out)
+    return tuple(k for k, _lbl in _DEFAULT_LIVE_MODEL_OPTIONS)
+
+
+def _get_live_model_options() -> tuple[tuple[str, str], ...]:
+    cat = getattr(live_engine_win, "LIVE_MODEL_CATALOG", None)
+    if isinstance(cat, dict) and cat:
+        opts: list[tuple[str, str]] = []
+        for k, meta in cat.items():
+            key = str(k).strip().lower()
+            if not key:
+                continue
+            if isinstance(meta, dict) and meta.get("label"):
+                opts.append((key, str(meta["label"])))
+            else:
+                default_lbl = dict(_DEFAULT_LIVE_MODEL_OPTIONS).get(key, key)
+                opts.append((key, default_lbl))
+        if opts:
+            return tuple(opts)
+    return _DEFAULT_LIVE_MODEL_OPTIONS
+
+
+def _is_scarce_live_model(model: str) -> bool:
+    norm = str(model or "").strip().lower()
+    if norm in _SCARCE_LIVE_MODELS:
+        return True
+    cat = getattr(live_engine_win, "LIVE_MODEL_CATALOG", None)
+    if isinstance(cat, dict):
+        meta = cat.get(norm)
+        if isinstance(meta, dict):
+            if meta.get("allow_prewarm") is False:
+                return True
+            rpd = meta.get("rpd")
+            if isinstance(rpd, (int, float)) and rpd <= 25:
+                return True
+    return False
 import local_files_win  # noqa: E402
 import music_win  # noqa: E402
 import phone_pull_win  # noqa: E402
@@ -321,7 +384,14 @@ from stt_win import (  # noqa: E402
     pcm16_peak_and_rms,
     pcm16_to_wav_bytes,
 )
-from tts_win import AckPlayer, WinTTSPlayer, clean_text_for_hud, clean_text_for_tts, write_audio_level  # noqa: E402
+from tts_win import (  # noqa: E402
+    AckPlayer,
+    WinTTSPlayer,
+    audio_level_file_path,
+    clean_text_for_hud,
+    clean_text_for_tts,
+    write_audio_level,
+)
 import win_tools  # noqa: E402
 
 
@@ -1225,6 +1295,24 @@ class WinCmdPipeServer:
             question = str(req.get("question") or req.get("text") or "").strip()
             if not question:
                 return {"ok": False, "error": "Empty question"}
+            req_crop_id = str(req.get("crop_id") or "").strip()
+            if req_crop_id:
+                circle_ctrl = getattr(self.daemon, "circle_ask", None)
+                active_crop = (
+                    circle_ctrl.get_active_crop()
+                    if circle_ctrl is not None and callable(getattr(circle_ctrl, "get_active_crop", None))
+                    else None
+                )
+                crop_ok = False
+                if active_crop is not None:
+                    is_act = bool(active_crop.is_active()) if callable(getattr(active_crop, "is_active", None)) else True
+                    crop_ok = is_act and (str(getattr(active_crop, "crop_id", "") or "").strip() == req_crop_id)
+                if not crop_ok:
+                    return {
+                        "ok": False,
+                        "status": "crop_expired",
+                        "error": "That selection is no longer active. Please circle a new region.",
+                    }
             res = self.daemon.ask_circle_followup(question, loop=self.loop)
             status = str(res.get("status") or "")
             ok = status in {"ok", "fallback_text"}
@@ -1237,8 +1325,29 @@ class WinCmdPipeServer:
             if not ok:
                 out["error"] = str(res.get("short_answer") or status or "circle_followup_failed")
             return out
-        if cmd == "circle_cancel":
+        if cmd in {"circle_cancel", "circle_stop", "answer_stop"}:
             res = self.daemon.cancel_circle_ask()
+            loop = getattr(self, "loop", None)
+            if loop is not None and loop.is_running():
+                interrupt_fn = getattr(self.daemon, "interrupt_active_turn", None)
+                tts_obj = getattr(self.daemon, "tts", None)
+                tts_int_fn = getattr(tts_obj, "interrupt", None) if tts_obj is not None else None
+
+                async def _abort_speech_and_turn() -> None:
+                    if callable(interrupt_fn):
+                        maybe = interrupt_fn()
+                        if asyncio.iscoroutine(maybe):
+                            await maybe
+                            return
+                    if callable(tts_int_fn):
+                        maybe_t = tts_int_fn(stop_acks=False)
+                        if asyncio.iscoroutine(maybe_t):
+                            await maybe_t
+
+                try:
+                    asyncio.run_coroutine_threadsafe(_abort_speech_and_turn(), loop)
+                except Exception:
+                    pass
             return {"ok": True, "status": str(res.get("status") or "cancelled"), "result": res}
         if cmd == "circle_dismiss":
             res = self.daemon.dismiss_circle_ask()
@@ -1250,13 +1359,31 @@ class WinCmdPipeServer:
             question = str(req.get("question") or req.get("text") or "").strip()
             if not question:
                 return {"ok": False, "error": "Empty question"}
-            circle_ctrl = getattr(self.daemon, "circle_ask", None)
-            active_crop = (
-                circle_ctrl.get_active_crop()
-                if circle_ctrl is not None and callable(getattr(circle_ctrl, "get_active_crop", None))
-                else None
-            )
-            if active_crop is not None:
+            req_answer_id = str(req.get("answer_id") or "").strip()
+            req_crop_id = str(req.get("crop_id") or "").strip()
+            req_revision = req.get("revision")
+
+            if req_crop_id:
+                circle_ctrl = getattr(self.daemon, "circle_ask", None)
+                active_crop = (
+                    circle_ctrl.get_active_crop()
+                    if circle_ctrl is not None and callable(getattr(circle_ctrl, "get_active_crop", None))
+                    else None
+                )
+                crop_matches = False
+                if active_crop is not None:
+                    is_active = True
+                    if callable(getattr(active_crop, "is_active", None)):
+                        is_active = bool(active_crop.is_active())
+                    active_cid = str(getattr(active_crop, "crop_id", "") or "").strip()
+                    crop_matches = is_active and (active_cid == req_crop_id)
+                if not crop_matches:
+                    return {
+                        "ok": False,
+                        "route": "circle",
+                        "status": "crop_expired",
+                        "error": "That selection is no longer active. Please circle a new region.",
+                    }
                 res = self.daemon.ask_circle_followup(question, loop=self.loop)
                 status = str(res.get("status") or "")
                 ok = status in {"ok", "fallback_text"}
@@ -1270,6 +1397,10 @@ class WinCmdPipeServer:
                 if not ok:
                     out_af["error"] = str(res.get("short_answer") or status or "circle_followup_failed")
                 return out_af
+
+            bus_obj = getattr(self.daemon, "bus", None)
+            start_bus_rev = int(getattr(bus_obj, "answer_revision", 0) or 0) if bus_obj is not None else 0
+            start_bus_active = bool(getattr(bus_obj, "answer_active", False)) if bus_obj is not None else False
             req_speak = bool(req.get("speak", False))
             req_source = str(req.get("source") or "answer_followup").strip() or "answer_followup"
             timeout_s = max(1.0, float(req.get("timeout_s") or 120.0))
@@ -1278,12 +1409,66 @@ class WinCmdPipeServer:
                 self.loop,
             )
             res = fut.result(timeout=timeout_s)
+            reply_str = str(res.get("reply") or "").strip()
+            engine_str = str(res.get("engine") or self.daemon.bus.active_engine or "").strip()
+            intent_str = str(res.get("intent") or "").strip()
+            eff_domain = str(res.get("domain") or "").strip()
+            if not eff_domain:
+                eng_l = engine_str.lower()
+                intent_l = intent_str.lower()
+                if "music" in eng_l or "music" in intent_l:
+                    eff_domain = "music"
+                elif "file" in intent_l or "document" in intent_l:
+                    eff_domain = "pc_files"
+                elif eng_l in {"codex", "hydrogen", "gemini", "agy", "antigravity", "gemini_live"}:
+                    eff_domain = "reasoning"
+                else:
+                    eff_domain = str(getattr(self.daemon.bus, "answer_domain", "") or "reasoning").strip() or "reasoning"
+
+            answer_written = False
+            answer_displayed = False
+            stale_answer_skipped = False
+            present_fn = getattr(self.daemon, "_present_answer_in_hud", None)
+            cur_bus_rev = int(getattr(bus_obj, "answer_revision", 0) or 0) if bus_obj is not None else 0
+            cur_bus_active = bool(getattr(bus_obj, "answer_active", True)) if bus_obj is not None else True
+            req_rev_int = req_revision if (isinstance(req_revision, int) and not isinstance(req_revision, bool) and req_revision > 0) else 0
+            # Guard against a delayed follow-up overwriting a newer answer or reopening a dismissed card
+            if (cur_bus_rev > start_bus_rev) or (start_bus_active and not cur_bus_active):
+                stale_answer_skipped = True
+            if reply_str and not res.get("error") and callable(present_fn) and not stale_answer_skipped:
+                followup_doc: dict[str, Any] = {
+                    "title": "Follow-up Answer",
+                    "question": question,
+                    "short_answer": _truncate_text(reply_str, 260),
+                    "prose": reply_str,
+                    "equations": [],
+                    "speech_summary": _truncate_text(reply_str, 220),
+                    "provider": engine_str,
+                    "domain": eff_domain,
+                    "status": "ok",
+                }
+                if req_answer_id:
+                    followup_doc["parent_answer_id"] = req_answer_id
+                if req_rev_int > 0:
+                    followup_doc["revision"] = req_rev_int + 1
+                try:
+                    answer_written, answer_displayed = present_fn(
+                        followup_doc,
+                        domain=eff_domain,
+                        force=True,
+                    )
+                except Exception as exc:
+                    logger.warning("[AnswerFollowup] Failed to publish reply in HUD: %s", exc)
+
             out_utt: dict[str, Any] = {
                 "ok": not bool(res.get("error")),
                 "route": "utterance",
-                "reply": str(res.get("reply") or ""),
-                "intent": str(res.get("intent") or ""),
-                "engine": str(res.get("engine") or self.daemon.bus.active_engine or ""),
+                "reply": reply_str,
+                "intent": intent_str,
+                "engine": engine_str,
+                "domain": eff_domain,
+                "answer_written": bool(answer_written),
+                "answer_displayed": bool(answer_displayed),
                 "result": res,
             }
             if res.get("error"):
@@ -2009,6 +2194,38 @@ _MEDIA_VKS: dict[int, str] = {
 
 _DICTATION_CHORD_VKS = frozenset({0xA5, 0xA1})  # VK_RMENU (RAlt) + VK_RSHIFT (RShift)
 _VK_ESCAPE = 0x1B
+
+
+def _is_followup_popup_foreground() -> bool:
+    """Return True when the native HUD follow-up editor popup (or its EDIT child) is foreground."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return False
+        buf = ctypes.create_unicode_buffer(128)
+        n = int(user32.GetClassNameW(fg, buf, 128) or 0)
+        cls = buf.value[:n] if n > 0 else ""
+        if cls == "GideonHudFollowupPopup":
+            return True
+        if cls.upper() == "EDIT":
+            parent = user32.GetParent(fg)
+            if parent:
+                pn = int(user32.GetClassNameW(parent, buf, 128) or 0)
+                pcls = buf.value[:pn] if pn > 0 else ""
+                if pcls == "GideonHudFollowupPopup":
+                    return True
+        return False
+    except Exception:
+        return False
 _VK_RMENU = 0xA5
 _VK_RSHIFT = 0xA1
 _PTT_DOUBLE_TAP_WINDOW_S = 0.40
@@ -2345,6 +2562,9 @@ class WinHotkeyListener:
         swallowed_on_down: Optional[bool] = self._phys_keys_down.pop(vk, None) if is_up else None
 
         if vk == _VK_ESCAPE:
+            if is_down and _is_followup_popup_foreground():
+                self._log_async(logging.INFO, "[AnswerView] Passing Escape through to follow-up editor")
+                return _finish_down(False)
             if is_down and (self._ptt_locked or self._dictation_locked or self._circle_active):
                 self._swallowed_esc_down = True
                 # Cancel logical recording/lock/circle state ONLY; preserve _phys_keys_down so any
@@ -4393,6 +4613,8 @@ class GideonWindows:
             unload_idle_fn=self._schedule_gaming_dismiss,
         )
         self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
+        self._circle_vision_lock: Optional[asyncio.Lock] = None
+        self._circle_stop_hook: Optional[Callable[[], None]] = None
         self._circle_loop_local = threading.local()
         self.circle_ask = circle_ask_win.CircleAskController(
             vision_fn=self.build_circle_vision_fn(),
@@ -4617,7 +4839,7 @@ class GideonWindows:
         if norm not in {"live", "classic"}:
             raise ValueError(f"Unsupported voice mode {mode!r}; choose 'live' or 'classic'")
         self.voice_mode = norm
-        if norm == "live" and not self.live.is_connected:
+        if norm == "live" and not self.live.is_connected and not _is_scarce_live_model(getattr(self.live, "model", "")):
             try:
                 running_loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -4627,7 +4849,11 @@ class GideonWindows:
                 self._track_live_bg_task(task)
             elif self._daemon_loop is not None and self._daemon_loop.is_running():
                 def _schedule_preconnect() -> None:
-                    if self.voice_mode == "live" and not self.live.is_connected:
+                    if (
+                        self.voice_mode == "live"
+                        and not self.live.is_connected
+                        and not _is_scarce_live_model(getattr(self.live, "model", ""))
+                    ):
                         t = self._daemon_loop.create_task(self.live.preconnect(), name="live_preconnect_mode_switch")  # type: ignore[union-attr]
                         self._track_live_bg_task(t)
 
@@ -4641,6 +4867,54 @@ class GideonWindows:
     def set_live_voice(self, voice: str) -> str:
         selected = self.live.set_voice(voice)
         logger.info("[Mode] Live voice set to %s", selected)
+        return selected
+
+    def set_live_model(self, model: str) -> str:
+        """Select the active Gemini Live model without idle prewarm for scarce 5/20 RPD models."""
+        raw = str(model or "").strip().lower()
+        allowlist = _get_live_model_allowlist()
+        if raw not in allowlist:
+            raise ValueError(
+                f"Unsupported Live model {model!r}; choose one of {', '.join(allowlist)}"
+            )
+        live_set_model = getattr(self.live, "set_model", None)
+        if callable(live_set_model):
+            if asyncio.iscoroutinefunction(live_set_model):
+                running_loop: Optional[asyncio.AbstractEventLoop] = None
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is not None:
+                    task = running_loop.create_task(live_set_model(raw), name="live_set_model")
+                    self._track_live_bg_task(task)
+                elif self._daemon_loop is not None and self._daemon_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(live_set_model(raw), self._daemon_loop)
+                else:
+                    self.live.model = raw
+                selected = raw
+            else:
+                res = live_set_model(raw)
+                if asyncio.iscoroutine(res):
+                    try:
+                        running_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running_loop = None
+                    if running_loop is not None:
+                        task = running_loop.create_task(res, name="live_set_model")
+                        self._track_live_bg_task(task)
+                    elif self._daemon_loop is not None and self._daemon_loop.is_running():
+                        asyncio.run_coroutine_threadsafe(res, self._daemon_loop)
+                    else:
+                        res.close()
+                        self.live.model = raw
+                    selected = raw
+                else:
+                    selected = str(res or raw)
+        else:
+            self.live.model = raw
+            selected = raw
+        logger.info("[Mode] Live model set to %s (scarce=%s)", selected, _is_scarce_live_model(selected))
         return selected
 
     def set_dictation_cleanup_mode(self, mode: str) -> str:
@@ -4888,7 +5162,11 @@ class GideonWindows:
                 self.live._resumption_key = ""
             if hasattr(self.live, "_reconnect_required"):
                 self.live._reconnect_required = True
-            if self.voice_mode == "live" and getattr(self.live, "is_connected", False):
+            if (
+                self.voice_mode == "live"
+                and getattr(self.live, "is_connected", False)
+                and not _is_scarce_live_model(getattr(self.live, "model", ""))
+            ):
                 try:
                     running_loop = asyncio.get_running_loop()
                 except RuntimeError:
@@ -5048,16 +5326,21 @@ class GideonWindows:
                     phase="running",
                 ).to_dict(),
             )
-            try:
-                reply = await self.codex.send_prompt(codex_prompt, speak=True)
-                if not str(reply or "").strip():
-                    raise CodexTurnError("Codex returned an empty response.", is_quota=False)
-            except Exception as exc:
-                if isinstance(exc, CodexTurnError) and exc.is_quota:
-                    self._codex_quota_until = time.monotonic() + 180.0
-                err_msg = str(exc) or type(exc).__name__
-                logger.warning("[AskGideon] Codex failed (%s) and no Gemini API keys available", err_msg)
+            if self._codex_in_cooldown():
+                err_msg = "Codex quota cooldown active."
+                logger.info("[AskGideon] Codex quota cooldown active; skipping Codex submission")
                 reply = ""
+            else:
+                try:
+                    reply = await self.codex.send_prompt(codex_prompt, speak=True)
+                    if not str(reply or "").strip():
+                        raise CodexTurnError("Codex returned an empty response.", is_quota=False)
+                except Exception as exc:
+                    if isinstance(exc, CodexTurnError) and exc.is_quota:
+                        self._codex_quota_until = time.monotonic() + 180.0
+                    err_msg = str(exc) or type(exc).__name__
+                    logger.warning("[AskGideon] Codex failed (%s) and no Gemini API keys available", err_msg)
+                    reply = ""
         else:
             try:
                 reply, actual_model = await _call_hydrogen()
@@ -5487,8 +5770,12 @@ class GideonWindows:
             **res_g,
         }
 
+    def _codex_in_cooldown(self) -> bool:
+        """Return True while Codex is inside its quota cooldown window."""
+        return time.monotonic() < float(getattr(self, "_codex_quota_until", 0.0) or 0.0)
+
     def get_codex_state(self) -> str:
-        if time.monotonic() < self._codex_quota_until:
+        if self._codex_in_cooldown():
             return "rate_limited"
         active_tid = getattr(self.codex, "_active_turn_id", None)
         done_evt = getattr(self.codex, "_turn_done_event", None)
@@ -5825,24 +6112,30 @@ class GideonWindows:
                     logger.warning("[Live] web_search Gemini grounding failed (%s); falling back to Codex", primary_err)
 
             # Primary path: delegate web search straight to Codex (built-in live web_search),
-            # avoiding Gemini google_search 429 storms.
-            try:
-                codex_prompt = (
-                    "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
-                    f"(plain text, no markdown or bullet lists): {query}"
-                )
-                codex_answer = await self.codex.send_prompt(codex_prompt, speak=False)
-                if codex_answer and codex_answer.strip():
-                    return {
-                        "ok": True,
-                        "query": query,
-                        "source": "codex_web_search",
-                        "answer": codex_answer.strip(),
-                    }
-                primary_err = primary_err or "Codex web search returned empty answer"
-            except Exception as exc:
-                primary_err = str(exc)
-                logger.warning("[Live] web_search Codex failed (%s); trying direct web fallback", primary_err)
+            # avoiding Gemini google_search 429 storms (honoring shared Codex cooldown!).
+            if self._codex_in_cooldown():
+                primary_err = primary_err or "Codex quota cooldown active."
+                logger.info("[Live] web_search skipping Codex (quota cooldown active); trying direct web fallback")
+            else:
+                try:
+                    codex_prompt = (
+                        "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
+                        f"(plain text, no markdown or bullet lists): {query}"
+                    )
+                    codex_answer = await self.codex.send_prompt(codex_prompt, speak=False)
+                    if codex_answer and codex_answer.strip():
+                        return {
+                            "ok": True,
+                            "query": query,
+                            "source": "codex_web_search",
+                            "answer": codex_answer.strip(),
+                        }
+                    primary_err = primary_err or "Codex web search returned empty answer"
+                except Exception as exc:
+                    if isinstance(exc, CodexTurnError) and exc.is_quota:
+                        self._codex_quota_until = time.monotonic() + 180.0
+                    primary_err = str(exc)
+                    logger.warning("[Live] web_search Codex failed (%s); trying direct web fallback", primary_err)
 
             def _direct_ddg_search(q: str) -> dict[str, Any]:
                 import html as _html
@@ -6794,6 +7087,8 @@ class GideonWindows:
                     self._live_codex_active_count += 1
                     hb_task = asyncio.create_task(_codex_heartbeat(), name=f"codex_hb_{job.job_id}")
                     try:
+                        if self._codex_in_cooldown():
+                            raise CodexTurnError("Codex quota cooldown active.", is_quota=True)
                         reply = await self.codex.send_prompt(task, speak=False)
                         if job.cancel_requested or bool(getattr(self.codex, "last_turn_cancelled", False)):
                             cancelled_cleanly = True
@@ -7621,9 +7916,9 @@ class GideonWindows:
     def build_circle_vision_fn(
         self,
         loop: Optional[asyncio.AbstractEventLoop] = None,
-    ) -> Callable[[str, bytes, threading.Event], str]:
+    ) -> Callable[[str, bytes, threading.Event], dict[str, str]]:
         """Bridge CircleAskController's sync vision callback to the dedicated async engine."""
-        def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> str:
+        def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> dict[str, str]:
             target_loop = (
                 loop
                 or getattr(self._circle_loop_local, "loop", None)
@@ -7632,21 +7927,29 @@ class GideonWindows:
             if target_loop is None or target_loop.is_closed():
                 raise RuntimeError("No running asyncio loop available for Circle-and-Ask vision request.")
             engine = self._ensure_circle_vision_engine()
-            fut = asyncio.run_coroutine_threadsafe(
-                engine.ask_with_ephemeral_image(
-                    prompt,
-                    png_bytes,
-                    mime_type="image/png",
-                    cancel_event=cancel_event,
-                ),
-                target_loop,
-            )
+
+            async def _ask_with_meta() -> dict[str, str]:
+                if self._circle_vision_lock is None:
+                    self._circle_vision_lock = asyncio.Lock()
+                async with self._circle_vision_lock:
+                    reply_raw = await engine.ask_with_ephemeral_image(
+                        prompt,
+                        png_bytes,
+                        mime_type="image/png",
+                        cancel_event=cancel_event,
+                    )
+                    meta = getattr(engine, "last_call_meta", None)
+                    model_used = str(meta.get("model") or "").strip() if isinstance(meta, dict) else ""
+                    return {"text": str(reply_raw or ""), "model": model_used}
+
+            fut = asyncio.run_coroutine_threadsafe(_ask_with_meta(), target_loop)
             while not fut.done():
                 if cancel_event.is_set():
                     fut.cancel()
                     break
                 try:
-                    return str(fut.result(timeout=0.05) or "")
+                    res = fut.result(timeout=0.05)
+                    return res if isinstance(res, dict) else {"text": str(res or ""), "model": ""}
                 except concurrent.futures.TimeoutError:
                     continue
             if cancel_event.is_set():
@@ -7656,13 +7959,14 @@ class GideonWindows:
                     fut.result(timeout=0.5)
                 except (concurrent.futures.CancelledError, concurrent.futures.TimeoutError, Exception):
                     pass
-                return ""
-            return str(fut.result() or "")
+                return {"text": "", "model": ""}
+            res = fut.result()
+            return res if isinstance(res, dict) else {"text": str(res or ""), "model": ""}
 
         return _vision_fn
 
     def _publish_circle_answer(self, result: dict[str, Any]) -> bool:
-        """Persist a Circle-and-Ask result to Answer View state with attachment disclosure."""
+        """Persist a Circle-and-Ask result to Answer View state with single canonical disclosure."""
         try:
             payload = dict(result)
             payload["domain"] = str(payload.get("domain") or "screen")
@@ -7671,8 +7975,11 @@ class GideonWindows:
                 att_copy = dict(att)
                 label = str(att_copy.get("label") or "").strip()
                 provider = str(att_copy.get("provider") or payload.get("provider") or "").strip()
-                if label and provider and provider.lower() not in label.lower():
-                    att_copy["label"] = f"{label} · {provider}"
+                model = str(att_copy.get("model") or payload.get("model") or "").strip()
+                if not label or label == "1 cropped region":
+                    att_copy["label"] = circle_ask_win.format_circle_attachment_label(provider, model)
+                elif provider and provider.lower() not in label.lower():
+                    att_copy["label"] = circle_ask_win.format_circle_attachment_label(provider, model)
                 payload["attachment"] = att_copy
             answer_written, _answer_displayed = self._present_answer_in_hud(
                 payload,
@@ -7739,7 +8046,13 @@ class GideonWindows:
         return result
 
     def cancel_circle_ask(self) -> dict[str, Any]:
-        """Cancel any armed gesture or in-flight Circle-and-Ask vision request."""
+        """Cancel any armed gesture, active overlay generation, or in-flight Circle-and-Ask request."""
+        hook = getattr(self, "_circle_stop_hook", None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                pass
         return self.circle_ask.cancel()
 
     def dismiss_answer(self) -> dict[str, Any]:
@@ -7908,12 +8221,13 @@ class GideonWindows:
         reply = ""
         skipped_for_quota = False
         now_mono = time.monotonic()
-        if allow_hydrogen_fallback and now_mono < self._codex_quota_until and self._hydrogen_has_keys():
+        if self._codex_in_cooldown():
             skipped_for_quota = True
             self.bus.active_model = ""
             logger.info(
-                "[Codex] Quota cooldown active (%.0fs remaining); routing directly to Hydrogen.",
-                self._codex_quota_until - now_mono,
+                "[Codex] Quota cooldown active (%.0fs remaining); skipping Codex call (hydrogen_fallback=%s).",
+                max(0.0, self._codex_quota_until - now_mono),
+                allow_hydrogen_fallback,
             )
             codex_err = CodexTurnError("Codex quota cooldown active.", is_quota=True)
         else:
@@ -9645,6 +9959,21 @@ def _create_tray_controller(
             radio=True,
         )
 
+    def _make_live_model_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_live_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(getattr(daemon, "live", None), "model", "") or "").strip().lower() == m,
+            radio=True,
+        )
+
+    live_model_submenu = pystray_module.Menu(
+        *[_make_live_model_item(k, lbl) for k, lbl in _get_live_model_options()]
+    )
+
     def _cleanup_route_header() -> str:
         cur_mode = str(getattr(daemon, "dictation_cleanup_mode", "off") or "off").strip().lower()
         try:
@@ -9710,6 +10039,9 @@ def _create_tray_controller(
                     sub_items.append(sep_local)
                 sub_items.append(_make_provider_voice_mode_item("live", "Gemini Live"))
                 sub_items.append(_make_provider_voice_mode_item("classic", "Classic (Fish Audio)"))
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                sub_items.append(pystray_module.MenuItem("Live Model", live_model_submenu))
             else:
                 sub_items = [
                     pystray_module.MenuItem(f"Active: {active_model} ({source})", None, enabled=False),
@@ -10378,7 +10710,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     or not live_turn_active_ref[0]
                 ):
                     return False
-                preconnect_task = asyncio.create_task(daemon.live.preconnect())
+                # Never speculatively prewarm scarce 5/20 RPD Live models during chord grace window.
+                scarce_live = _is_scarce_live_model(getattr(daemon.live, "model", ""))
+                preconnect_task = None if scarce_live else asyncio.create_task(daemon.live.preconnect())
                 win_ctx_task = asyncio.create_task(asyncio.to_thread(_build_active_window_hint))
                 try:
                     remaining_commit_s = max(0.0, float(_PTT_LIVE_COMMIT_DELAY_S) - (time.monotonic() - press_ts))
@@ -10394,10 +10728,10 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     ):
                         return False
                     win_ctx = await win_ctx_task
-                    pre_ok = await preconnect_task
+                    pre_ok = True if preconnect_task is None else await preconnect_task
                 finally:
                     for bg_t in (preconnect_task, win_ctx_task):
-                        if not bg_t.done():
+                        if bg_t is not None and not bg_t.done():
                             bg_t.cancel()
                 if (
                     not pre_ok
@@ -11662,28 +11996,117 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         else:
             on_ptt_release(0.0)
 
-    circle_job_q: queue.Queue[
-        Optional[tuple[str, int, threading.Event, threading.Event, bool]]
-    ] = queue.Queue(maxsize=16)
+    circle_job_q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue(maxsize=16)
     circle_state_lock = threading.Lock()
     circle_cancel_evt_ref: list[threading.Event] = [threading.Event()]
     circle_release_evt_ref: list[threading.Event] = [threading.Event()]
     circle_owns_capture_ref: list[bool] = [False]
+    circle_active_job_ref: list[Optional[dict[str, Any]]] = [None]
     circle_active_gen_ref = [0]
 
-    def _run_circle_job(
-        gen: int,
-        cancel_ev: threading.Event,
-        release_ev: threading.Event,
-        owns_capture: bool,
-    ) -> None:
-        capture_released = not owns_capture
+    def _is_circle_gen_current(gen: int, cancel_ev: threading.Event) -> bool:
+        with circle_state_lock:
+            if gen != circle_active_gen_ref[0]:
+                return False
+        return not cancel_ev.is_set()
+
+    def _push_circle_status(status_q: queue.Queue[str], msg: str) -> None:
+        try:
+            status_q.put_nowait(msg)
+        except queue.Full:
+            pass
+
+    def _detach_circle_capture_once(job: dict[str, Any], *, force_cancel: bool = False) -> None:
+        """Stop & detach Circle mic capture immediately and at most once per generation."""
+        cap_state: dict[str, Any] = job["cap_state"]
+        with cap_state["lock"]:
+            if cap_state["started"]:
+                return
+            cap_state["started"] = True
+        cancel_ev: threading.Event = job["cancel_ev"]
+        gen: int = int(job["gen"])
+        try:
+            if force_cancel or cancel_ev.is_set():
+                try:
+                    capture.cancel_ptt()
+                except Exception as exc:
+                    logger.debug("[CircleAsk] cancel_ptt error on detach: %s", exc)
+                return
+            try:
+                captured = capture.end_ptt()
+            except Exception as exc:
+                logger.warning("[CircleAsk] end_ptt failed: %s", exc)
+                return
+            if not captured or isinstance(captured, DictationRecording):
+                return
+            try:
+                pcm = capture.get_utterance(timeout_s=0.0)
+            except Exception as exc:
+                logger.warning("[CircleAsk] get_utterance failed: %s", exc)
+                return
+            if pcm and not cancel_ev.is_set():
+                cap_state["pcm"] = pcm
+                cap_state["sample_rate"] = int(getattr(capture, "sample_rate", 16000) or 16000)
+        finally:
+            with circle_state_lock:
+                if gen == circle_active_gen_ref[0]:
+                    circle_owns_capture_ref[0] = False
+            cap_state["done"].set()
+
+    def _sample_cursor_once() -> Optional[tuple[float, float]]:
+        pos = circle_ask_win.get_cursor_pos()
+        if pos is not None:
+            return pos
+        if os.name == "nt":
+            try:
+                pt = wintypes.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                    return (float(pt.x), float(pt.y))
+            except Exception:
+                pass
+        return None
+
+    def _circle_stop_hook_impl() -> None:
+        with circle_state_lock:
+            circle_active_gen_ref[0] += 1
+            cancel_ev = circle_cancel_evt_ref[0]
+            release_ev = circle_release_evt_ref[0]
+            active_job = circle_active_job_ref[0]
+            circle_active_job_ref[0] = None
+            owns = circle_owns_capture_ref[0]
+            circle_owns_capture_ref[0] = False
+        cancel_ev.set()
+        release_ev.set()
+        if active_job is not None:
+            active_job["sampler_stop"].set()
+            if active_job["owns_capture"]:
+                _detach_circle_capture_once(active_job, force_cancel=True)
+        elif owns:
+            try:
+                capture.cancel_ptt()
+            except Exception:
+                pass
+
+    daemon._circle_stop_hook = _circle_stop_hook_impl
+
+    def _circle_feedback_idle(gen: int, cancel_ev: threading.Event, detail: str) -> None:
+        if not _is_circle_gen_current(gen, cancel_ev):
+            return
+        daemon.bus.set_state("idle", detail=detail)
+
+    def _run_circle_job(job: dict[str, Any]) -> None:
+        gen = int(job["gen"])
+        cancel_ev: threading.Event = job["cancel_ev"]
+        release_ev: threading.Event = job["release_ev"]
+        sampler_stop: threading.Event = job["sampler_stop"]
+        owns_capture = bool(job["owns_capture"])
+        status_q: queue.Queue[str] = job["status_q"]
+        buf_lock: threading.Lock = job["buf_lock"]
+        buffered_pts: list[tuple[float, float]] = job["buffered_pts"]
+        cap_state: dict[str, Any] = job["cap_state"]
         clean_frame: Any = None
         try:
-            with circle_state_lock:
-                if gen != circle_active_gen_ref[0]:
-                    return
-            if cancel_ev.is_set():
+            if not _is_circle_gen_current(gen, cancel_ev):
                 return
             if _is_headless_test_env():
                 logger.info("[CircleAsk] Headless env detected; skipping Tk overlay.")
@@ -11692,53 +12115,119 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             monitors = circle_ask_win.enumerate_monitors()
             if not monitors:
                 logger.warning("[CircleAsk] No monitors enumerated.")
+                _circle_feedback_idle(gen, cancel_ev, "No display found")
                 return
-            cx, cy = 0.0, 0.0
-            if os.name == "nt":
-                try:
-                    pt = wintypes.POINT()
-                    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-                        cx, cy = float(pt.x), float(pt.y)
-                except Exception:
-                    pass
+            with buf_lock:
+                seed_pt = buffered_pts[0] if buffered_pts else None
+            if seed_pt is not None:
+                cx, cy = seed_pt
+            else:
+                cur_pos = _sample_cursor_once()
+                cx, cy = cur_pos if cur_pos is not None else (0.0, 0.0)
             monitor = circle_ask_win.monitor_for_point(cx, cy, monitors)
             if monitor is None:
+                _circle_feedback_idle(gen, cancel_ev, "No display found")
                 return
             initial_hwnd = circle_ask_win.get_foreground_hwnd()
-            clean_frame = circle_ask_win.capture_monitor_image(monitor)
-            if cancel_ev.is_set():
+            try:
+                clean_frame = circle_ask_win.capture_monitor_image(monitor)
+            except Exception as cap_exc:
+                logger.warning("[CircleAsk] Screen capture failed: %s", cap_exc)
+                _circle_feedback_idle(gen, cancel_ev, "Screen capture failed")
+                return
+            if not _is_circle_gen_current(gen, cancel_ev):
                 clean_frame = None
                 return
             daemon.circle_ask.arm(monitor, initial_hwnd=initial_hwnd, clean_frame=clean_frame)
-            gesture = circle_ask_win.run_overlay_subprocess(
-                monitor,
-                clean_frame,
-                initial_hwnd=initial_hwnd,
-                cancel_event=cancel_ev,
-                release_event=release_ev,
-            )
-            if cancel_ev.is_set() or gesture.get("cancelled"):
+
+            # Snapshot initial buffered cursor positions while keeping the sampler alive
+            # during PNG serialization and subprocess startup (merged on completion).
+            with buf_lock:
+                initial_points = list(buffered_pts)
+
+            audio_lvl_path = ""
+            if owns_capture:
+                try:
+                    audio_lvl_path = str(audio_level_file_path())
+                except Exception:
+                    audio_lvl_path = ""
+                _push_circle_status(status_q, "mic_state:listening")
+            else:
+                _push_circle_status(status_q, "mic_state:no_mic")
+
+            try:
+                gesture = circle_ask_win.run_overlay_subprocess(
+                    monitor,
+                    clean_frame,
+                    initial_hwnd=initial_hwnd,
+                    initial_points=initial_points,
+                    owns_capture=owns_capture,
+                    audio_level_path=audio_lvl_path or None,
+                    status_queue=status_q,
+                    cancel_event=cancel_ev,
+                    release_event=release_ev,
+                )
+            finally:
+                sampler_stop.set()
+            with buf_lock:
+                startup_extra = list(buffered_pts)
+            if startup_extra and not gesture.get("cancelled"):
+                ov_pts = list(gesture.get("points") or [])
+                # Use the live cursor sampler points ONLY when the user released before Tk
+                # recorded any post-startup motion; otherwise keep the overlay's own stream
+                # cleanly without duplicating or replaying overlapped points.
+                if len(startup_extra) > len(initial_points) and len(ov_pts) <= len(initial_points):
+                    gesture["points"] = startup_extra
+            if not _is_circle_gen_current(gen, cancel_ev) or gesture.get("cancelled"):
                 clean_frame = None
-                daemon.cancel_circle_ask()
+                if _is_circle_gen_current(gen, cancel_ev):
+                    daemon.circle_ask.cancel()
                 return
+
             pts = list(gesture.get("points") or [])
+            if not pts and initial_points:
+                pts = list(initial_points)
+
+            # Stop/detach capture if overlay closed before chord release fired.
+            if owns_capture:
+                if not cap_state["started"]:
+                    _detach_circle_capture_once(job)
+                else:
+                    cap_state["done"].wait(timeout=1.5)
+
+            if not _is_circle_gen_current(gen, cancel_ev):
+                clean_frame = None
+                return
+
+            # Validate selection geometry BEFORE paying for STT!
+            crop_box, box_status = circle_ask_win.compute_circle_crop_box(pts, monitor)
+            if crop_box is None:
+                clean_frame = None
+                daemon.circle_ask.cancel()
+                detail = "Selection too small" if box_status == "empty_selection" else "Could not select region"
+                _circle_feedback_idle(gen, cancel_ev, detail)
+                return
+
             spoken_question = ""
             if owns_capture:
-                capture_released = True
-                spoken_question = _finalize_circle_spoken_question(
-                    capture,
-                    daemon.stt,
-                    release_ev,
-                    cancel_ev,
-                    grace_s=1.5,
-                )
-                with circle_state_lock:
-                    if gen == circle_active_gen_ref[0]:
-                        circle_owns_capture_ref[0] = False
-            if cancel_ev.is_set():
+                pcm = cap_state.get("pcm")
+                if pcm and _is_circle_gen_current(gen, cancel_ev):
+                    peak, rms = pcm16_peak_and_rms(pcm)
+                    if peak >= SILENCE_PEAK_THRESHOLD and rms >= SILENCE_RMS_THRESHOLD:
+                        try:
+                            sr = int(cap_state.get("sample_rate") or 16000)
+                            raw_text = daemon.stt.transcribe_pcm(pcm, sample_rate=sr, channels=1)
+                            if _is_circle_gen_current(gen, cancel_ev):
+                                spoken_question = str(raw_text or "").strip()
+                        except Exception as stt_exc:
+                            logger.warning("[CircleAsk] Spoken question transcription failed: %s", stt_exc)
+                    else:
+                        logger.info("[CircleAsk] Ignored silent spoken question (peak=%.4f, rms=%.4f)", peak, rms)
+
+            if not _is_circle_gen_current(gen, cancel_ev):
                 clean_frame = None
-                daemon.cancel_circle_ask()
                 return
+
             question = spoken_question or DEFAULT_CIRCLE_QUESTION
             daemon.bus.set_state(
                 "thinking",
@@ -11760,32 +12249,48 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 initial_hwnd=initial_hwnd,
                 cancel_event=cancel_ev,
                 loop=loop,
+                publish_answer=False,
             )
             clean_frame = None
+
+            if not _is_circle_gen_current(gen, cancel_ev):
+                return
+
+            status = str(res.get("status") or "")
+            if status == "empty_selection":
+                _circle_feedback_idle(gen, cancel_ev, "Selection too small")
+                return
+            if status == "target_changed":
+                _circle_feedback_idle(gen, cancel_ev, "Window changed — try again")
+                return
+            if status in {"ok", "fallback_text", "error"}:
+                daemon._publish_circle_answer(res)
+            if not _is_circle_gen_current(gen, cancel_ev):
+                return
             if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
                 daemon.bus.set_state("idle")
-            speech = str(res.get("speech_summary") or "").strip()
-            if speech and res.get("status") in {"ok", "fallback_text"} and daemon.speak_enabled:
-                if loop is not None and loop.is_running():
-                    loop.call_soon_threadsafe(daemon.tts.queue_sentence, speech)
-                else:
-                    daemon.tts.queue_sentence(speech)
+            raw_speech = str(res.get("speech_summary") or "").strip()
+            speech = circle_ask_win.strip_fish_stage_tags(raw_speech)
+            if speech and status in {"ok", "fallback_text"} and daemon.speak_enabled:
+                if _is_circle_gen_current(gen, cancel_ev):
+                    if loop is not None and loop.is_running():
+                        loop.call_soon_threadsafe(daemon.tts.queue_sentence, speech)
+                    else:
+                        daemon.tts.queue_sentence(speech)
         except Exception as exc:
             logger.warning("[CircleAsk] Worker failed: %s", exc)
+            _circle_feedback_idle(gen, cancel_ev, "Circle-and-Ask failed")
         finally:
+            sampler_stop.set()
             clean_frame = None
-            if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
+            with circle_state_lock:
+                is_current = (gen == circle_active_gen_ref[0])
+                if circle_active_job_ref[0] is job:
+                    circle_active_job_ref[0] = None
+            if is_current and daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
                 daemon.bus.set_state("idle")
-            if not capture_released:
-                with circle_state_lock:
-                    should_cancel = (gen == circle_active_gen_ref[0]) and circle_owns_capture_ref[0]
-                    if should_cancel:
-                        circle_owns_capture_ref[0] = False
-                if should_cancel:
-                    try:
-                        capture.cancel_ptt()
-                    except Exception:
-                        pass
+            if owns_capture and not cap_state["started"]:
+                _detach_circle_capture_once(job, force_cancel=True)
 
     def _run_circle_worker() -> None:
         while not stop_event.is_set():
@@ -11795,10 +12300,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 continue
             if job is None:
                 break
-            kind, gen, cancel_ev, release_ev, owns_capture = job
-            if kind != "start":
+            if job.get("kind") != "start":
                 continue
-            _run_circle_job(gen, cancel_ev, release_ev, owns_capture)
+            _run_circle_job(job)
 
     circle_worker_thread = threading.Thread(
         target=_run_circle_worker,
@@ -11810,48 +12314,95 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     def on_circle_press() -> None:
         release_evt = threading.Event()
         cancel_evt = threading.Event()
+        sampler_stop = threading.Event()
+        buf_lock = threading.Lock()
+        buffered_pts: list[tuple[float, float]] = []
+        first_pt = _sample_cursor_once()
+        if first_pt is not None:
+            buffered_pts.append(first_pt)
+        status_q: queue.Queue[str] = queue.Queue(maxsize=16)
         owns_capture = False
         if not capture._ptt_active.is_set():
             capture.begin_ptt()
             owns_capture = True
+        cap_state: dict[str, Any] = {
+            "lock": threading.Lock(),
+            "started": False,
+            "done": threading.Event(),
+            "pcm": None,
+            "sample_rate": int(getattr(capture, "sample_rate", 16000) or 16000),
+        }
         with circle_state_lock:
+            # Cancel any previous generation immediately so stale jobs never leak.
+            prev_cancel = circle_cancel_evt_ref[0]
+            prev_release = circle_release_evt_ref[0]
+            prev_job = circle_active_job_ref[0]
             circle_active_gen_ref[0] += 1
             gen = circle_active_gen_ref[0]
+            job: dict[str, Any] = {
+                "kind": "start",
+                "gen": gen,
+                "cancel_ev": cancel_evt,
+                "release_ev": release_evt,
+                "sampler_stop": sampler_stop,
+                "owns_capture": owns_capture,
+                "status_q": status_q,
+                "buf_lock": buf_lock,
+                "buffered_pts": buffered_pts,
+                "cap_state": cap_state,
+            }
             circle_cancel_evt_ref[0] = cancel_evt
             circle_release_evt_ref[0] = release_evt
             circle_owns_capture_ref[0] = owns_capture
+            circle_active_job_ref[0] = job
+        if prev_job is not None:
+            prev_job["sampler_stop"].set()
+            prev_cancel.set()
+            prev_release.set()
+
+        # Lightweight 20ms pre-overlay cursor sampler so quick gestures are never lost.
+        def _cursor_sampler() -> None:
+            while not sampler_stop.is_set() and not cancel_evt.is_set() and not release_evt.is_set():
+                pt = _sample_cursor_once()
+                if pt is not None:
+                    with buf_lock:
+                        if not buffered_pts or buffered_pts[-1] != pt:
+                            buffered_pts.append(pt)
+                sampler_stop.wait(0.02)
+
+        if not _is_headless_test_env():
+            threading.Thread(
+                target=_cursor_sampler,
+                name=f"gideon-circle-cursor-{gen}",
+                daemon=True,
+            ).start()
+
         try:
-            circle_job_q.put_nowait(("start", gen, cancel_evt, release_evt, owns_capture))
+            circle_job_q.put_nowait(job)
         except queue.Full:
+            sampler_stop.set()
             if owns_capture:
-                with circle_state_lock:
-                    if circle_active_gen_ref[0] == gen:
-                        circle_owns_capture_ref[0] = False
-                try:
-                    capture.cancel_ptt()
-                except Exception:
-                    pass
+                _detach_circle_capture_once(job, force_cancel=True)
             logger.warning("[CircleAsk] Job queue full; dropping press event.")
 
     def on_circle_release(_held_s: float = 0.0) -> None:
         with circle_state_lock:
             rel = circle_release_evt_ref[0]
+            job = circle_active_job_ref[0]
         rel.set()
+        if job is not None:
+            job["sampler_stop"].set()
+            _push_circle_status(job["status_q"], "processing")
+            if job["owns_capture"]:
+                threading.Thread(
+                    target=_detach_circle_capture_once,
+                    args=(job,),
+                    name="gideon-circle-cap-detach",
+                    daemon=True,
+                ).start()
 
     def on_circle_cancel(reason: str = "escape") -> None:
-        with circle_state_lock:
-            circle_active_gen_ref[0] += 1
-            cancel_ev = circle_cancel_evt_ref[0]
-            release_ev = circle_release_evt_ref[0]
-            owns = circle_owns_capture_ref[0]
-            circle_owns_capture_ref[0] = False
-        cancel_ev.set()
-        release_ev.set()
-        if owns:
-            try:
-                capture.cancel_ptt()
-            except Exception:
-                pass
+        _circle_stop_hook_impl()
         daemon.cancel_circle_ask()
         logger.debug("[CircleAsk] Cancelled via hotkey (%s)", reason)
 
@@ -11993,7 +12544,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
 
         heartbeat_task = asyncio.create_task(_capture_heartbeat())
         prewarm_task = asyncio.create_task(_prewarm_codex())
-        if daemon.voice_mode == "live":
+        if daemon.voice_mode == "live" and not _is_scarce_live_model(getattr(daemon.live, "model", "")):
             live_prewarm_task = asyncio.create_task(_prewarm_live())
         music_preload_task = asyncio.create_task(_preload_music_library())
         agy_watch_task = asyncio.create_task(_watch_agy_completion())

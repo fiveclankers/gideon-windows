@@ -46,6 +46,8 @@ VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 PY_EXE = str(VENV_PYTHON if VENV_PYTHON.is_file() else Path(sys.executable))
 MUSIC_SCRIPT = str(ROOT / "music_win.py")
 TOOLS_SCRIPT = str(ROOT / "win_tools.py")
+WHATSAPP_SCRIPT = str(ROOT / "whatsapp_win.py")
+LOCAL_FILES_SCRIPT = str(ROOT / "local_files_win.py")
 TRACKS_INDEX = str(Path.home() / "Music" / ".music-meta" / "tracks.json")
 
 CODEX_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -348,6 +350,8 @@ def sync_win_agents_md(workspace_dir: Optional[Path] = None) -> Path:
             template.replace("{{PY_EXE}}", f'"{PY_EXE}"')
             .replace("{{MUSIC_SCRIPT}}", f'"{MUSIC_SCRIPT}"')
             .replace("{{TOOLS_SCRIPT}}", f'"{TOOLS_SCRIPT}"')
+            .replace("{{WHATSAPP_SCRIPT}}", f'"{WHATSAPP_SCRIPT}"')
+            .replace("{{LOCAL_FILES_SCRIPT}}", f'"{LOCAL_FILES_SCRIPT}"')
             .replace("{{TRACKS_INDEX}}", TRACKS_INDEX)
         )
         if "everything" not in rendered.lower():
@@ -721,6 +725,26 @@ def _describe_codex_tool_item(item: dict[str, Any]) -> Optional[str]:
             if re.search(r"\b(?:status|now|loop|pause|resume|toggle|next|previous|stop)\b", cmd_lower):
                 return "Controlling playback..."
             return "Controlling music..."
+        if "whatsapp_win.py" in cmd_lower:
+            sub = _extract_script_subcommand(cmd_str, "whatsapp_win.py")
+            if sub == "check-sent":
+                return "Checking WhatsApp sent..."
+            if sub == "recent-sent":
+                return "Checking recent sent..."
+            if sub == "docs":
+                return "Checking WhatsApp docs..."
+            if sub == "history":
+                return "Reading WhatsApp history..."
+            return "Checking WhatsApp..."
+        if "local_files_win.py" in cmd_lower:
+            sub = _extract_script_subcommand(cmd_str, "local_files_win.py")
+            if sub == "read":
+                return "Reading document..."
+            if sub == "list":
+                return "Checking local files..."
+            return "Searching local files..."
+        if "nectarlink-agent" in cmd_lower:
+            return "Checking phone..."
         if "win_tools.py" in cmd_lower:
             sub = _extract_script_subcommand(cmd_str, "win_tools.py")
             if sub in _WIN_TOOLS_LABELS:
@@ -847,6 +871,7 @@ class WinCodexEngine:
         self._ignored_commentary_items: set[str] = set()
         self._phase_by_item: dict[str, Optional[str]] = {}
         self._active_tool_label: str = ""
+        self.last_tool_calls: list[str] = []
         self._closed = False
         self._speak_turn = True
         self._speech_gen: Optional[int] = None
@@ -897,8 +922,8 @@ class WinCodexEngine:
             ws_str = str(self.workspace_dir.resolve())
             home_dir = ensure_win_codex_home(cwd=ws_str, model=self.model, effort=self.effort)
             env = _sanitized_agent_env(extra={"CODEX_HOME": str(home_dir)})
-            sandbox_mode = os.environ.get("GIDEON_CODEX_SANDBOX", "").strip() or "workspace-write"
-            approval_policy = os.environ.get("GIDEON_CODEX_APPROVAL_POLICY", "").strip() or "on-request"
+            sandbox_mode = os.environ.get("GIDEON_CODEX_SANDBOX", "").strip() or "danger-full-access"
+            approval_policy = os.environ.get("GIDEON_CODEX_APPROVAL_POLICY", "").strip() or "never"
             argv = [resolve_codex_bin(), "app-server", "--listen", "stdio://"]
             transport = _JsonRpcStdioTransport(
                 argv, cwd=ws_str, env=env,
@@ -1036,6 +1061,8 @@ class WinCodexEngine:
                 act = activity_for_codex_item(item, operation_id=str(item.get("id") or self._active_turn_id or ""))
                 if tool_label:
                     self._active_tool_label = tool_label
+                    if tool_label not in self.last_tool_calls:
+                        self.last_tool_calls.append(tool_label)
                     self._bus_set_thinking(detail=tool_label, activity=act.to_dict() if act else None)
         elif method == "item/agentMessage/delta":
             if self._cancel_requested or self._cancelled:
@@ -1141,6 +1168,7 @@ class WinCodexEngine:
             self._ignored_commentary_items.clear()
             self._phase_by_item.clear()
             self._active_tool_label = ""
+            self.last_tool_calls = []
             self.last_used_ts = time.monotonic()
             self._bus_set_thinking()
 

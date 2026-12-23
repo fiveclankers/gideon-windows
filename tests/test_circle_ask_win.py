@@ -690,6 +690,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                         }
                     )
 
+                daemon.set_circle_vision_model("gemini-helium")
                 dedicated = daemon._ensure_circle_vision_engine()
                 self.assertIsNot(dedicated, daemon.hydrogen)
                 dedicated.ask_with_ephemeral_image = fake_ephemeral  # type: ignore[method-assign]
@@ -762,6 +763,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                         }
                     )
 
+                daemon.set_circle_vision_model("gemini-helium")
                 daemon._ensure_circle_vision_engine().ask_with_ephemeral_image = fake_ephemeral  # type: ignore[method-assign]
                 pipe = self.gw.WinCmdPipeServer(daemon, loop, threading.Event())
 
@@ -916,6 +918,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     raise
                 return json.dumps({"short_answer": "too late"})
 
+            daemon.set_circle_vision_model("gemini-helium")
             daemon._ensure_circle_vision_engine().ask_with_ephemeral_image = slow_ephemeral  # type: ignore[method-assign]
             pipe = self.gw.WinCmdPipeServer(daemon, loop, threading.Event())
             result_box: list[dict] = []
@@ -1879,6 +1882,7 @@ class TestTrackCCircleUxOverhaul(unittest.TestCase):
 
         # 3. Daemon vision callback captures actual model from last_call_meta & populates expires_at
         daemon = gw.GideonWindows(speak_enabled=False, track_pids=False)
+        daemon.set_circle_vision_model("gemini-helium")
         eng = daemon._ensure_circle_vision_engine()
 
         async def _fake_ask(prompt: str, png_bytes: bytes, *, mime_type: str = "image/png", cancel_event=None):
@@ -1911,6 +1915,43 @@ class TestTrackCCircleUxOverhaul(unittest.TestCase):
             self.assertEqual(res["attachment"]["model"], "gemini-helium")
             self.assertGreater(res["attachment"]["expires_at"], 0.0)
             self.assertEqual(res["speech_summary"], "The solution lies in [0, 1].")
+
+            # 4. Default Circle-and-Ask routes directly to Codex with ephemeral image_paths & tool attribution
+            daemon_codex = gw.GideonWindows(speak_enabled=False, track_pids=False)
+            self.assertEqual(daemon_codex._circle_vision_model, "codex")
+            seen_img_paths: list[str] = []
+
+            async def _fake_codex_send(prompt: str, *, speak: bool = True, timeout_s: float = 90.0, image_paths=None, effort=None):
+                del prompt, speak, timeout_s, effort
+                self.assertTrue(image_paths)
+                p = Path(image_paths[0])
+                self.assertTrue(p.is_file())
+                self.assertTrue(p.read_bytes().startswith(b"\x89PNG"))
+                seen_img_paths.append(str(p))
+                daemon_codex.codex.last_tool_calls = ["Checking WhatsApp sent..."]
+                return json.dumps({
+                    "title": "PO Status",
+                    "short_answer": "Sent to Dad on WhatsApp.",
+                    "prose": "Matched AF-26-27-PO-030 in recent_sent.",
+                    "equations": [],
+                    "speech_summary": "Yes, that PO was already sent to Dad on WhatsApp.",
+                })
+
+            daemon_codex.codex.send_prompt = _fake_codex_send  # type: ignore[method-assign]
+            res_codex = daemon_codex.submit_circle_question(
+                [(200, 200), (340, 280)],
+                question="Has this PO been sent?",
+                monitor=mon,
+                clean_frame=frame,
+                loop=loop,
+                publish_answer=False,
+            )
+            self.assertEqual(res_codex["status"], "ok")
+            self.assertEqual(res_codex["provider"], "Codex")
+            self.assertIn("Codex", res_codex["attachment"]["label"])
+            self.assertIn("Checking WhatsApp sent...", res_codex["note"])
+            self.assertEqual(len(seen_img_paths), 1)
+            self.assertFalse(Path(seen_img_paths[0]).exists(), "Ephemeral Codex temp PNG must be deleted after turn")
         finally:
             loop.call_soon_threadsafe(loop.stop)
             th.join(timeout=2.0)

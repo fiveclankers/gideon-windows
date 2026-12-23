@@ -1280,7 +1280,7 @@ class TestPersonaAndConversationBackendToggle(unittest.TestCase):
                     daemon.codex.send_prompt.assert_awaited_once()
                     daemon.hydrogen.send_prompt.assert_not_awaited()
 
-                    # 2c. screen_context -> Hydrogen with inline screenshot image_paths
+                    # 2c. screen_context -> Codex with inline screenshot image_paths & full tool access
                     shot_file = Path(tmpdir) / "shot.png"
                     shot_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
                     daemon.hydrogen.send_prompt.reset_mock()
@@ -1288,9 +1288,9 @@ class TestPersonaAndConversationBackendToggle(unittest.TestCase):
                     daemon.decision.classify = MagicMock(return_value=("screen_context", 0.99, {}))
                     with patch.object(win_tools, "take_screenshot", return_value={"ok": True, "path": str(shot_file)}):
                         r_scr = asyncio.run(daemon.handle_utterance("What is on my screen?"))
-                    self.assertEqual(r_scr["engine"], "hydrogen")
-                    self.assertEqual(daemon.hydrogen.send_prompt.await_args.kwargs.get("image_paths"), [str(shot_file)])
-                    daemon.codex.send_prompt.assert_not_awaited()
+                    self.assertEqual(r_scr["engine"], "codex")
+                    self.assertEqual(daemon.codex.send_prompt.await_args.kwargs.get("image_paths"), [str(shot_file)])
+                    daemon.hydrogen.send_prompt.assert_not_awaited()
 
                     # 2d. desktop_task -> still Codex (never Hydrogen)
                     daemon.hydrogen.send_prompt.reset_mock()

@@ -1184,9 +1184,12 @@ class DaemonTrayWiringTests(unittest.TestCase):
 
         vision_menu = next(it for it in provider_items if it.label().startswith("Circle Vision:"))
         vision_actions = [sub for sub in vision_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
-        flash_vis = next(it for it in vision_actions if it.label().startswith("gemini-2.5-flash"))
-        flash_vis.action()
-        self.assertEqual(daemon._circle_vision_model, "gemini-2.5-flash")
+        helium_vis = next(it for it in vision_actions if "gemini-helium" in it.label())
+        helium_vis.action()
+        self.assertEqual(daemon._circle_vision_model, "gemini-helium")
+        codex_vis = next(it for it in vision_actions if it.label().startswith("Codex"))
+        codex_vis.action()
+        self.assertEqual(daemon._circle_vision_model, "codex")
 
         ws_menu = next(it for it in provider_items if it.label().startswith("Web Search:"))
         ws_actions = [sub for sub in ws_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]

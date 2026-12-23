@@ -4638,7 +4638,8 @@ class GideonWindows:
             unload_idle_fn=self._schedule_gaming_dismiss,
         )
         self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
-        self._circle_vision_model: str = (os.environ.get("GIDEON_CIRCLE_VISION_MODEL") or "auto").strip().lower() or "auto"
+        _raw_cv = (os.environ.get("GIDEON_CIRCLE_VISION_MODEL") or "codex").strip().lower() or "codex"
+        self._circle_vision_model: str = "codex" if _raw_cv == "auto" else _raw_cv
         self._circle_vision_lock: Optional[asyncio.Lock] = None
         self._circle_stop_hook: Optional[Callable[[], None]] = None
         self._circle_trigger_hook: Optional[Callable[[], None]] = None
@@ -4646,7 +4647,7 @@ class GideonWindows:
         self._circle_loop_local = threading.local()
         self.circle_ask = circle_ask_win.CircleAskController(
             vision_fn=self.build_circle_vision_fn(),
-            provider_destination="Gemini",
+            provider_destination="Codex" if self._circle_vision_model == "codex" else "Gemini",
         )
         self._barge_in_gen: int = 0
         self._codex_quota_until: float = 0.0
@@ -5001,14 +5002,16 @@ class GideonWindows:
         return target
 
     def set_circle_vision_model(self, model: str) -> str:
-        target = str(model or "auto").strip().lower() or "auto"
-        allowed = ("auto", "gemini-2.5-flash", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+        raw = str(model or "codex").strip().lower() or "codex"
+        target = "codex" if raw == "auto" else raw
+        allowed = ("codex", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
         if target not in allowed:
             raise ValueError(f"Unsupported Circle vision model {model!r}; choose one of {', '.join(allowed)}")
         self._circle_vision_model = target
-        if self._circle_vision_engine is not None:
+        self.circle_ask.provider_destination = "Codex" if target == "codex" else "Gemini"
+        if self._circle_vision_engine is not None and target != "codex":
             self._configure_circle_vision_engine(self._circle_vision_engine)
-        logger.info("[Mode] Circle-and-Ask vision model set to %s", target)
+        logger.info("[Mode] Circle-and-Ask vision backend set to %s", target)
         return target
 
     def set_router_model(self, model: str) -> str:
@@ -6355,6 +6358,7 @@ class GideonWindows:
                         "error": shot.get("error", "Screen capture failed"),
                     }
                 shot_path = Path(str(shot["path"]))
+                latest_path_out = ""
                 try:
                     raw_bytes = shot_path.read_bytes()
                     # Keep a single bounded latest_capture.png in CAPTURES_DIR so follow-up
@@ -6367,6 +6371,7 @@ class GideonWindows:
                             tmp_latest = win_tools.CAPTURES_DIR / "latest_capture.png.tmp"
                             tmp_latest.write_bytes(raw_bytes)
                             os.replace(tmp_latest, latest_path)
+                            latest_path_out = str(latest_path)
                     except OSError:
                         pass
                 finally:
@@ -6391,16 +6396,55 @@ class GideonWindows:
                     return {
                         "ok": True,
                         "active_window": win_info,
+                        "_latest_path": latest_path_out,
                         "_image_jpeg_bytes": jpeg_bytes,
                     }
                 except Exception:
                     return {
                         "ok": True,
                         "active_window": win_info,
+                        "_latest_path": latest_path_out,
                         "_image_png_bytes": raw_bytes,
                     }
 
-            return await asyncio.to_thread(_grab_screen_and_window)
+            grab_res = await asyncio.to_thread(_grab_screen_and_window)
+            latest_saved = str(grab_res.pop("_latest_path", "") or "")
+            screen_backend = os.environ.get("GIDEON_SCREEN_BACKEND", "codex").strip().lower()
+            if (
+                grab_res.get("ok")
+                and screen_backend == "codex"
+                and latest_saved
+                and Path(latest_saved).is_file()
+                and not _is_headless_test_env()
+                and not self._codex_in_cooldown()
+            ):
+                q_screen = str(payload.get("question") or user_utt or "Describe what is on screen.").strip()
+                win_info_d = grab_res.get("active_window") if isinstance(grab_res.get("active_window"), dict) else {}
+                win_title = str(win_info_d.get("title") or "").strip()
+                codex_screen_prompt = (
+                    f"The user asked about their screen: \"{q_screen}\"\n"
+                    + (f"Active window: {win_title}\n" if win_title else "")
+                    + "Inspect the attached screenshot. Actively run your tools if needed "
+                    "(e.g., whatsapp_win.py check-sent / history / docs for WhatsApp/sent questions, "
+                    "local_files_win.py for Downloads/PDFs, or live web search for facts/release dates). "
+                    "Answer concisely in 1-3 plain spoken sentences with concrete verified facts."
+                )
+                try:
+                    codex_ans = await self.codex.send_prompt(
+                        codex_screen_prompt,
+                        speak=False,
+                        timeout_s=75.0,
+                        image_paths=[latest_saved],
+                    )
+                    if codex_ans and codex_ans.strip():
+                        grab_res["source"] = "codex_screen"
+                        grab_res["answer"] = codex_ans.strip()
+                        grab_res["tools_used"] = list(getattr(self.codex, "last_tool_calls", ()) or ())
+                except Exception as exc:
+                    if isinstance(exc, CodexTurnError) and exc.is_quota:
+                        self._codex_quota_until = time.monotonic() + 180.0
+                    logger.warning("[Live] capture_screen Codex analysis failed (%s); falling back to raw image", exc)
+            return grab_res
 
         if tool_name == "launch_app":
             app_name = str(payload.get("app") or payload.get("name") or payload.get("query") or "").strip()
@@ -8046,15 +8090,15 @@ class GideonWindows:
         return answer_written, answer_displayed
 
     def _configure_circle_vision_engine(self, eng: WinGeminiAPIEngine) -> None:
-        """Configure Circle-and-Ask vision model chain (fast gemini-2.5-flash first in auto)."""
-        choice = str(getattr(self, "_circle_vision_model", "auto") or "auto").strip().lower()
-        order = ("gemini-2.5-flash", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+        """Configure optional Gemini Circle vision model chain (Helium -> Hydrogen -> Gemma, never 2.5-flash)."""
+        choice = str(getattr(self, "_circle_vision_model", "codex") or "codex").strip().lower()
+        order = ("gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
         if choice in order:
             eng.model = choice
             eng.fallback_models = tuple(m for m in order if m != choice)
         else:
-            eng.model = "gemini-2.5-flash"
-            eng.fallback_models = ("gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+            eng.model = "gemini-helium"
+            eng.fallback_models = ("gemini-4-hydrogen", "gemma-4-31b-it")
 
     def _ensure_circle_vision_engine(self) -> WinGeminiAPIEngine:
         """Return a dedicated Gemini vision engine isolated from main self.hydrogen."""
@@ -8068,9 +8112,9 @@ class GideonWindows:
     def build_circle_vision_fn(
         self,
         loop: Optional[asyncio.AbstractEventLoop] = None,
-    ) -> Callable[[str, bytes, threading.Event], dict[str, str]]:
-        """Bridge CircleAskController's sync vision callback to the dedicated async engine."""
-        def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> dict[str, str]:
+    ) -> Callable[[str, bytes, threading.Event], dict[str, Any]]:
+        """Bridge CircleAskController's sync vision callback to Codex (default, with live HUD tools) or Gemini."""
+        def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> dict[str, Any]:
             target_loop = (
                 loop
                 or getattr(self._circle_loop_local, "loop", None)
@@ -8078,12 +8122,74 @@ class GideonWindows:
             )
             if target_loop is None or target_loop.is_closed():
                 raise RuntimeError("No running asyncio loop available for Circle-and-Ask vision request.")
-            engine = self._ensure_circle_vision_engine()
 
-            async def _ask_with_meta() -> dict[str, str]:
+            backend_choice = str(getattr(self, "_circle_vision_model", "codex") or "codex").strip().lower()
+            use_codex = backend_choice in {"codex", "auto"}
+
+            async def _ask_with_meta() -> dict[str, Any]:
                 if self._circle_vision_lock is None:
                     self._circle_vision_lock = asyncio.Lock()
                 async with self._circle_vision_lock:
+                    if use_codex and not self._codex_in_cooldown():
+                        tmp_png = Path(tempfile.gettempdir()) / f"gideon_circle_codex_{uuid.uuid4().hex[:10]}.png"
+                        try:
+                            await asyncio.to_thread(tmp_png.write_bytes, png_bytes)
+                            win_hint = await asyncio.to_thread(_build_active_window_hint)
+                            codex_prompt = (
+                                "You are handling a Circle-and-Ask screen inspection request on Windows.\n"
+                                + (f"{win_hint}\n" if win_hint else "")
+                                + "The user circled a region of their screen (attached as an image).\n"
+                                + "IMPORTANT: Actively invoke your tools whenever needed to genuinely verify and answer:\n"
+                                + "- If the user asks whether a file, PO, invoice, or message was sent (or asks about WhatsApp/chat history), "
+                                + "RUN the whatsapp_win.py `check-sent`, `history`, `recent-sent`, or `docs` commands in your workspace instructions!\n"
+                                + "- If the user asks about local Downloads/Desktop/Documents files or PDF contents, "
+                                + "RUN local_files_win.py `list`, `find`, or `read`!\n"
+                                + "- If the user asks about model release dates, docs, news, or external facts, USE live web search!\n"
+                                + "- Never say you don't know or lack context without checking the relevant tool first.\n\n"
+                                + prompt
+                                + "\n\nCRITICAL OUTPUT FORMAT OVERRIDE: For this Circle-and-Ask turn ONLY, return ONLY the raw JSON object requested above "
+                                + "(no markdown code fences, no extra prose outside the JSON). Put natural spoken prose inside the `speech_summary` field."
+                            )
+                            send_task = asyncio.create_task(
+                                self.codex.send_prompt(
+                                    codex_prompt,
+                                    speak=False,
+                                    timeout_s=90.0,
+                                    image_paths=[str(tmp_png)],
+                                )
+                            )
+                            while not send_task.done():
+                                if cancel_event.is_set():
+                                    try:
+                                        await self.codex.cancel_active_turn()
+                                    except Exception:
+                                        pass
+                                    send_task.cancel()
+                                    try:
+                                        await send_task
+                                    except (asyncio.CancelledError, Exception):
+                                        pass
+                                    return {"text": "", "model": self.codex.model, "provider": "Codex", "tools": []}
+                                await asyncio.sleep(0.05)
+                            reply_raw = await send_task
+                            tools_used = list(getattr(self.codex, "last_tool_calls", ()) or ())
+                            return {
+                                "text": str(reply_raw or ""),
+                                "model": str(getattr(self.codex, "model", "") or "codex"),
+                                "provider": "Codex",
+                                "tools": tools_used,
+                            }
+                        except CodexTurnError as exc:
+                            if exc.is_quota:
+                                self._codex_quota_until = time.monotonic() + 180.0
+                            logger.warning("[CircleAsk] Codex failed (%s); falling back to Gemini", exc)
+                        finally:
+                            try:
+                                tmp_png.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+                    engine = self._ensure_circle_vision_engine()
                     reply_raw = await engine.ask_with_ephemeral_image(
                         prompt,
                         png_bytes,
@@ -8092,7 +8198,7 @@ class GideonWindows:
                     )
                     meta = getattr(engine, "last_call_meta", None)
                     model_used = str(meta.get("model") or "").strip() if isinstance(meta, dict) else ""
-                    return {"text": str(reply_raw or ""), "model": model_used}
+                    return {"text": str(reply_raw or ""), "model": model_used, "provider": "Gemini", "tools": []}
 
             fut = asyncio.run_coroutine_threadsafe(_ask_with_meta(), target_loop)
             while not fut.done():
@@ -8101,7 +8207,7 @@ class GideonWindows:
                     break
                 try:
                     res = fut.result(timeout=0.05)
-                    return res if isinstance(res, dict) else {"text": str(res or ""), "model": ""}
+                    return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": "Codex"}
                 except concurrent.futures.TimeoutError:
                     continue
             if cancel_event.is_set():
@@ -8111,9 +8217,9 @@ class GideonWindows:
                     fut.result(timeout=0.5)
                 except (concurrent.futures.CancelledError, concurrent.futures.TimeoutError, Exception):
                     pass
-                return {"text": "", "model": ""}
+                return {"text": "", "model": "", "provider": "Codex" if use_codex else "Gemini"}
             res = fut.result()
-            return res if isinstance(res, dict) else {"text": str(res or ""), "model": ""}
+            return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": "Codex" if use_codex else "Gemini"}
 
         return _vision_fn
 
@@ -9465,33 +9571,17 @@ class GideonWindows:
                     f"The user asked about what's on their screen right now: \"{raw}\"\n"
                     + (f"{win_hint}\n" if win_hint else "")
                     + f"The fresh screenshot is attached directly to this turn (and saved at {shot['path']}).\n"
-                    + "Inspect the attached image and answer concisely in spoken prose."
+                    + "Inspect the attached image and use your tools freely if needed (WhatsApp history/check-sent, "
+                    + "local files/PDFs, or live web search). Answer concisely in spoken prose."
                 )
-                if self._use_hydrogen_conversation():
-                    h_prompt = (
-                        f"The user asked about what's on their screen right now: \"{raw}\"\n"
-                        + (f"{win_hint}\n" if win_hint else "")
-                        + "Inspect the attached screenshot and answer concisely in spoken prose."
-                    )
-                    actual_engine, reply = await self._dispatch_to_hydrogen(
-                        h_prompt,
-                        image_paths=[shot["path"]],
-                        codex_fallback_prompt=codex_prompt,
-                        speak=effective_speak,
-                        allow_codex_fallback=True,
-                    )
-                    res = _apply_hydrogen_ctx(
-                        {"handled_by": "decision1", "intent": intent, "engine": actual_engine, "screenshot": shot["path"], "reply": reply}
-                    )
-                    return res
                 ctx["requested_backend"] = "codex"
                 ctx["actual_backend"] = "codex"
                 reply = await self._dispatch_to_codex(
                     codex_prompt,
                     image_paths=[shot["path"]],
-                    agentic=False,
+                    agentic=True,
                     speak=effective_speak,
-                    allow_hydrogen_fallback=True,
+                    allow_hydrogen_fallback=False,
                 )
                 res = _apply_codex_ctx(
                     {"handled_by": "decision1", "intent": intent, "engine": "codex", "screenshot": shot["path"], "reply": reply}
@@ -9948,11 +10038,10 @@ _TRAY_WEB_SEARCH_BACKENDS: tuple[tuple[str, str], ...] = (
 )
 
 _TRAY_CIRCLE_VISION_MODELS: tuple[tuple[str, str], ...] = (
-    ("auto", "Auto (gemini-2.5-flash -> Helium)"),
-    ("gemini-2.5-flash", "gemini-2.5-flash (Fast)"),
-    ("gemini-helium", "gemini-helium"),
-    ("gemini-4-hydrogen", "gemini-4-hydrogen"),
-    ("gemma-4-31b-it", "gemma-4-31b-it"),
+    ("codex", "Codex (Default — Tools & Web)"),
+    ("gemini-helium", "Gemini — gemini-helium"),
+    ("gemini-4-hydrogen", "Gemini — gemini-4-hydrogen"),
+    ("gemma-4-31b-it", "Gemini — gemma-4-31b-it"),
 )
 
 _TRAY_FISH_MODELS: tuple[tuple[str, str], ...] = (
@@ -10547,8 +10636,8 @@ def _create_tray_controller(
             )
 
         # Also expose Vision & Web Search directly inside Providers & Models
-        vision_active = str(getattr(daemon, "_circle_vision_model", "auto") or "auto")
-        vision_display = "gemini-2.5-flash (auto)" if vision_active == "auto" else vision_active
+        vision_active = str(getattr(daemon, "_circle_vision_model", "codex") or "codex")
+        vision_display = f"{getattr(getattr(daemon, 'codex', None), 'model', 'codex') or 'codex'} (codex)" if vision_active == "codex" else vision_active
         items.append(pystray_module.MenuItem(f"Circle Vision: {vision_display}", circle_vision_submenu))
         ws_active = str(getattr(daemon, "_web_search_backend", "codex") or "codex")
         items.append(pystray_module.MenuItem(f"Web Search: {ws_active}", web_search_submenu))
@@ -12755,14 +12844,16 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 return
 
             question = spoken_question or DEFAULT_CIRCLE_QUESTION
+            circle_is_codex = str(getattr(daemon, "_circle_vision_model", "codex") or "codex").strip().lower() in {"codex", "auto"}
             daemon.bus.set_state(
                 "thinking",
                 detail="Reading screen",
-                engine="gemini",
+                engine="codex" if circle_is_codex else "gemini",
+                model=str(getattr(getattr(daemon, "codex", None), "model", "") or "") if circle_is_codex else "",
                 activity=HudActivity(
                     operation_id=f"circle-{gen}",
-                    mode="jori",
-                    domain="screen",
+                    mode="gideon" if circle_is_codex else "jori",
+                    domain="codex" if circle_is_codex else "screen",
                     action="read",
                     phase="running",
                 ).to_dict(),
@@ -12793,7 +12884,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 daemon._publish_circle_answer(res)
             if not _is_circle_gen_current(gen, cancel_ev):
                 return
-            if daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
+            if daemon.bus.state == "thinking":
                 daemon.bus.set_state("idle")
             raw_speech = str(res.get("speech_summary") or "").strip()
             speech = circle_ask_win.strip_fish_stage_tags(raw_speech)
@@ -12813,7 +12904,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 is_current = (gen == circle_active_gen_ref[0])
                 if circle_active_job_ref[0] is job:
                     circle_active_job_ref[0] = None
-            if is_current and daemon.bus.state == "thinking" and daemon.bus.detail == "Reading screen":
+            if is_current and daemon.bus.state == "thinking":
                 daemon.bus.set_state("idle")
             if owns_capture and not cap_state["started"]:
                 _detach_circle_capture_once(job, force_cancel=True)

@@ -3775,9 +3775,103 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
     c_rm = c_sub.add_parser("remove", help="Remove a contact by exact name")
     c_rm.add_argument("name", help="Contact name to remove")
 
+    p_hist = sub.add_parser("history", help="Read recent WhatsApp messages (courier + NectarLink fallback)")
+    p_hist.add_argument("--contact", default="", help="Optional contact name filter")
+    p_hist.add_argument("--query", default="", help="Optional substring filter across sender/text/filename")
+    p_hist.add_argument("--limit", type=int, default=25, help="Max messages to return")
+
+    p_sent = sub.add_parser("recent-sent", help="List recently sent WhatsApp messages and files")
+    p_sent.add_argument("--query", default="", help="Optional substring filter")
+    p_sent.add_argument("--limit", type=int, default=25, help="Max entries to return")
+
+    p_docs = sub.add_parser("docs", help="Search WhatsApp sent/received documents and PDFs")
+    p_docs.add_argument("--query", default="", help="Filename or keyword filter")
+    p_docs.add_argument("--direction", default="any", choices=["any", "sent", "received"], help="Filter direction")
+    p_docs.add_argument("--limit", type=int, default=20, help="Max docs to return")
+
+    p_chk = sub.add_parser("check-sent", help="Check WhatsApp sent ledger, docs, and history for a file/PO/topic")
+    p_chk.add_argument("query", help="Filename, PO number, or keyword to verify")
+    p_chk.add_argument("--contact", default="", help="Optional contact name filter")
+    p_chk.add_argument("--limit", type=int, default=20, help="Max items per source")
+
     args = parser.parse_args(argv)
     if args.cmd == "status":
         print(json.dumps(get_whatsapp_status(verify=bool(args.verify)), indent=2))
+        return 0
+
+    if args.cmd == "history":
+        res = summarize_whatsapp_notifications(limit=max(1, min(50, int(args.limit))), from_contact=args.contact)
+        q_low = str(args.query or "").strip().casefold()
+        if q_low and isinstance(res, dict):
+            raw_items = list(res.get("items") or res.get("messages") or [])
+            tokens = [t for t in re.split(r"[\s_\-./]+", q_low) if len(t) >= 2]
+            filtered = []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                hay = " ".join(
+                    str(it.get(k) or "")
+                    for k in ("sender", "text", "preview", "fileName", "direction", "app_name")
+                ).casefold()
+                if q_low in hay or (tokens and any(tok in hay for tok in tokens)):
+                    filtered.append(it)
+            res = {**res, "query": args.query, "matched_count": len(filtered), "matched_items": filtered}
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if args.cmd == "recent-sent":
+        entries = list(reversed(load_recent_sent()))
+        q_low = str(args.query or "").strip().casefold()
+        if q_low:
+            tokens = [t for t in re.split(r"[\s_\-./]+", q_low) if len(t) >= 2]
+            entries = [
+                e for e in entries
+                if q_low in json.dumps(e, default=str).casefold()
+                or (tokens and any(tok in json.dumps(e, default=str).casefold() for tok in tokens))
+            ]
+        lim = max(1, min(100, int(args.limit)))
+        print(json.dumps({"ok": True, "count": len(entries[:lim]), "entries": entries[:lim]}, indent=2, default=str))
+        return 0
+
+    if args.cmd == "docs":
+        res = list_incoming_whatsapp_docs(
+            query=str(args.query or ""),
+            limit=max(1, min(50, int(args.limit))),
+            direction=str(args.direction or "any"),
+        )
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if args.cmd == "check-sent":
+        q_str = str(args.query or "").strip()
+        q_low = q_str.casefold()
+        tokens = [t for t in re.split(r"[\s_\-./]+", q_low) if len(t) >= 2]
+        lim = max(1, min(50, int(args.limit)))
+
+        def _matches(obj: Any) -> bool:
+            hay = json.dumps(obj, default=str).casefold()
+            return bool(q_low and (q_low in hay or (tokens and sum(1 for tok in tokens if tok in hay) >= max(1, min(2, len(tokens))))))
+
+        recent_all = list(reversed(load_recent_sent()))
+        recent_matches = [e for e in recent_all if _matches(e)][:lim]
+        docs_res = list_incoming_whatsapp_docs(query=q_str, limit=lim, direction="any")
+        hist_res = summarize_whatsapp_notifications(limit=max(lim, 30), from_contact=args.contact)
+        hist_items = list((hist_res.get("items") or hist_res.get("messages") or []) if isinstance(hist_res, dict) else [])
+        hist_matches = [it for it in hist_items if _matches(it)][:lim]
+        payload = {
+            "ok": True,
+            "query": q_str,
+            "contact_filter": args.contact or None,
+            "recent_sent_matches": recent_matches,
+            "whatsapp_doc_matches": (docs_res.get("items") or docs_res.get("docs") or []) if isinstance(docs_res, dict) else [],
+            "whatsapp_docs_status": docs_res.get("status") if isinstance(docs_res, dict) else None,
+            "history_matches": hist_matches,
+            "history_source": hist_res.get("source") if isinstance(hist_res, dict) else None,
+            "history_total_checked": len(hist_items),
+            "untrusted_data": True,
+            "untrusted_data_notice": _UNTRUSTED_WA_NOTICE,
+        }
+        print(json.dumps(payload, indent=2, default=str))
         return 0
 
     if args.cmd == "contacts":

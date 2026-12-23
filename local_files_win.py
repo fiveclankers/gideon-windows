@@ -3052,3 +3052,72 @@ def build_file_list_answer_payload(
         "count": count,
         "total_matching": int(file_result.get("total_matching") or count),
     }
+
+
+def _cli_main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="GIDEON Windows local files & document inspection CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List recent/date-filtered files in a local folder")
+    p_list.add_argument("--folder", default="downloads", help="Folder key (downloads, desktop, documents, pictures)")
+    p_list.add_argument("--date", default="", help="Date filter: today, yesterday, or YYYY-MM-DD")
+    p_list.add_argument("--ext", default="", help="Optional extension filter (e.g. pdf)")
+    p_list.add_argument("--query", default="", help="Optional keyword filter")
+    p_list.add_argument("--limit", type=int, default=20, help="Max results (ignored when --date is set)")
+
+    p_find = sub.add_parser("find", help="Search local files by query")
+    p_find.add_argument("query", help="Search query")
+    p_find.add_argument("--folder", default="", help="Optional folder scope")
+    p_find.add_argument("--date", default="", help="Optional date filter")
+    p_find.add_argument("--ext", default="", help="Optional extension filter")
+    p_find.add_argument("--limit", type=int, default=15, help="Max results")
+
+    p_read = sub.add_parser("read", help="Extract text from a local PDF or text document")
+    p_read.add_argument("target", help="File path or search query")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "list":
+        exts = frozenset({f".{args.ext.lstrip('.').lower()}"}) if args.ext.strip() else None
+        date_val = args.date.strip() or None
+        res = list_recent_files(
+            folder=args.folder or "downloads",
+            limit=None if date_val else max(1, min(100, int(args.limit))),
+            date_filter=date_val,
+            full_day=bool(date_val),
+            query=args.query or "",
+            allowed_exts=exts,
+            pin_displayed=False,
+        )
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if args.cmd == "find":
+        exts = frozenset({f".{args.ext.lstrip('.').lower()}"}) if args.ext.strip() else None
+        date_val = args.date.strip() or None
+        res = find_local_files(
+            args.query,
+            folder=args.folder or "",
+            limit=None if date_val else max(1, min(100, int(args.limit))),
+            allowed_exts=exts,
+            date_filter=date_val,
+            full_day=bool(date_val),
+            pin_displayed=False,
+        )
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if args.cmd == "read":
+        res = read_local_document_text(args.target)
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    import sys as _sys
+
+    _sys.exit(_cli_main())

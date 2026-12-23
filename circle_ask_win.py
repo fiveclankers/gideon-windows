@@ -2440,20 +2440,31 @@ class CircleAskController:
                     "status": "cancelled",
                 }
             model_used = ""
+            provider_used = self.provider_destination
+            tools_used: list[str] = []
             if isinstance(raw_result, Mapping):
                 raw_text = str(raw_result.get("text") or "")
                 model_used = str(raw_result.get("model") or "").strip()
+                if raw_result.get("provider"):
+                    provider_used = str(raw_result.get("provider") or "").strip() or provider_used
+                raw_tools = raw_result.get("tools")
+                if isinstance(raw_tools, (list, tuple)):
+                    tools_used = [str(t).strip() for t in raw_tools if str(t).strip()]
             else:
                 raw_text = str(raw_result or "")
             if model_used:
                 crop.model = model_used
+            if provider_used:
+                crop.provider_destination = provider_used
             answer = parse_circle_ask_response(
                 raw_text,
                 question=question,
-                provider=self.provider_destination,
+                provider=provider_used,
                 model=model_used or crop.model,
                 crop=crop,
             )
+            if tools_used and not str(answer.get("note") or "").strip():
+                answer["note"] = "Tools: " + " · ".join(tools_used[:4])
             if answer.get("status") in {"ok", "fallback_text"} and crop.is_active(self._clock()):
                 crop.last_exchange = json.dumps({
                     key: str(answer.get(key) or "")[:2000]

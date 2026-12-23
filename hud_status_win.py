@@ -209,7 +209,7 @@ def _transfer_progress_label(base: str, current: int, total: int) -> str:
     return base
 
 
-def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedStatus:
+def _resolve_tool_status(act: HudActivity, *, detail: str = "", engine: str = "") -> HudResolvedStatus:
     domain = act.domain
     action = act.action
     phase = act.phase
@@ -391,19 +391,20 @@ def _resolve_tool_status(act: HudActivity, *, detail: str = "") -> HudResolvedSt
         return HudResolvedStatus(label, DOMAIN_ACCENTS["system_audio"], "audio", "music", 4)
 
     if domain == "codex":
+        agent_short = "Antigravity" if str(engine or "").strip().lower() == "agy" else "Codex"
         if action == "cancelled" or phase == "cancelled":
-            return HudResolvedStatus("Codex cancelled", DOMAIN_ACCENTS["codex"], "codex", "silence", 7)
+            return HudResolvedStatus(f"{agent_short} cancelled", DOMAIN_ACCENTS["codex"], "codex", "silence", 7)
         codex_labels = {
-            "handoff": "Asking Codex",
-            "status": "Checking Codex",
-            "cancelling": "Cancelling Codex",
+            "handoff": f"Asking {agent_short}",
+            "status": f"Checking {agent_short}",
+            "cancelling": f"Cancelling {agent_short}",
             "read_files": "Reading files",
             "update_files": "Updating files",
             "run_command": "Running command",
             "run_tests": "Running tests",
             "use_tool": f"Using {target}" if target else "Running tool",
         }
-        label = codex_labels.get(action, detail or "Asking Codex")
+        label = codex_labels.get(action, detail or f"Asking {agent_short}")
         motion = "scan" if action in {"read_files", "status"} else "reasoning"
         return HudResolvedStatus(label, DOMAIN_ACCENTS["codex"], "codex", motion, 4)
 
@@ -506,7 +507,7 @@ def resolve_activity_status(
         or activity.domain in {"destructive", "whatsapp"}
         or (activity.domain == "codex" and activity.phase == "cancelled")
     ):
-        return _resolve_tool_status(activity, detail=detail)
+        return _resolve_tool_status(activity, detail=detail, engine=engine_lc)
 
     # 5. Dictation lifecycle
     if state_lc == "transcribing" or activity.domain == "dictation" or activity.mode == "dictation":
@@ -539,7 +540,7 @@ def resolve_activity_status(
     is_warm_gideon = (
         activity.mode == "warm_gideon"
         or activity.domain == "warm_gideon"
-        or engine_lc in {"codex", "hydrogen", "warm_gideon", "gideon"}
+        or engine_lc in {"codex", "hydrogen", "warm_gideon", "gideon", "agy"}
     )
     if activity.domain == "warm_gideon" or (is_warm_gideon and state_lc in {"listening", "speaking"}):
         if activity.action == "handoff":

@@ -1138,7 +1138,13 @@ def inspect_optional_services(
             if cand.is_file():
                 agy_path = str(cand)
     agy_proc = getattr(daemon, "_agy_proc", None) if daemon is not None else None
-    agy_engine = getattr(daemon, "agy_engine", None) or getattr(daemon, "_agy", None) if daemon is not None else None
+    agy_engine = (
+        getattr(daemon, "agy_engine", None)
+        or getattr(daemon, "agy", None)
+        or getattr(daemon, "_agy", None)
+        if daemon is not None
+        else None
+    )
     if agy_path or agy_engine is not None or _proc_is_alive(agy_proc):
         agy_rem = getattr(daemon, "agy_idle_remaining_s", None) if daemon is not None else None
         if agy_rem is not None:

@@ -278,6 +278,7 @@ from engines_win import (  # noqa: E402
     WinCodexEngine,
     WinGeminiAPIEngine,
 )
+from acp_engine_win import AgyAcpError, WinAgyAcpEngine  # noqa: E402
 import answer_view_win  # noqa: E402
 import circle_ask_win  # noqa: E402
 import lastfm_win  # noqa: E402
@@ -4572,18 +4573,24 @@ class GideonWindows:
         self.decision = WinDecisionRouter()
         self.codex = WinCodexEngine(self.bus, self.tts, on_proc_change=self._write_runtime_pid_file)
         self.hydrogen = WinGeminiAPIEngine(self.bus, self.tts)
-        self.agy = WinAgyEngine(self.bus, self.tts, on_proc_change=self._write_runtime_pid_file)
+        _agy_transport = os.environ.get("GIDEON_AGY_TRANSPORT", "acp").strip().lower() or "acp"
+        if _agy_transport in {"stream", "stream-json", "stream_json", "ndjson", "legacy"}:
+            self.agy = WinAgyEngine(self.bus, self.tts, on_proc_change=self._write_runtime_pid_file)
+        else:
+            self.agy = WinAgyAcpEngine(self.bus, self.tts, on_proc_change=self._write_runtime_pid_file)
+        self.agy_engine = self.agy
         env_conv_path = os.environ.get("GIDEON_CONVERSATION_FILE", "").strip()
         resolved_conv_path: Optional[str | Path] = (
             conversation_path if conversation_path is not None else (env_conv_path or None)
         )
         self.conversation = ConversationStore(path=resolved_conv_path)
         self._codex_ctx_rev: int = 0
+        self._agy_ctx_rev: int = 0
         self._hydrogen_ctx_rev: int = 0
         self._jori_ctx_rev: int = 0
         self.gideon_warm_window_s = float(os.environ.get("GIDEON_WARM_WINDOW_S", "45.0"))
         self._gideon_warm_until: float = 0.0
-        self._gideon_warm_backend: str = "codex"
+        self._gideon_warm_backend: str = self._reasoning_engine_name()
         raw_voice_mode = os.environ.get("GIDEON_VOICE_MODE", "live").strip().lower()
         self.voice_mode: str = raw_voice_mode if raw_voice_mode in {"live", "classic"} else "live"
         self.live = WinGeminiLiveEngine(
@@ -4605,18 +4612,19 @@ class GideonWindows:
             "on",
         }
         self.followup_cue_window_s = float(os.environ.get("GIDEON_FOLLOWUP_CUE_WINDOW_S", "240.0"))
-        self.agy_idle_ttl_s = float(os.environ.get("GIDEON_AGY_IDLE_TTL_S", "180.0"))
+        self.agy_idle_ttl_s = float(os.environ.get("GIDEON_AGY_IDLE_TTL_S", "90.0"))
         self.codex_idle_ttl_s = float(os.environ.get("GIDEON_CODEX_IDLE_TTL_S", "0.0"))
         self.hydrogen_idle_ttl_s = float(os.environ.get("GIDEON_HYDROGEN_IDLE_TTL_S", "600.0"))
         self.live_idle_ttl_s = float(os.environ.get("GIDEON_LIVE_IDLE_TTL_S", "300.0"))
         self._last_turn_completed_ts: float = 0.0
         self._last_turn_was_agy = False
-        self._last_engine: str = "codex"
+        self._last_engine: str = self._reasoning_engine_name()
         self._last_codex_was_agentic: bool = False
         self._last_agy_status_ts = 0.0
         self._turns_lock = threading.Lock()
         self._turns_appends = 0
         self._last_codex_dispatch: dict[str, Any] = {}
+        self._last_agy_dispatch: dict[str, Any] = {}
         self._last_hydrogen_dispatch: dict[str, Any] = {}
         self._hud_pid: Optional[int] = None
         self._hud_proc: Optional[subprocess.Popen[Any]] = None
@@ -4638,8 +4646,13 @@ class GideonWindows:
             unload_idle_fn=self._schedule_gaming_dismiss,
         )
         self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
-        _raw_cv = (os.environ.get("GIDEON_CIRCLE_VISION_MODEL") or "codex").strip().lower() or "codex"
-        self._circle_vision_model: str = "codex" if _raw_cv == "auto" else _raw_cv
+        _raw_cv = (os.environ.get("GIDEON_CIRCLE_VISION_MODEL") or "").strip().lower()
+        if not _raw_cv or _raw_cv == "auto":
+            self._circle_vision_model: str = self._reasoning_engine_name()
+        elif _raw_cv in {"antigravity", "acp"}:
+            self._circle_vision_model = "agy"
+        else:
+            self._circle_vision_model = _raw_cv
         self._circle_vision_lock: Optional[asyncio.Lock] = None
         self._circle_stop_hook: Optional[Callable[[], None]] = None
         self._circle_trigger_hook: Optional[Callable[[], None]] = None
@@ -4647,10 +4660,11 @@ class GideonWindows:
         self._circle_loop_local = threading.local()
         self.circle_ask = circle_ask_win.CircleAskController(
             vision_fn=self.build_circle_vision_fn(),
-            provider_destination="Codex" if self._circle_vision_model == "codex" else "Gemini",
+            provider_destination=self._circle_provider_destination(self._circle_vision_model),
         )
         self._barge_in_gen: int = 0
         self._codex_quota_until: float = 0.0
+        self._agy_quota_until: float = 0.0
         self._ducker: Any = None
         self._execution_ledger = TurnExecutionLedger()
         self._turn_seq: int = 0
@@ -4664,7 +4678,11 @@ class GideonWindows:
         self.dictation_cleanup_model: str = _cleanup_cfg.model
         self._dictation_cleanup_mode_explicit: bool = False
         self._cleanup_backend: Optional[transcript_cleanup_win.CleanupBackend] = None
-        self._web_search_backend: str = (os.environ.get("GIDEON_WEB_SEARCH_BACKEND") or "codex").strip().lower() or "codex"
+        self._web_search_backend: str = (
+            os.environ.get("GIDEON_WEB_SEARCH_BACKEND") or self._reasoning_engine_name()
+        ).strip().lower() or "codex"
+        if self._web_search_backend in {"antigravity", "acp"}:
+            self._web_search_backend = "agy"
         self._web_search_backend_explicit: bool = False
         self._proactive_agy_notify: bool = os.environ.get("GIDEON_PROACTIVE_AGY_NOTIFY", "1").strip().lower() not in {"0", "false", "no", "off"}
         self.bus.background_job_provider = self._get_active_codex_hud_payload
@@ -5001,15 +5019,26 @@ class GideonWindows:
         logger.info("[Mode] Primary text model set to %s (fallbacks=%s)", target, ", ".join(self.hydrogen.fallback_models))
         return target
 
+    def _circle_provider_destination(self, model: str) -> str:
+        target = str(model or "").strip().lower()
+        if target in {"agy", "antigravity", "acp"}:
+            return "Antigravity"
+        if target == "codex":
+            return "Codex"
+        return "Gemini"
+
     def set_circle_vision_model(self, model: str) -> str:
-        raw = str(model or "codex").strip().lower() or "codex"
-        target = "codex" if raw == "auto" else raw
-        allowed = ("codex", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+        raw = str(model or "").strip().lower()
+        if not raw or raw == "auto":
+            target = self._reasoning_engine_name()
+        else:
+            target = {"antigravity": "agy", "acp": "agy"}.get(raw, raw)
+        allowed = ("agy", "codex", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
         if target not in allowed:
             raise ValueError(f"Unsupported Circle vision model {model!r}; choose one of {', '.join(allowed)}")
         self._circle_vision_model = target
-        self.circle_ask.provider_destination = "Codex" if target == "codex" else "Gemini"
-        if self._circle_vision_engine is not None and target != "codex":
+        self.circle_ask.provider_destination = self._circle_provider_destination(target)
+        if self._circle_vision_engine is not None and target not in {"agy", "codex"}:
             self._configure_circle_vision_engine(self._circle_vision_engine)
         logger.info("[Mode] Circle-and-Ask vision backend set to %s", target)
         return target
@@ -5021,13 +5050,25 @@ class GideonWindows:
 
     def _effective_web_search_backend(self) -> str:
         if getattr(self, "_web_search_backend_explicit", False):
-            return str(getattr(self, "_web_search_backend", "codex") or "codex").strip().lower() or "codex"
-        return (os.environ.get("GIDEON_WEB_SEARCH_BACKEND") or getattr(self, "_web_search_backend", "codex") or "codex").strip().lower() or "codex"
+            backend = str(getattr(self, "_web_search_backend", "codex") or "codex").strip().lower()
+        else:
+            backend = (
+                os.environ.get("GIDEON_WEB_SEARCH_BACKEND")
+                or getattr(self, "_web_search_backend", "")
+                or self._reasoning_engine_name()
+            ).strip().lower()
+        if backend in {"antigravity", "acp"}:
+            return "agy"
+        return backend or "codex"
 
     def set_web_search_backend(self, backend: str) -> str:
-        norm = str(backend or "codex").strip().lower()
-        if norm not in {"codex", "gemini"}:
-            raise ValueError(f"Unsupported web search backend {backend!r}; choose 'codex' or 'gemini'")
+        norm = str(backend or "").strip().lower()
+        if norm in {"antigravity", "acp"}:
+            norm = "agy"
+        if norm not in {"agy", "codex", "gemini"}:
+            raise ValueError(
+                f"Unsupported web search backend {backend!r}; choose 'agy', 'codex' or 'gemini'"
+            )
         self._web_search_backend = norm
         self._web_search_backend_explicit = True
         logger.info("[Mode] Web search backend set to %s", norm)
@@ -5326,11 +5367,16 @@ class GideonWindows:
             self._gideon_warm_until = 0.0
             rev = self.conversation.revision
             self._codex_ctx_rev = rev
+            self._agy_ctx_rev = rev
             self._hydrogen_ctx_rev = rev
             self._jori_ctx_rev = rev
             reset_h = getattr(self.hydrogen, "reset_history", None)
             if callable(reset_h):
                 reset_h()
+            try:
+                await self.agy.shutdown()
+            except Exception:
+                pass
             return {"ok": True, "intent": "forget_conversation", "session_id": session_id, "reply": "Conversation forgotten."}
         return {"ok": False, "intent": kind, "reply": "Unknown reset command."}
 
@@ -5373,7 +5419,7 @@ class GideonWindows:
             self._say(reply_l)
             if ok_l:
                 self._gideon_warm_until = time.monotonic() + self.gideon_warm_window_s
-                self._gideon_warm_backend = "hydrogen" if self._hydrogen_has_keys() else "codex"
+                self._gideon_warm_backend = "hydrogen" if self._hydrogen_has_keys() else self._reasoning_engine_name()
                 self._disarm_hot_mic()
             self._finish_turn_bus(engine="reflex", reply=reply_l, barge_in_gen=turn_barge_gen)
             return {
@@ -5415,11 +5461,15 @@ class GideonWindows:
         _, h_prefix, h_body = _build_gideon_handoff_prompt(q_clean, r_clean, h_ctx, is_followup=is_followup)
 
         codex_model = str(getattr(self.codex, "model", "") or "")
+        agy_model = str(getattr(self.agy, "model", "") or "")
+        reasoning_engine = self._reasoning_engine_name()
+        reasoning_model = agy_model if reasoning_engine == "agy" else codex_model
         default_h_model = str(getattr(self.hydrogen, "model", "") or "")
         # Explicit Gideon/Helium escalations always prefer Helium -> Hydrogen chain whenever keys exist
         prefer_hydrogen = self._hydrogen_has_keys()
-        actual_engine = "hydrogen" if prefer_hydrogen else "codex"
-        actual_model = default_h_model if prefer_hydrogen else codex_model
+        actual_engine = "hydrogen" if prefer_hydrogen else reasoning_engine
+        actual_model = default_h_model if prefer_hydrogen else reasoning_model
+        self._last_turn_was_agy = actual_engine == "agy"
         reply = ""
         err_msg: Optional[str] = None
 
@@ -5453,7 +5503,38 @@ class GideonWindows:
             )
             return h_rep, h_mod
 
-        if not prefer_hydrogen:
+        if not prefer_hydrogen and reasoning_engine == "agy":
+            self.bus.active_engine = "agy"
+            self.bus.active_model = agy_model
+            self.bus.set_state(
+                "thinking",
+                detail="Asking Gideon...",
+                engine="agy",
+                model=agy_model,
+                activity=HudActivity(
+                    operation_id="ask_gideon",
+                    mode="warm_gideon",
+                    domain="warm_gideon",
+                    action="handoff",
+                    phase="running",
+                ).to_dict(),
+            )
+            if self._agy_in_cooldown():
+                err_msg = "Antigravity quota cooldown active."
+                logger.info("[AskGideon] Antigravity quota cooldown active; skipping Antigravity submission")
+                reply = ""
+            else:
+                try:
+                    reply = await self.agy.send_prompt(codex_prompt, speak=True)
+                    if not str(reply or "").strip():
+                        raise AgyAcpError("Antigravity returned an empty response.")
+                except Exception as exc:
+                    if isinstance(exc, AgyAcpError) and exc.is_quota:
+                        self._agy_quota_until = time.monotonic() + 180.0
+                    err_msg = str(exc) or type(exc).__name__
+                    logger.warning("[AskGideon] Antigravity failed (%s) and no Gemini API keys available", err_msg)
+                    reply = ""
+        elif not prefer_hydrogen:
             self.bus.active_engine = "codex"
             self.bus.active_model = codex_model
             self.bus.set_state(
@@ -5517,6 +5598,8 @@ class GideonWindows:
                 )
                 if actual_engine == "codex":
                     self._codex_ctx_rev = max(self._codex_ctx_rev, new_rev)
+                elif actual_engine == "agy":
+                    self._agy_ctx_rev = max(self._agy_ctx_rev, new_rev)
                 elif actual_engine == "hydrogen":
                     self._hydrogen_ctx_rev = max(self._hydrogen_ctx_rev, new_rev)
             except Exception as conv_exc:
@@ -5935,6 +6018,70 @@ class GideonWindows:
             return "ready"
         return "cold_starting"
 
+    def _queue_live_antigravity_task(self, task: str) -> dict[str, Any]:
+        """Queue a background Antigravity ACP task and relay its result into Live."""
+        if self._agy_in_cooldown():
+            return {
+                "status": "rate_limited",
+                "agy_state": "rate_limited",
+                "message": "Antigravity hit its usage limit and is on cooldown right now.",
+            }
+        agy_state = "running" if self.agy.is_running else "cold_starting"
+
+        async def _run_agy_bg() -> None:
+            agy_reply_snippet = ""
+            try:
+                reply = await self.agy.send_prompt(task, speak=False)
+                agy_reply_snippet = " ".join(str(reply or "").split())[:160]
+                event_text = (
+                    f"[SYSTEM: Antigravity finished task '{task}'. Result: {reply} "
+                    "Relay the concrete technical details, mechanisms, numbers, and explanation "
+                    "above faithfully in clear spoken English without over-compressing or "
+                    "stripping out the substance.]"
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, AgyAcpError) and exc.is_quota:
+                    self._agy_quota_until = time.monotonic() + 180.0
+                event_text = f"[SYSTEM: Antigravity failed on task '{task}': {type(exc).__name__}: {exc}]"
+
+            if self.voice_mode == "live" and self.live.is_connected:
+                try:
+                    relay = (await self.live.inject_system_event(event_text)) or {}
+                    if relay.get("outcome") == "deferred":
+                        logger.info("[Live->Agy] Relay deferred while user recording; retrying after 3s")
+                        await asyncio.sleep(3.0)
+                        if not (self.voice_mode == "live" and self.live.is_connected):
+                            logger.info("[Live->Agy] Background task completed while not in active Live session: %s", event_text)
+                            return
+                        relay = (await self.live.inject_system_event(event_text)) or {}
+                        if relay.get("outcome") == "deferred":
+                            logger.info("[Live->Agy] Relay deferred while user recording")
+                            return
+                    live_reply = str(relay.get("reply") or "")
+                    live_reply_snippet = " ".join(live_reply.split())[:160]
+                    logger.info(
+                        "[Live->Agy] Relay finished outcome=%s first_audio=%s reply_chars=%d agy_snippet=%r live_snippet=%r",
+                        relay.get("outcome"),
+                        relay.get("first_audio_s"),
+                        len(live_reply),
+                        agy_reply_snippet,
+                        live_reply_snippet,
+                    )
+                except Exception as exc:
+                    logger.warning("[Live] Agy relay inject_system_event failed: %s", exc)
+            else:
+                logger.info("[Live->Agy] Background task completed while not in active Live session: %s", event_text)
+
+        bg_task = asyncio.create_task(_run_agy_bg(), name="live_ask_antigravity")
+        self._track_live_bg_task(bg_task)
+        return {
+            "status": "queued",
+            "agy_state": agy_state,
+            "_scheduling": "WHEN_IDLE",
+        }
+
     def _track_live_bg_task(self, task: asyncio.Task[Any]) -> None:
         self._live_bg_tasks.add(task)
         task.add_done_callback(self._live_bg_tasks.discard)
@@ -6254,31 +6401,56 @@ class GideonWindows:
                     primary_err = str(exc)
                     logger.warning("[Live] web_search Gemini grounding failed (%s); falling back to Codex", primary_err)
 
-            # Primary path: delegate web search straight to Codex (built-in live web_search),
-            # avoiding Gemini google_search 429 storms (honoring shared Codex cooldown!).
-            if self._codex_in_cooldown():
-                primary_err = primary_err or "Codex quota cooldown active."
-                logger.info("[Live] web_search skipping Codex (quota cooldown active); trying direct web fallback")
+            if search_backend == "agy":
+                if self._agy_in_cooldown():
+                    primary_err = "Antigravity quota cooldown active."
+                    logger.info("[Live] web_search skipping Antigravity (quota cooldown active); trying direct web fallback")
+                else:
+                    try:
+                        agy_prompt = (
+                            "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
+                            f"(plain text, no markdown or bullet lists): {query}"
+                        )
+                        agy_answer = await self.agy.send_prompt(agy_prompt, speak=False)
+                        if agy_answer and agy_answer.strip():
+                            return {
+                                "ok": True,
+                                "query": query,
+                                "source": "antigravity_web_search",
+                                "answer": agy_answer.strip(),
+                            }
+                        primary_err = primary_err or "Antigravity web search returned empty answer"
+                    except Exception as exc:
+                        if isinstance(exc, AgyAcpError) and exc.is_quota:
+                            self._agy_quota_until = time.monotonic() + 180.0
+                        primary_err = str(exc)
+                        logger.warning("[Live] web_search Antigravity failed (%s); trying direct web fallback", primary_err)
             else:
-                try:
-                    codex_prompt = (
-                        "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
-                        f"(plain text, no markdown or bullet lists): {query}"
-                    )
-                    codex_answer = await self.codex.send_prompt(codex_prompt, speak=False)
-                    if codex_answer and codex_answer.strip():
-                        return {
-                            "ok": True,
-                            "query": query,
-                            "source": "codex_web_search",
-                            "answer": codex_answer.strip(),
-                        }
-                    primary_err = primary_err or "Codex web search returned empty answer"
-                except Exception as exc:
-                    if isinstance(exc, CodexTurnError) and exc.is_quota:
-                        self._codex_quota_until = time.monotonic() + 180.0
-                    primary_err = str(exc)
-                    logger.warning("[Live] web_search Codex failed (%s); trying direct web fallback", primary_err)
+                # Primary path: delegate web search straight to Codex (built-in live web_search),
+                # avoiding Gemini google_search 429 storms (honoring shared Codex cooldown!).
+                if self._codex_in_cooldown():
+                    primary_err = primary_err or "Codex quota cooldown active."
+                    logger.info("[Live] web_search skipping Codex (quota cooldown active); trying direct web fallback")
+                else:
+                    try:
+                        codex_prompt = (
+                            "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
+                            f"(plain text, no markdown or bullet lists): {query}"
+                        )
+                        codex_answer = await self.codex.send_prompt(codex_prompt, speak=False)
+                        if codex_answer and codex_answer.strip():
+                            return {
+                                "ok": True,
+                                "query": query,
+                                "source": "codex_web_search",
+                                "answer": codex_answer.strip(),
+                            }
+                        primary_err = primary_err or "Codex web search returned empty answer"
+                    except Exception as exc:
+                        if isinstance(exc, CodexTurnError) and exc.is_quota:
+                            self._codex_quota_until = time.monotonic() + 180.0
+                        primary_err = str(exc)
+                        logger.warning("[Live] web_search Codex failed (%s); trying direct web fallback", primary_err)
 
             def _direct_ddg_search(q: str) -> dict[str, Any]:
                 import html as _html
@@ -6409,19 +6581,28 @@ class GideonWindows:
 
             grab_res = await asyncio.to_thread(_grab_screen_and_window)
             latest_saved = str(grab_res.pop("_latest_path", "") or "")
-            screen_backend = os.environ.get("GIDEON_SCREEN_BACKEND", "codex").strip().lower()
-            if (
+            raw_screen_backend = os.environ.get("GIDEON_SCREEN_BACKEND", "").strip().lower()
+            if raw_screen_backend in {"antigravity", "acp"}:
+                raw_screen_backend = "agy"
+            screen_backend = raw_screen_backend or self._reasoning_engine_name()
+            wants_agy = screen_backend == "agy"
+            wants_codex = screen_backend == "codex"
+            screen_ready = bool(
                 grab_res.get("ok")
-                and screen_backend == "codex"
                 and latest_saved
                 and Path(latest_saved).is_file()
                 and not _is_headless_test_env()
-                and not self._codex_in_cooldown()
-            ):
+            )
+            blocked = True
+            if screen_ready:
+                blocked = (wants_agy and self._agy_in_cooldown()) or (
+                    wants_codex and self._codex_in_cooldown()
+                )
+            if screen_ready and not blocked and (wants_agy or wants_codex):
                 q_screen = str(payload.get("question") or user_utt or "Describe what is on screen.").strip()
                 win_info_d = grab_res.get("active_window") if isinstance(grab_res.get("active_window"), dict) else {}
                 win_title = str(win_info_d.get("title") or "").strip()
-                codex_screen_prompt = (
+                screen_prompt = (
                     f"The user asked about their screen: \"{q_screen}\"\n"
                     + (f"Active window: {win_title}\n" if win_title else "")
                     + "Inspect the attached screenshot. Actively run your tools if needed "
@@ -6430,20 +6611,37 @@ class GideonWindows:
                     "Answer concisely in 1-3 plain spoken sentences with concrete verified facts."
                 )
                 try:
-                    codex_ans = await self.codex.send_prompt(
-                        codex_screen_prompt,
-                        speak=False,
-                        timeout_s=75.0,
-                        image_paths=[latest_saved],
-                    )
-                    if codex_ans and codex_ans.strip():
-                        grab_res["source"] = "codex_screen"
-                        grab_res["answer"] = codex_ans.strip()
-                        grab_res["tools_used"] = list(getattr(self.codex, "last_tool_calls", ()) or ())
+                    if wants_agy:
+                        screen_ans = await self.agy.send_prompt(
+                            screen_prompt,
+                            speak=False,
+                            timeout_s=75.0,
+                            image_paths=[latest_saved],
+                        )
+                        if screen_ans and screen_ans.strip():
+                            grab_res["source"] = "antigravity_screen"
+                            grab_res["answer"] = screen_ans.strip()
+                            grab_res["tools_used"] = list(getattr(self.agy, "last_tool_calls", ()) or ())
+                    else:
+                        screen_ans = await self.codex.send_prompt(
+                            screen_prompt,
+                            speak=False,
+                            timeout_s=75.0,
+                            image_paths=[latest_saved],
+                        )
+                        if screen_ans and screen_ans.strip():
+                            grab_res["source"] = "codex_screen"
+                            grab_res["answer"] = screen_ans.strip()
+                            grab_res["tools_used"] = list(getattr(self.codex, "last_tool_calls", ()) or ())
                 except Exception as exc:
-                    if isinstance(exc, CodexTurnError) and exc.is_quota:
-                        self._codex_quota_until = time.monotonic() + 180.0
-                    logger.warning("[Live] capture_screen Codex analysis failed (%s); falling back to raw image", exc)
+                    if wants_agy:
+                        if isinstance(exc, AgyAcpError) and exc.is_quota:
+                            self._agy_quota_until = time.monotonic() + 180.0
+                        logger.warning("[Live] capture_screen Antigravity analysis failed (%s); falling back to raw image", exc)
+                    else:
+                        if isinstance(exc, CodexTurnError) and exc.is_quota:
+                            self._codex_quota_until = time.monotonic() + 180.0
+                        logger.warning("[Live] capture_screen Codex analysis failed (%s); falling back to raw image", exc)
             return grab_res
 
         if tool_name == "launch_app":
@@ -7179,6 +7377,9 @@ class GideonWindows:
                     question=gideon_esc or task,
                     reason="explicit_helium_escalation_intercept",
                 )
+            if self._reasoning_backend_is_agy():
+                logger.info("[Live] ask_codex rerouted to Antigravity ACP backend")
+                return self._queue_live_antigravity_task(task)
             current_state = self.get_codex_state()
             if current_state == "rate_limited":
                 return {
@@ -7369,59 +7570,7 @@ class GideonWindows:
             task = str(payload.get("prompt") or payload.get("task") or "").strip()
             if not task:
                 return {"status": "error", "error": "Missing Antigravity task prompt"}
-            agy_state = "running" if self.agy.is_running else "cold_starting"
-
-            async def _run_agy_bg() -> None:
-                agy_reply_snippet = ""
-                try:
-                    reply = await self.agy.send_prompt(task, speak=False)
-                    agy_reply_snippet = " ".join(str(reply or "").split())[:160]
-                    event_text = (
-                        f"[SYSTEM: Antigravity finished task '{task}'. Result: {reply} "
-                        "Relay the concrete technical details, mechanisms, numbers, and explanation "
-                        "above faithfully in clear spoken English without over-compressing or "
-                        "stripping out the substance.]"
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    event_text = f"[SYSTEM: Antigravity failed on task '{task}': {type(exc).__name__}: {exc}]"
-
-                if self.voice_mode == "live" and self.live.is_connected:
-                    try:
-                        relay = (await self.live.inject_system_event(event_text)) or {}
-                        if relay.get("outcome") == "deferred":
-                            logger.info("[Live->Codex] Relay deferred while user recording; retrying after 3s")
-                            await asyncio.sleep(3.0)
-                            if not (self.voice_mode == "live" and self.live.is_connected):
-                                logger.info("[Live->Codex] Background task completed while not in active Live session: %s", event_text)
-                                return
-                            relay = (await self.live.inject_system_event(event_text)) or {}
-                            if relay.get("outcome") == "deferred":
-                                logger.info("[Live->Codex] Relay deferred while user recording")
-                                return
-                        live_reply = str(relay.get("reply") or "")
-                        live_reply_snippet = " ".join(live_reply.split())[:160]
-                        logger.info(
-                            "[Live->Agy] Relay finished outcome=%s first_audio=%s reply_chars=%d agy_snippet=%r live_snippet=%r",
-                            relay.get("outcome"),
-                            relay.get("first_audio_s"),
-                            len(live_reply),
-                            agy_reply_snippet,
-                            live_reply_snippet,
-                        )
-                    except Exception as exc:
-                        logger.warning("[Live] Agy relay inject_system_event failed: %s", exc)
-                else:
-                    logger.info("[Live->Agy] Background task completed while not in active Live session: %s", event_text)
-
-            bg_task = asyncio.create_task(_run_agy_bg(), name="live_ask_antigravity")
-            self._track_live_bg_task(bg_task)
-            return {
-                "status": "queued",
-                "agy_state": agy_state,
-                "_scheduling": "WHEN_IDLE",
-            }
+            return self._queue_live_antigravity_task(task)
 
         if tool_name == "switch_voice_or_mode":
             target_mode = payload.get("mode")
@@ -7852,12 +8001,38 @@ class GideonWindows:
 
     def _conversation_backend(self) -> str:
         val = os.environ.get("GIDEON_CONVERSATION_BACKEND", "codex").strip().lower()
+        if val in {"agy", "antigravity", "acp"}:
+            return "agy"
         if val == "helium":
             return "hydrogen"
         return val if val in {"codex", "hydrogen"} else "codex"
 
+    def _reasoning_engine_name(self) -> str:
+        return "agy" if self._conversation_backend() == "agy" else "codex"
+
+    def _reasoning_backend_is_agy(self) -> bool:
+        return self._reasoning_engine_name() == "agy"
+
     def _use_hydrogen_conversation(self) -> bool:
         return self._conversation_backend() == "hydrogen" and self._hydrogen_has_keys()
+
+    def _agy_in_cooldown(self) -> bool:
+        return time.monotonic() < float(getattr(self, "_agy_quota_until", 0.0) or 0.0)
+
+    @property
+    def agy_idle_remaining_s(self) -> Optional[float]:
+        agy = getattr(self, "agy", None)
+        if (
+            agy is None
+            or not bool(getattr(agy, "is_running", False))
+            or bool(getattr(agy, "is_turn_active", False))
+        ):
+            return None
+        ttl = float(getattr(self, "agy_idle_ttl_s", 0.0) or 0.0)
+        last_used = float(getattr(agy, "last_used_ts", 0.0) or 0.0)
+        if ttl <= 0.0 or last_used <= 0.0:
+            return None
+        return max(0.0, ttl - (time.monotonic() - last_used))
 
     def _turns_log_path(self) -> Path:
         return LOG_DIR / "turns.jsonl"
@@ -8113,7 +8288,7 @@ class GideonWindows:
         self,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> Callable[[str, bytes, threading.Event], dict[str, Any]]:
-        """Bridge CircleAskController's sync vision callback to Codex (default, with live HUD tools) or Gemini."""
+        """Bridge CircleAskController's sync vision callback to Antigravity ACP, Codex, or Gemini."""
         def _vision_fn(prompt: str, png_bytes: bytes, cancel_event: threading.Event) -> dict[str, Any]:
             target_loop = (
                 loop
@@ -8124,18 +8299,26 @@ class GideonWindows:
                 raise RuntimeError("No running asyncio loop available for Circle-and-Ask vision request.")
 
             backend_choice = str(getattr(self, "_circle_vision_model", "codex") or "codex").strip().lower()
-            use_codex = backend_choice in {"codex", "auto"}
+            if backend_choice == "auto":
+                backend_choice = self._reasoning_engine_name()
+            use_agy = backend_choice in {"agy", "antigravity", "acp"}
+            use_codex = backend_choice == "codex"
+            selected_provider = "Antigravity" if use_agy else ("Codex" if use_codex else "Gemini")
 
             async def _ask_with_meta() -> dict[str, Any]:
                 if self._circle_vision_lock is None:
                     self._circle_vision_lock = asyncio.Lock()
                 async with self._circle_vision_lock:
-                    if use_codex and not self._codex_in_cooldown():
-                        tmp_png = Path(tempfile.gettempdir()) / f"gideon_circle_codex_{uuid.uuid4().hex[:10]}.png"
+                    if (use_agy and not self._agy_in_cooldown()) or (
+                        use_codex and not self._codex_in_cooldown()
+                    ):
+                        engine_obj = self.agy if use_agy else self.codex
+                        engine_tag = "agy" if use_agy else "codex"
+                        tmp_png = Path(tempfile.gettempdir()) / f"gideon_circle_{engine_tag}_{uuid.uuid4().hex[:10]}.png"
                         try:
                             await asyncio.to_thread(tmp_png.write_bytes, png_bytes)
                             win_hint = await asyncio.to_thread(_build_active_window_hint)
-                            codex_prompt = (
+                            circle_prompt = (
                                 "You are handling a Circle-and-Ask screen inspection request on Windows.\n"
                                 + (f"{win_hint}\n" if win_hint else "")
                                 + "The user circled a region of their screen (attached as an image).\n"
@@ -8151,8 +8334,8 @@ class GideonWindows:
                                 + "(no markdown code fences, no extra prose outside the JSON). Put natural spoken prose inside the `speech_summary` field."
                             )
                             send_task = asyncio.create_task(
-                                self.codex.send_prompt(
-                                    codex_prompt,
+                                engine_obj.send_prompt(
+                                    circle_prompt,
                                     speak=False,
                                     timeout_s=90.0,
                                     image_paths=[str(tmp_png)],
@@ -8161,28 +8344,41 @@ class GideonWindows:
                             while not send_task.done():
                                 if cancel_event.is_set():
                                     try:
-                                        await self.codex.cancel_active_turn()
+                                        await engine_obj.cancel_active_turn()
                                     except Exception:
-                                        pass
+                                        try:
+                                            await engine_obj.interrupt()
+                                        except Exception:
+                                            pass
                                     send_task.cancel()
                                     try:
                                         await send_task
                                     except (asyncio.CancelledError, Exception):
                                         pass
-                                    return {"text": "", "model": self.codex.model, "provider": "Codex", "tools": []}
+                                    return {
+                                        "text": "",
+                                        "model": str(getattr(engine_obj, "model", "") or ""),
+                                        "provider": selected_provider,
+                                        "tools": [],
+                                    }
                                 await asyncio.sleep(0.05)
                             reply_raw = await send_task
-                            tools_used = list(getattr(self.codex, "last_tool_calls", ()) or ())
+                            tools_used = list(getattr(engine_obj, "last_tool_calls", ()) or ())
                             return {
                                 "text": str(reply_raw or ""),
-                                "model": str(getattr(self.codex, "model", "") or "codex"),
-                                "provider": "Codex",
+                                "model": str(getattr(engine_obj, "model", "") or ("agy" if use_agy else "codex")),
+                                "provider": selected_provider,
                                 "tools": tools_used,
                             }
-                        except CodexTurnError as exc:
-                            if exc.is_quota:
-                                self._codex_quota_until = time.monotonic() + 180.0
-                            logger.warning("[CircleAsk] Codex failed (%s); falling back to Gemini", exc)
+                        except Exception as exc:
+                            if use_agy:
+                                if isinstance(exc, AgyAcpError) and exc.is_quota:
+                                    self._agy_quota_until = time.monotonic() + 180.0
+                                logger.warning("[CircleAsk] Antigravity failed (%s); falling back to Gemini", exc)
+                            else:
+                                if isinstance(exc, CodexTurnError) and exc.is_quota:
+                                    self._codex_quota_until = time.monotonic() + 180.0
+                                logger.warning("[CircleAsk] Codex failed (%s); falling back to Gemini", exc)
                         finally:
                             try:
                                 tmp_png.unlink(missing_ok=True)
@@ -8207,7 +8403,7 @@ class GideonWindows:
                     break
                 try:
                     res = fut.result(timeout=0.05)
-                    return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": "Codex"}
+                    return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": selected_provider}
                 except concurrent.futures.TimeoutError:
                     continue
             if cancel_event.is_set():
@@ -8217,9 +8413,9 @@ class GideonWindows:
                     fut.result(timeout=0.5)
                 except (concurrent.futures.CancelledError, concurrent.futures.TimeoutError, Exception):
                     pass
-                return {"text": "", "model": "", "provider": "Codex" if use_codex else "Gemini"}
+                return {"text": "", "model": "", "provider": selected_provider}
             res = fut.result()
-            return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": "Codex" if use_codex else "Gemini"}
+            return res if isinstance(res, dict) else {"text": str(res or ""), "model": "", "provider": selected_provider}
 
         return _vision_fn
 
@@ -8439,7 +8635,7 @@ class GideonWindows:
         self._gideon_warm_until = 0.0
         self._last_turn_completed_ts = 0.0
         self._last_turn_was_agy = False
-        self._last_engine = "codex"
+        self._last_engine = self._reasoning_engine_name()
         self._last_codex_was_agentic = False
         await self.tts.interrupt()
         if play_clip and self.speak_enabled:
@@ -8471,7 +8667,7 @@ class GideonWindows:
         # Re-arm a fresh lazy player so subsequent Live turns after dismiss still play audio.
         if getattr(getattr(self.live, "_audio_player", None), "_closed", False):
             self.live._audio_player = LiveAudioPlayer(speak_enabled=self.speak_enabled)
-        self.bus.active_engine = "codex"
+        self.bus.active_engine = self._reasoning_engine_name()
         self.bus.set_state("idle", model="")
         return {"handled_by": "tier0", "intent": "dismiss", "reply": "Shutting engines down."}
 
@@ -8636,6 +8832,181 @@ class GideonWindows:
         self._last_codex_dispatch["reply"] = reply
         return reply
 
+    async def _dispatch_to_agy(
+        self,
+        prompt: str,
+        *,
+        allow_hot_mic: bool = True,
+        image_paths: Optional[list[str]] = None,
+        effort: Optional[str] = None,
+        agentic: bool = True,
+        speak: Optional[bool] = None,
+        allow_hydrogen_fallback: bool = False,
+        use_search: bool = False,
+        hydrogen_prompt: Optional[str] = None,
+        play_ack: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> str:
+        should_speak = self.speak_enabled if speak is None else bool(speak)
+        turn_gen = self._barge_in_gen
+        agy_model = str(getattr(self.agy, "model", "") or "")
+        self._last_turn_was_agy = True
+        self._last_engine = "agy"
+        self._last_codex_was_agentic = False
+        self.bus.active_engine = "agy"
+        self.bus.active_model = agy_model
+        self._last_agy_dispatch = {
+            "requested_backend": "agy",
+            "actual_backend": "agy",
+            "model": agy_model,
+            "fallback_reason": None,
+            "thinking_level": str(getattr(self.agy, "effort", "") or ""),
+            "outcome": "ok",
+            "execution_status": None,
+            "reply": "",
+        }
+        if play_ack and should_speak:
+            self.tts.play_ack("ask_agy", async_play=True)
+        reply = ""
+        agy_err: Optional[Exception] = None
+        skipped_for_quota = False
+        if self._agy_in_cooldown():
+            skipped_for_quota = True
+            self.bus.active_model = ""
+            agy_err = AgyAcpError("Antigravity quota cooldown active.", is_quota=True)
+            logger.info("[Agy] Quota cooldown active; skipping Antigravity call.")
+        else:
+            try:
+                send_kwargs: dict[str, Any] = {"speak": should_speak}
+                if timeout_s is not None:
+                    send_kwargs["timeout_s"] = timeout_s
+                if isinstance(self.agy, WinAgyAcpEngine):
+                    if image_paths is not None:
+                        send_kwargs["image_paths"] = image_paths
+                    if effort is not None:
+                        send_kwargs["effort"] = effort
+                reply = await self.agy.send_prompt(prompt, **send_kwargs)
+            except (AgyAcpError, TimeoutError) as exc:
+                agy_err = exc
+            except Exception as exc:
+                agy_err = AgyAcpError(f"{type(exc).__name__}: {exc}")
+        if turn_gen != self._barge_in_gen or bool(getattr(self.agy, "last_turn_cancelled", False)):
+            return reply
+        reply_clean = (reply or "").strip()
+        if agy_err is None and not reply_clean:
+            agy_err = AgyAcpError("Antigravity returned an empty response.")
+        if agy_err is not None:
+            is_quota = isinstance(agy_err, AgyAcpError) and bool(getattr(agy_err, "is_quota", False))
+            if is_quota and not skipped_for_quota:
+                self._agy_quota_until = time.monotonic() + 180.0
+            fb_reason = _truncate_text(str(agy_err) or type(agy_err).__name__, 160)
+            logger.warning(
+                "[Agy] Turn failed (quota=%s, hydrogen_fallback=%s, has_keys=%s): %s",
+                is_quota,
+                allow_hydrogen_fallback,
+                self._hydrogen_has_keys(),
+                fb_reason,
+            )
+            if allow_hydrogen_fallback and self._hydrogen_has_keys():
+                try:
+                    actual_backend, h_reply = await self._dispatch_to_hydrogen(
+                        hydrogen_prompt or prompt,
+                        allow_hot_mic=allow_hot_mic,
+                        image_paths=image_paths,
+                        use_search=use_search,
+                        speak=should_speak,
+                        allow_codex_fallback=False,
+                    )
+                    hd = self._last_hydrogen_dispatch
+                    h_outcome = "partial" if hd.get("partial") else "fallback_ok"
+                    h_model = str(hd.get("model") or getattr(self.hydrogen, "model", "") or "")
+                    self._last_agy_dispatch = {
+                        "requested_backend": "agy",
+                        "actual_backend": actual_backend,
+                        "model": h_model,
+                        "fallback_reason": fb_reason,
+                        "thinking_level": hd.get("thinking_level"),
+                        "use_search": hd.get("use_search"),
+                        "attempts": hd.get("attempts"),
+                        "first_token_s": hd.get("first_token_s"),
+                        "outcome": h_outcome,
+                        "execution_status": None,
+                        "reply": h_reply,
+                    }
+                    logger.info(
+                        "[Backend] requested=agy actual=%s model=%s fallback_reason=%s outcome=%s",
+                        actual_backend,
+                        h_model or "none",
+                        fb_reason,
+                        h_outcome,
+                    )
+                    return h_reply
+                except HydrogenUnavailableError as h_exc:
+                    fb_reason = _truncate_text(f"{fb_reason}; hydrogen={h_exc}", 200)
+                    logger.warning("[Agy] Hydrogen fallback also unavailable: %s", h_exc)
+                except Exception as h_exc:
+                    fb_reason = _truncate_text(f"{fb_reason}; hydrogen={type(h_exc).__name__}: {h_exc}", 200)
+                    logger.warning("[Agy] Hydrogen fallback raised %s: %s", type(h_exc).__name__, h_exc)
+            if is_quota:
+                spoken_err = "Antigravity hit its usage limit right now."
+            elif isinstance(agy_err, TimeoutError):
+                spoken_err = "That took too long and timed out."
+            else:
+                spoken_err = "Antigravity couldn't answer that right now."
+            err_model = "" if skipped_for_quota else agy_model
+            self._last_engine = "agy"
+            self.bus.active_engine = "agy"
+            self.bus.active_model = err_model
+            if allow_hot_mic:
+                self._arm_hot_mic()
+            else:
+                self._disarm_hot_mic()
+            self._say(spoken_err)
+            self._finish_turn_bus(engine="agy", model=err_model, reply=spoken_err, barge_in_gen=turn_gen)
+            self._last_agy_dispatch = {
+                "requested_backend": "agy",
+                "actual_backend": "agy",
+                "model": err_model,
+                "fallback_reason": fb_reason,
+                "thinking_level": str(getattr(self.agy, "effort", "") or ""),
+                "outcome": "error",
+                "execution_status": _truncate_text(fb_reason, 200),
+                "reply": spoken_err,
+                "is_quota": bool(is_quota),
+            }
+            return spoken_err
+        if allow_hot_mic:
+            self._arm_hot_mic()
+        else:
+            self._disarm_hot_mic()
+        self._agy_quota_until = 0.0
+        meta = getattr(self.agy, "last_call_meta", None)
+        if isinstance(meta, dict):
+            if meta.get("first_token_s") is not None:
+                self._last_agy_dispatch["first_token_s"] = meta.get("first_token_s")
+            if meta.get("thinking_level"):
+                self._last_agy_dispatch["thinking_level"] = meta.get("thinking_level")
+        self._finish_turn_bus(engine="agy", model=agy_model, reply=reply, barge_in_gen=turn_gen)
+        self._last_agy_dispatch["model"] = agy_model
+        self._last_agy_dispatch["reply"] = reply
+        return reply
+
+    async def _dispatch_to_reasoning(self, prompt: str, **kwargs: Any) -> str:
+        if not self._reasoning_backend_is_agy():
+            return await self._dispatch_to_codex(prompt, **kwargs)
+        use_search = bool(kwargs.pop("use_search", False))
+        kwargs.pop("agentic", None)
+        hydrogen_prompt = kwargs.pop("hydrogen_prompt", None)
+        text = prompt
+        if use_search and "web search" not in text.lower():
+            text = "Use live web search / your browser tools to verify current facts where needed.\n" + text
+        return await self._dispatch_to_agy(
+            text,
+            hydrogen_prompt=hydrogen_prompt,
+            use_search=use_search,
+            **kwargs,
+        )
+
     async def _dispatch_to_hydrogen(
         self,
         prompt: str,
@@ -8723,15 +9094,19 @@ class GideonWindows:
                 h_meta = {}
             resolved_thinking = h_meta.get("thinking_level") or thinking_level or self._configured_hydrogen_thinking_level()
             fb_reason = _truncate_text(h_meta.get("error") or str(exc), 160)
+            fallback_engine = self._reasoning_engine_name()
+            fallback_label = "Antigravity ACP" if fallback_engine == "agy" else "Codex"
+            fallback_engine_obj = self.agy if fallback_engine == "agy" else self.codex
             logger.warning(
-                "Hydrogen API unavailable (%s); falling back to Codex (non-agentic, effort=%s).",
+                "Hydrogen API unavailable (%s); falling back to %s (non-agentic, effort=%s).",
                 exc,
+                fallback_label,
                 codex_fallback_effort,
             )
             self._last_hydrogen_dispatch = {
                 "requested_backend": "hydrogen",
-                "actual_backend": "codex",
-                "model": str(getattr(self.codex, "model", "") or ""),
+                "actual_backend": fallback_engine,
+                "model": str(getattr(fallback_engine_obj, "model", "") or ""),
                 "fallback_reason": fb_reason,
                 "thinking_level": resolved_thinking,
                 "use_search": bool(use_search),
@@ -8739,7 +9114,7 @@ class GideonWindows:
                 "attempts": h_meta.get("attempts"),
                 "first_token_s": h_meta.get("first_token_s"),
             }
-            reply = await self._dispatch_to_codex(
+            reply = await self._dispatch_to_reasoning(
                 codex_fallback_prompt or prompt,
                 allow_hot_mic=allow_hot_mic,
                 image_paths=image_paths,
@@ -8748,38 +9123,24 @@ class GideonWindows:
                 speak=should_speak,
                 allow_hydrogen_fallback=False,
             )
-            cd = self._last_codex_dispatch
+            cd = self._last_agy_dispatch if fallback_engine == "agy" else self._last_codex_dispatch
             if cd.get("model") is not None:
                 self._last_hydrogen_dispatch["model"] = cd.get("model")
+            if cd.get("actual_backend"):
+                self._last_hydrogen_dispatch["actual_backend"] = cd.get("actual_backend")
             if cd.get("outcome") == "error":
                 self._last_hydrogen_dispatch["outcome"] = "error"
                 self._last_hydrogen_dispatch["execution_status"] = cd.get("execution_status")
             elapsed = time.monotonic() - t0
             logger.info(
-                "[Backend] requested=hydrogen actual=codex model=%s fallback_reason=%s effort=%s elapsed=%.2fs",
+                "[Backend] requested=hydrogen actual=%s model=%s fallback_reason=%s effort=%s elapsed=%.2fs",
+                self._last_hydrogen_dispatch.get("actual_backend") or fallback_engine,
                 self._last_hydrogen_dispatch.get("model") or "none",
                 fb_reason,
                 codex_fallback_effort,
                 elapsed,
             )
-            return "codex", reply
-
-    async def _dispatch_to_agy(self, prompt: str, *, play_ack: bool = True, speak: Optional[bool] = None) -> str:
-        should_speak = self.speak_enabled if speak is None else bool(speak)
-        turn_gen = self._barge_in_gen
-        self._last_turn_was_agy = True
-        self._last_engine = "agy"
-        self._last_codex_was_agentic = False
-        self.bus.active_engine = "agy"
-        self.bus.active_model = ""
-        if play_ack and should_speak:
-            self.tts.play_ack("ask_agy", async_play=True)
-        reply = await self.agy.send_prompt(prompt, speak=should_speak)
-        if turn_gen != self._barge_in_gen:
-            return reply
-        self._arm_hot_mic()
-        self._finish_turn_bus(engine="agy", model="", reply=reply, barge_in_gen=turn_gen)
-        return reply
+            return str(self._last_hydrogen_dispatch.get("actual_backend") or fallback_engine), reply
 
     async def _try_fast_local_music(self, raw: str) -> Optional[dict[str, Any]]:
         """Attempt direct offline local music playback before waking Codex."""
@@ -8865,6 +9226,7 @@ class GideonWindows:
         turn_gen = self._barge_in_gen
         res: dict[str, Any] = {}
         self._last_codex_dispatch = {}
+        self._last_agy_dispatch = {}
         self._last_hydrogen_dispatch = {}
         t_turn = time.monotonic()
         ctx: dict[str, Any] = {
@@ -8947,6 +9309,45 @@ class GideonWindows:
                 target_res["outcome"] = "error"
                 target_res["error"] = cd.get("reply") or cd.get("execution_status")
             return target_res
+
+        def _apply_agy_ctx(target_res: dict[str, Any]) -> dict[str, Any]:
+            ad = self._last_agy_dispatch
+            if not ad:
+                return target_res
+            ctx["requested_backend"] = ad.get("requested_backend", "agy")
+            ctx["actual_backend"] = ad.get("actual_backend", "agy")
+            if ad.get("model") is not None:
+                ctx["model"] = ad.get("model")
+            if ad.get("fallback_reason"):
+                ctx["fallback_reason"] = ad.get("fallback_reason")
+            if ad.get("thinking_level") is not None:
+                ctx["thinking_level"] = ad.get("thinking_level")
+            if ad.get("use_search") is not None:
+                ctx["use_search"] = ad.get("use_search")
+            if ad.get("attempts") is not None:
+                ctx["attempts"] = ad.get("attempts")
+            if ad.get("first_token_s") is not None:
+                ctx["first_token_s"] = ad.get("first_token_s")
+            ad_outcome = ad.get("outcome")
+            if ad_outcome and ad_outcome != "ok":
+                ctx["outcome"] = ad_outcome
+            if ad.get("execution_status"):
+                ctx["execution_status"] = ad.get("execution_status")
+            if ad.get("actual_backend"):
+                target_res["engine"] = ad["actual_backend"]
+            if ad.get("model"):
+                target_res["model"] = ad["model"]
+            if ad.get("fallback_reason"):
+                target_res["fallback_reason"] = ad["fallback_reason"]
+            if ad_outcome == "error":
+                target_res["outcome"] = "error"
+                target_res["error"] = ad.get("reply") or ad.get("execution_status")
+            return target_res
+
+        def _apply_reasoning_ctx(target_res: dict[str, Any]) -> dict[str, Any]:
+            if self._last_agy_dispatch:
+                return _apply_agy_ctx(target_res)
+            return _apply_codex_ctx(target_res)
 
         try:
             print(f"\nYou: {raw}", flush=True)
@@ -9282,16 +9683,17 @@ class GideonWindows:
                         f"- recent_activity:\n{activity_lines or '(none)'}\n\n"
                         "Answer in 1 to 2 natural spoken sentences describing concretely what Antigravity is working on or just did (mention the specific task, tools, or files from the snapshot — no generic filler)."
                     )
-                    ctx["requested_backend"] = "codex"
-                    ctx["actual_backend"] = "codex"
-                    reply = await self._dispatch_to_codex(
+                    reasoning_engine = self._reasoning_engine_name()
+                    ctx["requested_backend"] = reasoning_engine
+                    ctx["actual_backend"] = reasoning_engine
+                    reply = await self._dispatch_to_reasoning(
                         prompt,
                         speak=effective_speak,
                         allow_hydrogen_fallback=True,
                     )
                     ctx["execution_status"] = f"agy_status={st.get('state', 'unknown')}"
-                    res = _apply_codex_ctx(
-                        {"handled_by": "decision1", "intent": intent, "engine": "codex", "status": st, "reply": reply}
+                    res = _apply_reasoning_ctx(
+                        {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "status": st, "reply": reply}
                     )
                     return res
                 ctx["requested_backend"] = "win_tools"
@@ -9307,8 +9709,15 @@ class GideonWindows:
             if intent == "ask_agy":
                 ctx["requested_backend"] = "agy"
                 ctx["actual_backend"] = "agy"
-                reply = await self._dispatch_to_agy(raw, play_ack=effective_speak, speak=effective_speak)
-                res = {"handled_by": "decision1", "intent": intent, "engine": "agy", "reply": reply}
+                reply = await self._dispatch_to_agy(
+                    raw,
+                    play_ack=effective_speak,
+                    speak=effective_speak,
+                    allow_hot_mic=True,
+                )
+                res = _apply_agy_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": "agy", "reply": reply}
+                )
                 return res
 
             # Fast phone / NectarLink lanes (explicit triggers; notification text stays strictly untrusted)
@@ -9445,20 +9854,21 @@ class GideonWindows:
                     return res
 
             if intent == "desktop_task":
-                ctx["requested_backend"] = "codex"
-                ctx["actual_backend"] = "codex"
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["requested_backend"] = reasoning_engine
+                ctx["actual_backend"] = reasoning_engine
                 aug_prompt = await asyncio.to_thread(
                     _augment_context_prompt, raw, include_window=True, include_clipboard=True
                 )
-                reply = await self._dispatch_to_codex(
+                reply = await self._dispatch_to_reasoning(
                     aug_prompt,
                     allow_hot_mic=True,
                     agentic=True,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
                 )
                 return res
 
@@ -9493,20 +9903,21 @@ class GideonWindows:
                             self._finish_turn_bus(engine="reflex", reply=reply, barge_in_gen=turn_gen)
                             return {"handled_by": "decision1", "intent": "window_control", "result": chk, "reply": reply}
                     ctx["intent"] = "desktop_task"
-                    ctx["requested_backend"] = "codex"
-                    ctx["actual_backend"] = "codex"
+                    reasoning_engine = self._reasoning_engine_name()
+                    ctx["requested_backend"] = reasoning_engine
+                    ctx["actual_backend"] = reasoning_engine
                     aug_prompt = await asyncio.to_thread(
                         _augment_context_prompt, raw, include_window=True, include_clipboard=False
                     )
-                    reply = await self._dispatch_to_codex(
+                    reply = await self._dispatch_to_reasoning(
                         aug_prompt,
                         allow_hot_mic=True,
                         agentic=True,
                         speak=effective_speak,
                         allow_hydrogen_fallback=False,
                     )
-                    res = _apply_codex_ctx(
-                        {"handled_by": "decision1", "intent": "desktop_task", "engine": "codex", "reply": reply}
+                    res = _apply_reasoning_ctx(
+                        {"handled_by": "decision1", "intent": "desktop_task", "engine": reasoning_engine, "reply": reply}
                     )
                     return res
                 if not is_explicit_screen_intent(raw):
@@ -9555,7 +9966,11 @@ class GideonWindows:
                     self._finish_turn_bus(engine="reflex", reply=err_reply, barge_in_gen=turn_gen)
                     res = {"handled_by": "decision1", "intent": intent, "error": shot.get("error")}
                     return res
-                if self._last_turn_was_agy and self.agy.is_running:
+                if (
+                    not self._reasoning_backend_is_agy()
+                    and self._last_turn_was_agy
+                    and self.agy.is_running
+                ):
                     ctx["requested_backend"] = "agy"
                     ctx["actual_backend"] = "agy"
                     augmented = (
@@ -9574,17 +9989,24 @@ class GideonWindows:
                     + "Inspect the attached image and use your tools freely if needed (WhatsApp history/check-sent, "
                     + "local files/PDFs, or live web search). Answer concisely in spoken prose."
                 )
-                ctx["requested_backend"] = "codex"
-                ctx["actual_backend"] = "codex"
-                reply = await self._dispatch_to_codex(
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["requested_backend"] = reasoning_engine
+                ctx["actual_backend"] = reasoning_engine
+                reply = await self._dispatch_to_reasoning(
                     codex_prompt,
                     image_paths=[shot["path"]],
                     agentic=True,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "screenshot": shot["path"], "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {
+                        "handled_by": "decision1",
+                        "intent": intent,
+                        "engine": reasoning_engine,
+                        "screenshot": shot["path"],
+                        "reply": reply,
+                    }
                 )
                 return res
 
@@ -9606,17 +10028,18 @@ class GideonWindows:
                     res = {"handled_by": "decision1", "intent": intent, "result": res_l}
                     return res
                 # If simple lookup missed, let Codex try resolving & opening
-                ctx["actual_backend"] = "codex"
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["actual_backend"] = reasoning_engine
                 ctx["fallback_reason"] = "direct app lookup missed"
                 ctx["outcome"] = "fallback_ok"
-                reply = await self._dispatch_to_codex(
+                reply = await self._dispatch_to_reasoning(
                     f"Open or launch this Windows app/item: {raw}",
                     allow_hot_mic=False,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
                 )
                 return res
 
@@ -9690,16 +10113,17 @@ class GideonWindows:
                         "Play a local match with play --path (or play --mood / --genre / --artist), otherwise stream it with online. "
                         "Only say something is playing after the command returns ok true, and name the exact artist and title from its output."
                     )
-                ctx["requested_backend"] = "codex"
-                ctx["actual_backend"] = "codex"
-                reply = await self._dispatch_to_codex(
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["requested_backend"] = reasoning_engine
+                ctx["actual_backend"] = reasoning_engine
+                reply = await self._dispatch_to_reasoning(
                     hint,
                     allow_hot_mic=allow_music_hot_mic,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
                 )
                 return res
 
@@ -9721,16 +10145,17 @@ class GideonWindows:
                     res = {"handled_by": "decision1", "intent": intent, "result": res_a, "reply": reply_msg}
                     return res
                 # Let Codex invoke win_tools.py audio cleanly for arbitrary phrasing like "turn it down a notch"
-                ctx["requested_backend"] = "codex"
-                ctx["actual_backend"] = "codex"
-                reply = await self._dispatch_to_codex(
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["requested_backend"] = reasoning_engine
+                ctx["actual_backend"] = reasoning_engine
+                reply = await self._dispatch_to_reasoning(
                     f"Execute this Windows volume/audio control request using win_tools.py audio and confirm briefly: {raw}",
                     allow_hot_mic=False,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
                 )
                 return res
 
@@ -9747,6 +10172,25 @@ class GideonWindows:
                     )
                     res = _apply_hydrogen_ctx(
                         {"handled_by": "decision1", "intent": intent, "engine": actual_engine, "reply": reply}
+                    )
+                    return res
+                if search_backend == "agy":
+                    web_prompt = (
+                        "Use live web search to answer concisely in 1-2 spoken sentences with current facts "
+                        f"(plain text, no markdown or bullet lists): {raw}"
+                    )
+                    ctx["requested_backend"] = "agy"
+                    ctx["actual_backend"] = "agy"
+                    reply = await self._dispatch_to_agy(
+                        web_prompt,
+                        allow_hot_mic=True,
+                        speak=effective_speak,
+                        allow_hydrogen_fallback=False,
+                        use_search=True,
+                        play_ack=False,
+                    )
+                    res = _apply_agy_ctx(
+                        {"handled_by": "decision1", "intent": intent, "engine": "agy", "reply": reply}
                     )
                     return res
                 ctx["requested_backend"] = "codex"
@@ -9769,25 +10213,33 @@ class GideonWindows:
                 ctx["handled_by"] = "hot_mic_agy"
                 ctx["requested_backend"] = "agy"
                 ctx["actual_backend"] = "agy"
-                reply = await self._dispatch_to_agy(raw, play_ack=False, speak=effective_speak)
-                res = {"handled_by": "hot_mic_agy", "intent": intent, "engine": "agy", "reply": reply}
+                reply = await self._dispatch_to_agy(
+                    raw,
+                    play_ack=False,
+                    speak=effective_speak,
+                    allow_hot_mic=True,
+                )
+                res = _apply_agy_ctx(
+                    {"handled_by": "hot_mic_agy", "intent": intent, "engine": "agy", "reply": reply}
+                )
                 return res
 
             if _looks_like_local_agent_task(raw):
-                ctx["requested_backend"] = "codex"
-                ctx["actual_backend"] = "codex"
+                reasoning_engine = self._reasoning_engine_name()
+                ctx["requested_backend"] = reasoning_engine
+                ctx["actual_backend"] = reasoning_engine
                 aug_prompt = await asyncio.to_thread(
                     _augment_context_prompt, raw, include_window=True, include_clipboard=True
                 )
-                reply = await self._dispatch_to_codex(
+                reply = await self._dispatch_to_reasoning(
                     aug_prompt,
                     allow_hot_mic=True,
                     agentic=True,
                     speak=effective_speak,
                     allow_hydrogen_fallback=False,
                 )
-                res = _apply_codex_ctx(
-                    {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+                res = _apply_reasoning_ctx(
+                    {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
                 )
                 return res
 
@@ -9830,17 +10282,18 @@ class GideonWindows:
                     {"handled_by": "decision1", "intent": intent, "engine": actual_engine, "reply": reply}
                 )
                 return res
-            ctx["requested_backend"] = "codex"
-            ctx["actual_backend"] = "codex"
-            reply = await self._dispatch_to_codex(
+            reasoning_engine = self._reasoning_engine_name()
+            ctx["requested_backend"] = reasoning_engine
+            ctx["actual_backend"] = reasoning_engine
+            reply = await self._dispatch_to_reasoning(
                 aug_prompt,
                 allow_hot_mic=True,
                 agentic=False,
                 speak=effective_speak,
                 allow_hydrogen_fallback=True,
             )
-            res = _apply_codex_ctx(
-                {"handled_by": "decision1", "intent": intent, "engine": "codex", "reply": reply}
+            res = _apply_reasoning_ctx(
+                {"handled_by": "decision1", "intent": intent, "engine": reasoning_engine, "reply": reply}
             )
             return res
         except Exception as exc:
@@ -9897,6 +10350,8 @@ class GideonWindows:
                     )
                     if conv_engine == "codex":
                         self._codex_ctx_rev = max(self._codex_ctx_rev, conv_rev)
+                    elif conv_engine == "agy":
+                        self._agy_ctx_rev = max(self._agy_ctx_rev, conv_rev)
                     elif conv_engine == "hydrogen":
                         self._hydrogen_ctx_rev = max(self._hydrogen_ctx_rev, conv_rev)
                 except Exception as conv_exc:
@@ -9927,8 +10382,12 @@ class GideonWindows:
 
     async def idle_reaper_tick(self) -> None:
         now = time.monotonic()
-        if self.agy.is_running and (now - self.agy.last_used_ts) > self.agy_idle_ttl_s:
-            logger.info("Idle TTL expired for agy; terminating back to 0 MB RAM.")
+        if (
+            self.agy.is_running
+            and not bool(getattr(self.agy, "is_turn_active", False))
+            and (now - self.agy.last_used_ts) > self.agy_idle_ttl_s
+        ):
+            logger.info("Idle TTL expired for Antigravity ACP; terminating back to 0 MB RAM.")
             self._last_turn_was_agy = False
             await self.agy.shutdown()
         if (
@@ -10035,10 +10494,12 @@ _TRAY_ROUTER_MODELS: tuple[tuple[str, str], ...] = (
 _TRAY_WEB_SEARCH_BACKENDS: tuple[tuple[str, str], ...] = (
     ("codex", "Codex (Default)"),
     ("gemini", "Gemini Grounding"),
+    ("agy", "Antigravity ACP (Tools & Web)"),
 )
 
 _TRAY_CIRCLE_VISION_MODELS: tuple[tuple[str, str], ...] = (
     ("codex", "Codex (Default — Tools & Web)"),
+    ("agy", "Antigravity ACP — Tools & Web"),
     ("gemini-helium", "Gemini — gemini-helium"),
     ("gemini-4-hydrogen", "Gemini — gemini-4-hydrogen"),
     ("gemma-4-31b-it", "Gemini — gemma-4-31b-it"),
@@ -10111,10 +10572,19 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
     try:
         h_model = str(getattr(getattr(daemon, "hydrogen", None), "model", "") or "").strip()
         codex_model = str(getattr(getattr(daemon, "codex", None), "model", "") or "").strip()
+        agy_model = str(getattr(getattr(daemon, "agy", None), "model", "") or "").strip()
         last_engine = str(getattr(daemon, "_last_engine", "") or "").strip().lower()
         last_h = getattr(daemon, "_last_hydrogen_dispatch", None) or {}
+        last_a = getattr(daemon, "_last_agy_dispatch", None) or {}
         quota_until = float(getattr(daemon, "_codex_quota_until", 0.0) or 0.0)
-        if last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("model"):
+        agy_quota_until = float(getattr(daemon, "_agy_quota_until", 0.0) or 0.0)
+        if last_engine == "agy":
+            overrides["reasoning"] = {
+                "manual_selection": agy_model or codex_model or h_model or None,
+                "actual_active_model": str(last_a.get("model") or agy_model or "") or None,
+                "fallback_active": agy_quota_until > time.monotonic(),
+            }
+        elif last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("model"):
             overrides["reasoning"] = {
                 "manual_selection": h_model or codex_model or None,
                 "actual_active_model": str(last_h["model"]),
@@ -11025,6 +11495,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         return finished_ts > 0.0 and time.monotonic() < (finished_ts + 0.65)
 
     def _warm_gideon_model() -> str:
+        if daemon._gideon_warm_backend == "agy":
+            return str(getattr(daemon.agy, "model", "") or "")
         if daemon._gideon_warm_backend == "hydrogen":
             return str(getattr(daemon.hydrogen, "model", "") or "")
         return str(getattr(daemon.codex, "model", "") or "")

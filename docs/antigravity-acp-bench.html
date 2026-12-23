@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Antigravity ACP vs Codex · Gideon Windows</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body {
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { display: grid; gap: 12px; width: 100%; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  h2 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.01em; }
+  .sub { margin: 3px 0 14px; font-size: 11.5px; color: var(--muted-foreground); }
+  .grid-2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  @media (min-width: 680px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
+
+  .block { margin-bottom: 16px; }
+  .block:last-of-type { margin-bottom: 0; }
+  .block-title { font-size: 12px; font-weight: 600; margin-bottom: 2px; }
+  .block-title span { font-weight: 400; color: var(--muted-foreground); }
+  .row {
+    display: grid;
+    grid-template-columns: 108px 1fr 48px;
+    gap: 10px;
+    align-items: start;
+    margin-top: 10px;
+  }
+  .engine { font-size: 12px; color: var(--muted-foreground); padding-top: 1px; }
+  .track {
+    display: flex;
+    height: 16px;
+    border-radius: 5px;
+    background: var(--secondary);
+    overflow: hidden;
+  }
+  .seg { height: 100%; }
+  .seg.startup { background: var(--chart-3); }
+  .seg.answer { background: var(--chart-1); }
+  .seg.mem-acp { background: var(--chart-4); }
+  .seg.mem-codex { background: var(--chart-2); }
+  .detail { margin-top: 4px; font-size: 10.5px; color: var(--muted-foreground); font-family: var(--font-mono, monospace); }
+  .total { text-align: right; font-family: var(--font-mono, monospace); font-size: 12px; font-weight: 600; padding-top: 1px; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 12px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .note { margin: 12px 0 0; font-size: 10.5px; color: var(--muted-foreground); line-height: 1.45; }
+
+  .token-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .token-table th {
+    text-align: right;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    padding: 0 0 7px;
+  }
+  .token-table th:first-child { text-align: left; }
+  .token-table td {
+    padding: 7px 0;
+    border-top: 1px solid var(--border);
+    text-align: right;
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+  }
+  .token-table td:first-child {
+    text-align: left;
+    font-family: var(--font-sans, sans-serif);
+    font-size: 12px;
+    color: var(--muted-foreground);
+  }
+  .token-table td.total { font-weight: 600; color: var(--foreground); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <section class="card" aria-label="Time until first word">
+    <h2>Time until the first word — Antigravity ACP vs Codex</h2>
+    <p class="sub">Same question on the same machine. Bars share a 0–6 second scale.</p>
+
+    <div class="block">
+      <div class="block-title">Cold start <span>— first question after idle; includes launching and signing in to the engine</span></div>
+
+      <div class="row">
+        <div class="engine">Antigravity ACP</div>
+        <div>
+          <div class="track" role="img" aria-label="Antigravity ACP cold start: 3.0 seconds startup plus 2.36 seconds to first word, 5.33 seconds total">
+            <div class="seg startup" style="width:49.5%"></div>
+            <div class="seg answer" style="width:39.3%"></div>
+          </div>
+          <div class="detail">startup + login 3.0s · answer starts 2.4s</div>
+        </div>
+        <div class="total">5.3s</div>
+      </div>
+
+      <div class="row">
+        <div class="engine">Codex</div>
+        <div>
+          <div class="track" role="img" aria-label="Codex cold start: 0.3 seconds startup plus 2.97 seconds to first word, 3.27 seconds total">
+            <div class="seg startup" style="width:5.0%"></div>
+            <div class="seg answer" style="width:49.5%"></div>
+          </div>
+          <div class="detail">startup 0.3s · answer starts 3.0s</div>
+        </div>
+        <div class="total">3.3s</div>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot" style="background: var(--chart-3)"></i>Engine startup + login</span>
+        <span><i class="dot" style="background: var(--chart-1)"></i>Waiting for the model’s answer</span>
+      </div>
+    </div>
+
+    <div class="block">
+      <div class="block-title">Warm follow-up <span>— second question in the same already-running session</span></div>
+
+      <div class="row">
+        <div class="engine">Antigravity ACP</div>
+        <div>
+          <div class="track" role="img" aria-label="Antigravity ACP warm follow-up: 2.44 seconds to first word">
+            <div class="seg answer" style="width:40.7%"></div>
+          </div>
+          <div class="detail">answer starts 2.44s · no startup</div>
+        </div>
+        <div class="total">2.44s</div>
+      </div>
+
+      <div class="row">
+        <div class="engine">Codex</div>
+        <div>
+          <div class="track" role="img" aria-label="Codex warm follow-up: 1.00 second to first word">
+            <div class="seg answer" style="width:16.7%"></div>
+          </div>
+          <div class="detail">answer starts 1.00s · no startup</div>
+        </div>
+        <div class="total">1.00s</div>
+      </div>
+    </div>
+
+    <p class="note">One sample each at matched high effort: Codex = gpt-6.1-terra high; Antigravity = Gemini Helium high. Timings move about ±0.3–0.5s between runs. Cold start counts from launching the process; the earlier comparison left that startup out of “cold” and used Helium low, which was too weak for real work.</p>
+  </section>
+
+  <div class="grid-2">
+    <section class="card" aria-label="Memory while warm">
+      <h2>Memory while warm</h2>
+      <p class="sub">Working memory (RSS) with the engine kept alive, including its console helper.</p>
+
+      <div class="row">
+        <div class="engine">Antigravity ACP</div>
+        <div>
+          <div class="track" role="img" aria-label="Antigravity ACP warm memory: 241 megabytes">
+            <div class="seg mem-acp" style="width:92.7%"></div>
+          </div>
+          <div class="detail">agy.exe + console helper</div>
+        </div>
+        <div class="total">241 MB</div>
+      </div>
+
+      <div class="row">
+        <div class="engine">Codex</div>
+        <div>
+          <div class="track" role="img" aria-label="Codex warm memory: 119 megabytes">
+            <div class="seg mem-codex" style="width:45.8%"></div>
+          </div>
+          <div class="detail">codex.exe + console helper</div>
+        </div>
+        <div class="total">119 MB</div>
+      </div>
+
+      <p class="note">Both go back to 0 MB after shutdown or “bye bye”. ACP briefly runs git (~20 MB) while setting up the workspace, then exits it.</p>
+    </section>
+
+    <section class="card" aria-label="Context tokens on a warm turn">
+      <h2>Context tokens on a warm turn</h2>
+      <p class="sub">What each engine re-sends to the model on the second question.</p>
+
+      <table class="token-table">
+        <thead>
+          <tr>
+            <th>Engine</th>
+            <th>New</th>
+            <th>Cached</th>
+            <th>Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Antigravity ACP</td>
+            <td>2,412</td>
+            <td>13,437</td>
+            <td class="total">15,885</td>
+          </tr>
+          <tr>
+            <td>Codex</td>
+            <td>1,333</td>
+            <td>15,054</td>
+            <td class="total">16,399</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p class="note">“New” is the part that was not already cached; most of both prompts is repeated cached context.</p>
+    </section>
+  </div>
+
+</div>
+</body>
+</html>

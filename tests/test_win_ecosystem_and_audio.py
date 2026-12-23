@@ -687,7 +687,10 @@ class TestTTSAndDuckingEnhancements(unittest.TestCase):
                     sessions_box[0] = [(("sid-ego-2", 15620, "ego.exe", 0), ego_vol_reborn)]
 
                     deadline = time.monotonic() + 1.5
-                    while ego_reborn_state[0] < 0.89 and time.monotonic() < deadline:
+                    while (
+                        (ego_reborn_state[0] < 0.89 or state_path.exists())
+                        and time.monotonic() < deadline
+                    ):
                         time.sleep(0.02)
                     self.assertAlmostEqual(ego_reborn_state[0], 0.9, places=4)
                     self.assertFalse(state_path.exists())

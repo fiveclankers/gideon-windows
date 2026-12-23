@@ -912,11 +912,18 @@ def inspect_provider_roles(
         or "off"
     )
     cleanup_mode_env = cleanup_mode_raw if cleanup_mode_raw in {"off", "local", "cloud", "auto"} else "off"
-    cleanup_model_env = _safe_non_secret_model(env.get("GIDEON_DICTATION_CLEANUP_MODEL"), known_secrets=known_secrets)
+    cleanup_model_ov = _safe_non_secret_model(
+        overrides.get("cleanup_model") or cleanup_ov.get("actual_active_model"),
+        known_secrets=known_secrets,
+    )
+    cleanup_model_env = cleanup_model_ov or _safe_non_secret_model(
+        env.get("GIDEON_DICTATION_CLEANUP_MODEL"),
+        known_secrets=known_secrets,
+    )
     cleanup_local_url = bool(str(env.get("GIDEON_DICTATION_CLEANUP_LOCAL_URL") or "").strip())
     gemini_cleanup_label = f"{_DEFAULT_GEMINI_CLEANUP_MODEL} (gemini)"
     groq_cleanup_label = f"{_DEFAULT_GROQ_CLEANUP_MODEL} (groq)"
-    if cleanup_mode_env == "off" and not cleanup_model_env:
+    if cleanup_mode_env == "off":
         cleanup_default = "off (raw)"
         cleanup_manual = None
         cleanup_fb: list[str] = ["raw (passthrough)"]
@@ -965,9 +972,11 @@ def inspect_provider_roles(
 
     cleanup_provider = (
         "local" if (cleanup_mode_env == "local" or (cleanup_mode_env == "auto" and cleanup_local_url))
-        else ("gemini" if (cleanup_mode_env in {"cloud", "auto"} and has_gemini)
-              else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and has_groq) else "none"))
+        else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and "/" in cleanup_model_env)
+              else ("gemini" if (cleanup_mode_env in {"cloud", "auto"} and has_gemini)
+                    else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and has_groq) else "none")))
     )
+    cleanup_opts = ["off", "auto", "cloud"] + (["local"] if cleanup_local_url else [])
     cleanup = _resolve_role(
         role="cleanup",
         label="Dictation Cleanup",
@@ -977,7 +986,7 @@ def inspect_provider_roles(
         manual_env=cleanup_manual,
         default_model=cleanup_default,
         fallback_chain=cleanup_fb,
-        options=["off", "auto", "local", "cloud"],
+        options=cleanup_opts,
         allow_local_without_key=True,
     )
 

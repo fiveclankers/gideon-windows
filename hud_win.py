@@ -5181,7 +5181,8 @@ def _render_expanded_answer_impl(
                 width=2,
             )
             fu_font = _load_pil_font("medium", max(9, int(round(12.5 * u))))
-            chip_label = str(followup_status or "").strip() or "Ask follow-up..."
+            default_placeholder = "Hold RAlt to follow up, or type..." if show_stop else "Ask follow-up..."
+            chip_label = str(followup_status or "").strip() or default_placeholder
             if followup_status:
                 chip_rgb = (251, 113, 133) if followup_status_error else (212, 212, 218)
             else:
@@ -7218,6 +7219,8 @@ def run_hud_loop(
     top_interactive = [False]
     cur_expand_t = [0.0]
     last_top_geom: list[Optional[PillGeometry]] = [None]
+    last_card_activity = time.monotonic()
+    left_was_down = False
     last_top_radius: list[float] = [21.0]
     expanded_hitboxes: list[dict[str, tuple[int, int, int, int]]] = [{}]
     hover_id = [""]
@@ -7694,6 +7697,10 @@ def run_hud_loop(
                 return 0
             if msg_t == 0x0202:  # WM_LBUTTONUP
                 if pressed_id[0]:
+                    # ReleaseCapture synchronously sends WM_CAPTURECHANGED, which
+                    # clears pressed_id before this handler resumes.
+                    act = pressed_id[0]
+                    pressed_id[0] = ""
                     try:
                         user32.ReleaseCapture()
                     except Exception:
@@ -7701,8 +7708,6 @@ def run_hud_loop(
                     lx = ctypes.c_short(int(lparam) & 0xFFFF).value
                     ly = ctypes.c_short((int(lparam) >> 16) & 0xFFFF).value
                     hit = _hit_test_buttons(lx, ly)
-                    act = pressed_id[0]
-                    pressed_id[0] = ""
                     if hit == act:
                         _activate_button(act)
                     wake_event.set()
@@ -7854,11 +7859,19 @@ def run_hud_loop(
     next_tick = prev_perf
     last_answer_poll_mono = 0.0
 
+    _di_cache_ts = [0.0]
+    _di_cache_state = [0, False, False]  # [di_hwnd, di_visible, di_topmost]
+
     def _apply_zorder(target_hwnd: Any, mgr: HudZOrderManager) -> None:
+        now_z = time.monotonic()
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
-        di_hwnd = int(user32.FindWindowW("Windhawk.DynamicIslandForWindows", None) or 0)
-        di_visible = bool(di_hwnd and user32.IsWindowVisible(di_hwnd))
-        di_topmost = bool(di_hwnd and (user32.GetWindowLongW(di_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        if (now_z - _di_cache_ts[0]) >= 0.5 or not mgr.is_shown:
+            _di_cache_ts[0] = now_z
+            di_h = int(user32.FindWindowW("Windhawk.DynamicIslandForWindows", None) or 0)
+            di_v = bool(di_h and user32.IsWindowVisible(di_h))
+            di_t = bool(di_h and (user32.GetWindowLongW(di_h, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            _di_cache_state[0], _di_cache_state[1], _di_cache_state[2] = di_h, di_v, di_t
+        di_hwnd, di_visible, di_topmost = _di_cache_state[0], _di_cache_state[1], _di_cache_state[2]
         self_topmost = bool(user32.GetWindowLongW(target_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
         fg_topmost = bool(fg_hwnd and (user32.GetWindowLongW(fg_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
         fg_fs = bool(fg_hwnd and fg_hwnd != mgr.last_fg_hwnd and _inline_win32_fullscreen_active())
@@ -7913,6 +7926,25 @@ def run_hud_loop(
             raw_model = controller.step()
             _drain_followup_results()
             ans_open, ans_doc_live, _dom_key, ans_accent, ans_badge, _ans_bus_rev, ans_doc_rev = controller.answer_snapshot()
+            if ans_open and ans_doc_live is not None and top_interactive[0]:
+                left_down = bool(user32.GetAsyncKeyState(1) & 0x8000)
+                pt = wintypes.POINT()
+                g = last_top_geom[0]
+                if g and user32.GetCursorPos(ctypes.byref(pt)):
+                    inside = _point_in_rounded_rect(
+                        pt.x - g.x, pt.y - g.y, g.pill_x, g.pill_y,
+                        g.pill_x + g.pill_w, g.pill_y + g.pill_h, last_top_radius[0])
+                    if (inside or pressed_id[0] or followup_state.state != FOLLOWUP_STATE_CLOSED
+                            or ans_doc_rev != last_answer_doc_rev[0]
+                            or raw_model.state in {"listening", "transcribing", "thinking"}):
+                        last_card_activity = now_mono
+                    elif (left_down and not left_was_down) or now_mono - last_card_activity >= 30.0:
+                        _activate_button("dismiss")
+                        ans_open = False
+                left_was_down = left_down
+            else:
+                last_card_activity = now_mono
+                left_was_down = bool(ans_open and user32.GetAsyncKeyState(1) & 0x8000)
             if ans_doc_live is not None:
                 last_active_exp_doc[0] = ans_doc_live
             ans_doc = ans_doc_live if (ans_open or top_animator.expand_t > 0.002) else (last_active_exp_doc[0] if top_animator.is_expanding else None)

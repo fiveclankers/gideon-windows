@@ -22,6 +22,39 @@ import answer_view_win  # noqa: E402
 import circle_ask_win as ca  # noqa: E402
 
 
+class TestSpokenSelection(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import gideon_win
+        self.daemon = object.__new__(gideon_win.GideonWindows)
+        self.daemon.bus = mock.Mock(answer_active=True, answer_domain="screen", answer_revision=3)
+        self.daemon._hud_proc = mock.Mock()
+        self.daemon._hud_proc.poll.return_value = None
+        self.daemon.circle_ask = mock.Mock()
+        self.daemon.circle_ask.get_active_crop.return_value.crop_id = "a"
+        self.daemon.ask_circle_followup = mock.Mock(return_value={"status": "ok"})
+        self.daemon._publish_circle_answer = mock.Mock()
+
+    async def test_only_visible_screen_answer_routes_to_crop(self):
+        daemon = self.daemon
+        target = daemon.active_circle_target()
+        self.assertEqual(target, (3, "a"))
+        await daemon.run_circle_voice_followup(target, "Explain this")
+        daemon._publish_circle_answer.assert_called_once_with({"status": "ok"})
+        daemon.bus.answer_domain = "reasoning"
+        self.assertIsNone(daemon.active_circle_target())
+        await daemon.run_circle_voice_followup(target, "Too late")
+        daemon.ask_circle_followup.assert_called_once()
+
+    async def test_dismiss_while_waiting_does_not_reopen(self):
+        daemon = self.daemon
+        def dismiss(*args, **kwargs):
+            daemon.bus.answer_active = False
+            return {"status": "ok"}
+        daemon.ask_circle_followup.side_effect = dismiss
+        await daemon.run_circle_voice_followup(daemon.active_circle_target(), "More")
+        daemon._publish_circle_answer.assert_not_called()
+
+
 class TestHotkeyValidation(unittest.TestCase):
     def test_default_and_env_config(self) -> None:
         self.assertEqual(ca.DEFAULT_CIRCLE_HOTKEY, "lctrl+lalt")
@@ -761,6 +794,9 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertEqual(seen_payloads[0], seen_payloads[1])
                     self.assertEqual(seen_payloads[1], seen_payloads[2])
                     self.assertIn("follow-up", seen_prompts[2].lower())
+                    self.assertIn("Call #1", seen_prompts[1])
+                    self.assertIn("Call #2", seen_prompts[2])
+                    self.assertEqual(daemon.circle_ask.ask_followup("wrong crop", expected_crop_id="other")["status"], "cancelled")
 
                     pipe_cancel = pipe._process_request(json.dumps({"cmd": "circle_cancel"}))
                     self.assertTrue(pipe_cancel["ok"])
@@ -771,6 +807,7 @@ class TestDaemonCircleAskWiring(unittest.TestCase):
                     self.assertEqual(pipe_dismiss["status"], "dismissed")
                     self.assertFalse(daemon.bus.answer_active)
                     self.assertEqual(crop.png_bytes, b"")
+                    self.assertEqual(crop.last_exchange, "")
                     self.assertTrue(crop.dismissed)
 
                     after = pipe._process_request(
@@ -925,6 +962,8 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
             "rects": [],
             "lines": [],
             "image_updates": 0,
+            "uploads": [],
+            "coords": {},
             "focus_force_calls": 0,
         }
 
@@ -943,6 +982,9 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
                 if "image" in kwargs:
                     self.images.append(kwargs["image"])
                     state["image_updates"] += 1
+
+            def coords(self, item, *args):
+                state["coords"][item] = args
 
             def create_rectangle(self, *args, **kwargs) -> int:
                 state["rects"].append((args, kwargs))
@@ -1016,6 +1058,7 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
 
         class _FakePhotoImage:
             def __init__(self, img, master=None) -> None:
+                state["uploads"].append(img.size)
                 self.img = img
                 self.master = master
 
@@ -1092,7 +1135,9 @@ class TestCircleTrailOverlayHeadless(unittest.TestCase):
         self.assertFalse(res["cancelled"])
         self.assertEqual(res["reason"], "released")
         self.assertEqual(res["points"], [(100.0, 120.0), (220.0, 120.0), (220.0, 240.0)])
-        # Pillow-composited preview updates the canvas image (no Tk create_line/create_rectangle RGBA hacks)
+        self.assertEqual(state["uploads"].count(self.clean_frame.size), 1)
+        self.assertEqual(state["coords"][2][-1], (220, 240))
+        self.assertIn(3, state["coords"])
         self.assertGreaterEqual(state["image_updates"], 1)
         # Never steals foreground focus via focus_force()
         self.assertEqual(state["focus_force_calls"], 0)

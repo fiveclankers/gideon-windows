@@ -31,12 +31,20 @@ import httpx
 VALID_MODES: Tuple[str, ...] = ("off", "local", "cloud", "auto")
 DEFAULT_MODE = "off"
 DEFAULT_TIMEOUT_S = 2.5
+DEFAULT_CLOUD_TIMEOUT_S = 4.0
 DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_LOCAL_MODEL = "qwen3:1.7b"
 DEFAULT_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_GROQ_MODEL = "qwen/qwen3-32b"
 DEFAULT_GEMINI_CLEANUP_MODEL = "gemma-4-31b-it"
 DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_CLEANUP_MODEL
+DEFAULT_CLEANUP_PROMPT_FILE = Path.home() / ".config" / "gideon" / "dictation_cleanup.txt"
+CLEANUP_CLOUD_MODELS: Tuple[Tuple[str, str], ...] = (
+    ("gemini-2.5-flash", "Gemini — gemini-2.5-flash (Fast)"),
+    ("gemma-4-31b-it", "Gemini — gemma-4-31b-it"),
+    ("gemini-3.5-flash-lite", "Gemini — gemini-3.5-flash-lite"),
+    ("qwen/qwen3-32b", "Groq — qwen/qwen3-32b"),
+)
 GEMINI_GENERATE_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 )
@@ -52,7 +60,113 @@ MAX_LENGTH_RATIO = 1.5
 MIN_LENGTH_RATIO = 0.45
 MAX_NOVEL_WORD_RATIO = 0.35
 
-DEFAULT_PRESERVE_TERMS: Tuple[str, ...] = ("Wispr Flow", "GIDEON", "NectarLink")
+DEFAULT_PRESERVE_TERMS: Tuple[str, ...] = (
+    "Wispr Flow",
+    "GIDEON",
+    "Jori",
+    "NectarLink",
+    "GPT-6.3 Astra",
+    "Antigravity",
+    "Codex",
+    "Helium",
+    "Hydrogen",
+    "Windhawk",
+    "Dynamic Island",
+    "T3 Code",
+    "Fish Audio",
+    "PowerShell",
+    "Gemini Live",
+    "gemma-4-31b-it",
+    "gemini-transcribe-1",
+)
+
+_CLEANUP_PROMPT_TEMPLATE = """# GIDEON Dictation Cleanup — Custom Vocabulary & Instructions
+# Save this file and GIDEON will automatically pick up your edits on the next dictation.
+# Lines starting with '#' are comments.
+
+[terms]
+# Add names, models, tools, slang, or product names that cleanup must preserve verbatim (one per line):
+GPT-6.3 Astra
+GIDEON
+Jori
+Antigravity
+Codex
+Helium
+Hydrogen
+NectarLink
+Windhawk
+Dynamic Island
+T3 Code
+Fish Audio
+gemini-transcribe-1
+gemma-4-31b-it
+
+[instructions]
+# Optional extra copy-editing preferences (keep concise; hard fidelity rules always stay active):
+# Example: Keep casual tone and lowercase where natural; never expand acronyms.
+"""
+
+
+def cleanup_prompt_file_path(environ: Optional[Mapping[str, str]] = None) -> Optional[Path]:
+    """Return the user-editable dictation cleanup prompt/vocab file path, or None if disabled."""
+    env = os.environ if environ is None else environ
+    raw = env.get("GIDEON_DICTATION_CLEANUP_PROMPT_FILE")
+    if raw is not None:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            return None
+        return Path(cleaned).expanduser()
+    if environ is not None:
+        # Hermetic explicit environ dicts should not implicitly read host ~/.config files.
+        return None
+    return DEFAULT_CLEANUP_PROMPT_FILE
+
+
+def ensure_cleanup_prompt_file(path: Optional[Path] = None) -> Path:
+    """Create the editable dictation cleanup prompt/vocab template if missing and return its Path."""
+    target = path or cleanup_prompt_file_path() or DEFAULT_CLEANUP_PROMPT_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_text(_CLEANUP_PROMPT_TEMPLATE, encoding="utf-8")
+    return target
+
+
+def load_custom_cleanup_rules(
+    path: Optional[Path] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[Tuple[str, ...], str]:
+    """Load user custom terms and extra instructions from ``dictation_cleanup.txt``."""
+    target = path if path is not None else cleanup_prompt_file_path(environ=environ)
+    if target is None or not target.is_file():
+        return (), ""
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return (), ""
+    section = ""
+    terms: List[str] = []
+    instr_lines: List[str] = []
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        low = stripped.lower()
+        if low in {"[terms]", "[vocabulary]", "[vocab]"}:
+            section = "terms"
+            continue
+        if low in {"[instructions]", "[prompt]", "[rules]"}:
+            section = "instructions"
+            continue
+        if section == "instructions":
+            instr_lines.append(stripped)
+        else:
+            # Support comma-separated or one-per-line terms
+            for item in stripped.split(","):
+                tok = item.strip()
+                if tok:
+                    terms.append(tok)
+    return tuple(terms[:120]), "\n".join(instr_lines[:24])[:1200]
 
 
 @dataclass(frozen=True)
@@ -261,6 +375,7 @@ def build_cleanup_prompt(
     *,
     app_context: str = "",
     terms: Sequence[str] = (),
+    custom_instructions: str = "",
 ) -> Tuple[str, str]:
     """Build ``(system_prompt, user_prompt)`` for safe transcript cleanup."""
     merged_terms: List[str] = []
@@ -272,6 +387,12 @@ def build_cleanup_prompt(
             merged_terms.append(cleaned)
 
     terms_line = ", ".join(merged_terms)
+    safe_custom = _neutralize_tags(custom_instructions.strip()) if custom_instructions else ""
+    extra_block = (
+        f"\n\nUser formatting preferences (never override hard fidelity rules above):\n{safe_custom}"
+        if safe_custom
+        else ""
+    )
     system_prompt = (
         "You are a strict copy-editor for raw speech-to-text dictation.\n"
         "Allowed edits ONLY:\n"
@@ -287,9 +408,11 @@ def build_cleanup_prompt(
         "- Preserve the speaker's register, tone, and wording.\n"
         "- Preserve profanity exactly; NEVER censor, redact with asterisks, or substitute euphemisms.\n"
         f"- Preserve technical terms and product names exactly (including: {terms_line}).\n"
+        "- Never downgrade or alter version numbers or model names (for example keep 'GPT-6.3 Astra' exact).\n"
         "- Preserve quoted speech, proper names, numbers, negations (not, never, don't, no), "
         "and deliberate repetition.\n"
         "- Output ONLY the cleaned transcript text with no preamble, explanation, or extra wrappers."
+        f"{extra_block}"
     )
 
     user_parts: List[str] = []
@@ -715,8 +838,11 @@ def _post_gemini_generate(
         "temperature": 0.0,
         "maxOutputTokens": max_output_tokens,
     }
-    if model.strip().lower().startswith("gemma-4-"):
+    low_model = model.strip().lower()
+    if low_model.startswith("gemma-4-"):
         gen_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
+    elif low_model.startswith("gemini-2.5-flash"):
+        gen_config["thinkingConfig"] = {"thinkingBudget": 0}
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -978,6 +1104,7 @@ def _resolve_route(
 def resolve_cleanup_destination(
     config_or_mode: Optional[Union[CleanupConfig, str]] = None,
     *,
+    model: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
     backend: Optional[CleanupBackend] = None,
     local_backend: Optional[CleanupBackend] = None,
@@ -987,14 +1114,16 @@ def resolve_cleanup_destination(
     env, allow_key_file = _effective_runtime_env(environ)
     if isinstance(config_or_mode, CleanupConfig):
         resolved_mode = _normalize_mode(config_or_mode.mode)
-        model_override = config_or_mode.model.strip()
+        model_override = (model if model is not None else config_or_mode.model).strip()
     elif isinstance(config_or_mode, str):
         resolved_mode = _normalize_mode(config_or_mode)
-        model_override = (env.get("GIDEON_DICTATION_CLEANUP_MODEL") or "").strip()
+        model_override = (
+            model if model is not None else (env.get("GIDEON_DICTATION_CLEANUP_MODEL") or "")
+        ).strip()
     else:
         cfg = load_cleanup_config(env)
         resolved_mode = cfg.mode
-        model_override = cfg.model
+        model_override = (model if model is not None else cfg.model).strip()
 
     if resolved_mode == "off":
         return ("off", False)
@@ -1011,6 +1140,33 @@ def resolve_cleanup_destination(
     if chosen_fn is None:
         return (target_mode, False)
     return (target_mode, bool(default_cloud))
+
+
+def resolve_cleanup_display_model(
+    mode: Optional[str] = None,
+    model_override: Optional[str] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str]:
+    """Return ``(route, exact_model_label)`` for honest tray/UI display (never vague 'Cloud')."""
+    env, allow_key_file = _effective_runtime_env(environ)
+    cfg = load_cleanup_config(env)
+    resolved_mode = _normalize_mode(mode) if mode is not None else cfg.mode
+    resolved_model = (cfg.model if model_override is None else model_override).strip()
+    if resolved_mode == "off":
+        return ("off", "Off (Raw)")
+    chosen_fn, target_mode, route_model, _default_cloud, _route_err = _resolve_route(
+        resolved_mode,
+        resolved_model,
+        None,
+        None,
+        None,
+        env,
+        allow_key_file=allow_key_file,
+    )
+    if chosen_fn is None:
+        return ("fallback_raw", "Raw fallback (no key)")
+    return (target_mode, route_model or resolved_model or DEFAULT_GEMINI_CLEANUP_MODEL)
 
 
 def cleanup_transcript(
@@ -1097,8 +1253,13 @@ def cleanup_transcript(
             reason=route_err,
         )
 
+    custom_terms, custom_instructions = load_custom_cleanup_rules(environ=environ)
+    all_terms = (*custom_terms, *terms)
     system_prompt, user_prompt = build_cleanup_prompt(
-        raw_text, app_context=app_context, terms=terms
+        raw_text,
+        app_context=app_context,
+        terms=all_terms,
+        custom_instructions=custom_instructions,
     )
 
     try:

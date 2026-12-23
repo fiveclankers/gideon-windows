@@ -811,27 +811,40 @@ class DaemonTrayWiringTests(unittest.TestCase):
             if it is not _FakeMenu.SEPARATOR
         ]
         for expected in (
-            "Gideon (Windows)",
-            "Voice Mode: Gemini Live",
+            "Voice Mode",
+            "Live Model",
             "Live Voice",
-            "HUD Style",
+            "Transcription (STT)",
             "Dictation Cleanup",
-            "Gaming Mode",
             "Providers & Models",
-            "Optional Services",
+            "HUD & Circle-and-Ask",
+            "Audio & Behavior",
             "Health Check (Quick)",
+            "Sync Dynamic Island Lyrics",
+            "Folders & Config",
             "Unload Engines (Bye Bye)",
-            "Open Music Folder",
             "Restart GIDEON",
             "Quit",
         ):
             self.assertIn(expected, labels, f"Missing tray menu control: {expected}")
+        self.assertNotIn("Optional Services", labels)
 
         # Verify radio submenus contain expected options.
         hud_labels = [it.label() for it in ctrl["callbacks"]["hud_style_items"]]
         self.assertEqual(hud_labels, ["Top Pill", "Top Pill + Bottom Dictation"])
-        cleanup_labels = [it.label() for it in ctrl["callbacks"]["cleanup_items"]]
-        self.assertEqual(cleanup_labels, ["Off", "Local", "Cloud", "Auto"])
+        stt_labels = [it.label() for it in ctrl["callbacks"]["stt_backend_items"]]
+        self.assertIn("Gemini Batch (gemini-transcribe-1)", stt_labels)
+        cleanup_labels = [
+            it.label()
+            for it in ctrl["callbacks"]["cleanup_items"]
+            if it is not _FakeMenu.SEPARATOR
+        ]
+        self.assertIn("Off (Raw)", cleanup_labels)
+        self.assertIn("Gemini — gemini-2.5-flash (Fast)", cleanup_labels)
+        self.assertIn("Gemini — gemma-4-31b-it", cleanup_labels)
+        self.assertIn("Groq — qwen/qwen3-32b", cleanup_labels)
+        self.assertIn("Edit Cleanup Prompt & Vocabulary...", cleanup_labels)
+        self.assertNotIn("Local (Ollama)", cleanup_labels)
         voice_labels = [it.label() for it in ctrl["callbacks"]["voice_items"]]
         self.assertEqual(tuple(voice_labels), gideon_win.LIVE_VOICES)
 
@@ -931,15 +944,20 @@ class DaemonTrayWiringTests(unittest.TestCase):
         self.assertTrue(compact_item.is_checked())
         self.assertFalse(plasma_item.is_checked())
 
-        cloud_item = next(it for it in ctrl["callbacks"]["cleanup_items"] if it.label() == "Cloud")
-        auto_item = next(it for it in ctrl["callbacks"]["cleanup_items"] if it.label() == "Auto")
+        cleanup_action_items = [
+            it for it in ctrl["callbacks"]["cleanup_items"] if it is not _FakeMenu.SEPARATOR
+        ]
+        cloud_item = next(it for it in cleanup_action_items if "gemini-2.5-flash" in it.label())
+        auto_item = next(it for it in cleanup_action_items if it.label().startswith("Auto"))
         cloud_item.action()
         self.assertEqual(daemon.dictation_cleanup_mode, "cloud")
+        self.assertEqual(daemon.dictation_cleanup_model, "gemini-2.5-flash")
         self.assertTrue(daemon._dictation_cleanup_mode_explicit)
         self.assertTrue(cloud_item.is_checked())
 
         auto_item.action()
         self.assertEqual(daemon.dictation_cleanup_mode, "auto")
+        self.assertEqual(daemon.dictation_cleanup_model, "")
         self.assertTrue(auto_item.is_checked())
         self.assertGreaterEqual(len(loop.scheduled), 3)
 
@@ -1090,7 +1108,8 @@ class DaemonTrayWiringTests(unittest.TestCase):
             )
 
             provider_items = ctrl["callbacks"]["build_provider_items"]()
-            self.assertEqual(len(provider_items), len(tray_menu_win.PROVIDER_ROLES))
+            # 6 core provider roles + Circle Vision + Web Search
+            self.assertEqual(len(provider_items), len(tray_menu_win.PROVIDER_ROLES) + 2)
             all_labels: list[str] = []
             for pitem in provider_items:
                 all_labels.append(pitem.label())
@@ -1135,9 +1154,13 @@ class DaemonTrayWiringTests(unittest.TestCase):
         stt_menu = next(it for it in provider_items if it.label().startswith("Transcription:"))
         stt_actions = [sub for sub in stt_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
         groq_item = next(it for it in stt_actions if it.label().startswith("Groq Whisper"))
+        batch_item = next(it for it in stt_actions if "gemini-transcribe-1" in it.label())
         live_item = next(it for it in stt_actions if it.label().startswith("Gemini Live"))
         auto_item = next(it for it in stt_actions if it.label().startswith("Auto"))
         self.assertTrue(auto_item.is_checked())
+        batch_item.action()
+        self.assertEqual(daemon.stt.backend, "gemini_batch")
+        self.assertTrue(batch_item.is_checked())
         groq_item.action()
         self.assertEqual(daemon.stt.backend, "groq")
         self.assertTrue(groq_item.is_checked())
@@ -1147,10 +1170,29 @@ class DaemonTrayWiringTests(unittest.TestCase):
 
         cleanup_menu = next(it for it in provider_items if it.label().startswith("Dictation Cleanup:"))
         cleanup_actions = [sub for sub in cleanup_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
-        cloud_item = next(it for it in cleanup_actions if it.label().startswith("Cloud"))
+        cloud_item = next(it for it in cleanup_actions if "gemma-4-31b-it" in it.label())
         cloud_item.action()
         self.assertEqual(daemon.dictation_cleanup_mode, "cloud")
+        self.assertEqual(daemon.dictation_cleanup_model, "gemma-4-31b-it")
         self.assertTrue(cloud_item.is_checked())
+
+        router_menu = next(it for it in provider_items if it.label().startswith("Routing:"))
+        router_actions = [sub for sub in router_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        d1_item = next(it for it in router_actions if it.label() == "gemini-decision-1")
+        d1_item.action()
+        self.assertEqual(daemon.decision.preferred_model, "gemini-decision-1")
+
+        vision_menu = next(it for it in provider_items if it.label().startswith("Circle Vision:"))
+        vision_actions = [sub for sub in vision_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        flash_vis = next(it for it in vision_actions if it.label().startswith("gemini-2.5-flash"))
+        flash_vis.action()
+        self.assertEqual(daemon._circle_vision_model, "gemini-2.5-flash")
+
+        ws_menu = next(it for it in provider_items if it.label().startswith("Web Search:"))
+        ws_actions = [sub for sub in ws_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]
+        gem_ws = next(it for it in ws_actions if it.label().startswith("Gemini"))
+        gem_ws.action()
+        self.assertEqual(daemon._web_search_backend, "gemini")
 
         live_menu = next(it for it in provider_items if it.label().startswith("Live Voice:"))
         live_actions = [sub for sub in live_menu.action.items if sub is not _FakeMenu.SEPARATOR and sub.enabled]

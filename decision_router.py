@@ -233,7 +233,15 @@ class GeminiDecisionDispatcher:
         self._owns_client = client is None
         self._last_prediction: Optional[Tuple[str, str, float, float]] = None
         self.last_model_used: Optional[str] = None
+        self.preferred_model: str = "auto"
         self.fallback_count = 0
+
+    def set_preferred_model(self, model: str) -> str:
+        norm = str(model or "auto").strip().lower()
+        if norm not in {"auto", "gemini-decision-2", "gemini-decision-1", "local-reflex"}:
+            raise ValueError(f"Unsupported decision router model: {model!r}")
+        self.preferred_model = norm
+        return self.preferred_model
 
     def __repr__(self) -> str:  # never leak keys via logs/reprs
         return (
@@ -379,8 +387,15 @@ class GeminiDecisionDispatcher:
         if not self.api_keys:
             raise DecisionAPIError("no Gemini API key configured")
 
-        primary = str(payload.get("model") or DECISION_MODEL).strip() or DECISION_MODEL
-        candidates = [primary, *(m for m in DECISION_FALLBACK_MODELS if m != primary)]
+        pref = str(getattr(self, "preferred_model", "auto") or "auto").strip().lower()
+        if pref == "local-reflex":
+            raise DecisionAPIError("Decision API disabled (local-reflex mode)")
+        if pref in {"gemini-decision-2", "gemini-decision-1"}:
+            primary = pref
+            candidates = [pref]
+        else:
+            primary = str(payload.get("model") or DECISION_MODEL).strip() or DECISION_MODEL
+            candidates = [primary, *(m for m in DECISION_FALLBACK_MODELS if m != primary)]
         now = time.monotonic()
         active_models = [m for m in candidates if self._model_cooldown_until.get(m, 0.0) <= now]
         if not active_models:

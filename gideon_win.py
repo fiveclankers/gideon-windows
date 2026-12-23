@@ -2313,29 +2313,8 @@ class WinHotkeyListener:
         self._swallowed_circle_vks: set[int] = set()
         self._circle_active: bool = False
         self._circle_press_ts: float = 0.0
-        raw_circle = str(circle_hotkey or "").strip().lower()
-        if raw_circle:
-            ok, reason = circle_ask_win.validate_circle_hotkey(raw_circle, ptt_hotkey=self.spec)
-            if not ok:
-                self._circle_disabled_reason = reason
-                logger.warning(
-                    "[Hotkey] Invalid or conflicting circle_hotkey %r (%s); Circle-and-Ask hotkey disabled.",
-                    raw_circle,
-                    reason,
-                )
-            else:
-                groups = _parse_circle_chord_spec(raw_circle)
-                if not groups:
-                    self._circle_disabled_reason = "unparseable_chord"
-                    logger.warning(
-                        "[Hotkey] Unsupported circle_hotkey %r; Circle-and-Ask hotkey disabled.",
-                        raw_circle,
-                    )
-                else:
-                    self._circle_spec = raw_circle
-                    self._circle_groups = groups
-                    self._circle_all_vks = frozenset().union(*groups)
-                    self._circle_enabled = True
+        self.set_circle_hotkey(circle_hotkey)
+
         self._double_tap_window_s = max(0.05, float(double_tap_window_s))
         self._dictation_double_tap_window_s = max(0.05, float(dictation_double_tap_window_s))
         self._mouse_listener: Any = None
@@ -2386,6 +2365,52 @@ class WinHotkeyListener:
                 self.spec = "alt+space"
                 self._required_mods, self._trigger_vk = {"alt"}, 0x20
         self._required_mod_vks = {vk for mod in self._required_mods for vk in _MODIFIER_VKS[mod]}
+
+    def set_circle_hotkey(self, circle_hotkey: Optional[str]) -> bool:
+        """Dynamically enable, change, or disable the Circle-and-Ask hotkey chord."""
+        raw_circle = str(circle_hotkey or "").strip().lower()
+        self._circle_vks_down.clear()
+        self._swallowed_circle_vks.clear()
+        self._circle_active = False
+        if not raw_circle or raw_circle in {"off", "none", "disabled"}:
+            self._circle_spec = ""
+            self._circle_groups = []
+            self._circle_all_vks = frozenset()
+            self._circle_enabled = False
+            self._circle_disabled_reason = "disabled"
+            return False
+        ok, reason = circle_ask_win.validate_circle_hotkey(raw_circle, ptt_hotkey=self.spec)
+        if not ok:
+            self._circle_spec = ""
+            self._circle_groups = []
+            self._circle_all_vks = frozenset()
+            self._circle_enabled = False
+            self._circle_disabled_reason = reason
+            logger.warning(
+                "[Hotkey] Invalid or conflicting circle_hotkey %r (%s); Circle-and-Ask hotkey disabled.",
+                raw_circle,
+                reason,
+            )
+            return False
+        groups = _parse_circle_chord_spec(raw_circle)
+        if not groups:
+            self._circle_spec = ""
+            self._circle_groups = []
+            self._circle_all_vks = frozenset()
+            self._circle_enabled = False
+            self._circle_disabled_reason = "unparseable_chord"
+            logger.warning(
+                "[Hotkey] Unsupported circle_hotkey %r; Circle-and-Ask hotkey disabled.",
+                raw_circle,
+            )
+            return False
+        self._circle_spec = raw_circle
+        self._circle_groups = groups
+        self._circle_all_vks = frozenset().union(*groups)
+        self._circle_enabled = True
+        self._circle_disabled_reason = ""
+        logger.info("[Hotkey] Circle-and-Ask hotkey set to %s", raw_circle)
+        return True
 
     @property
     def ptt_locked(self) -> bool:
@@ -4613,8 +4638,11 @@ class GideonWindows:
             unload_idle_fn=self._schedule_gaming_dismiss,
         )
         self._circle_vision_engine: Optional[WinGeminiAPIEngine] = None
+        self._circle_vision_model: str = (os.environ.get("GIDEON_CIRCLE_VISION_MODEL") or "auto").strip().lower() or "auto"
         self._circle_vision_lock: Optional[asyncio.Lock] = None
         self._circle_stop_hook: Optional[Callable[[], None]] = None
+        self._circle_trigger_hook: Optional[Callable[[], None]] = None
+        self._hotkey_listener: Any = None
         self._circle_loop_local = threading.local()
         self.circle_ask = circle_ask_win.CircleAskController(
             vision_fn=self.build_circle_vision_fn(),
@@ -4630,9 +4658,14 @@ class GideonWindows:
         self._codex_job_lock: Optional[asyncio.Lock] = None
         self._codex_heartbeat_interval_s: float = 2.0
         self._current_turn_expected_hwnd: int = 0
-        self.dictation_cleanup_mode: str = transcript_cleanup_win.load_cleanup_config().mode
+        _cleanup_cfg = transcript_cleanup_win.load_cleanup_config()
+        self.dictation_cleanup_mode: str = _cleanup_cfg.mode
+        self.dictation_cleanup_model: str = _cleanup_cfg.model
         self._dictation_cleanup_mode_explicit: bool = False
         self._cleanup_backend: Optional[transcript_cleanup_win.CleanupBackend] = None
+        self._web_search_backend: str = (os.environ.get("GIDEON_WEB_SEARCH_BACKEND") or "codex").strip().lower() or "codex"
+        self._web_search_backend_explicit: bool = False
+        self._proactive_agy_notify: bool = os.environ.get("GIDEON_PROACTIVE_AGY_NOTIFY", "1").strip().lower() not in {"0", "false", "no", "off"}
         self.bus.background_job_provider = self._get_active_codex_hud_payload
         self.bus.codex_activity_observer = self._on_codex_bus_activity
         if self._track_pids:
@@ -4917,7 +4950,7 @@ class GideonWindows:
         logger.info("[Mode] Live model set to %s (scarce=%s)", selected, _is_scarce_live_model(selected))
         return selected
 
-    def set_dictation_cleanup_mode(self, mode: str) -> str:
+    def set_dictation_cleanup_mode(self, mode: str, *, model: Optional[str] = None) -> str:
         norm = str(mode or "").strip().lower()
         if norm not in transcript_cleanup_win.VALID_MODES:
             raise ValueError(
@@ -4925,16 +4958,24 @@ class GideonWindows:
                 f"choose one of {', '.join(transcript_cleanup_win.VALID_MODES)}"
             )
         self.dictation_cleanup_mode = norm
+        if model is not None:
+            self.dictation_cleanup_model = str(model).strip()
+        elif norm == "off":
+            self.dictation_cleanup_model = ""
         self._dictation_cleanup_mode_explicit = True
-        logger.info("[Mode] Dictation cleanup mode set to %s", norm)
+        logger.info(
+            "[Mode] Dictation cleanup set to mode=%s model=%s",
+            norm,
+            self.dictation_cleanup_model or "auto",
+        )
         return self.dictation_cleanup_mode
 
     def set_stt_backend(self, backend: str) -> str:
         norm = str(backend or "").strip().lower()
-        if norm not in {"auto", "live", "groq", "whispercpp"}:
+        if norm not in {"auto", "live", "gemini_batch", "groq", "whispercpp"}:
             raise ValueError(
                 f"Unsupported STT backend {backend!r}; "
-                "choose one of auto, live, groq, whispercpp"
+                "choose one of auto, live, gemini_batch, groq, whispercpp"
             )
         self.stt.backend = norm
         logger.info("[Mode] STT backend set to %s", norm)
@@ -4942,6 +4983,105 @@ class GideonWindows:
 
     def set_hud_style(self, style: str) -> str:
         return self.bus.set_hud_style(style)
+
+    def set_hydrogen_model(self, model: str) -> str:
+        target = str(model or "").strip()
+        allowed = (
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-2.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemma-4-31b-it",
+        )
+        if target not in allowed:
+            raise ValueError(f"Unsupported primary text model {model!r}; choose one of {', '.join(allowed)}")
+        self.hydrogen.model = target
+        self.hydrogen.fallback_models = tuple(m for m in allowed if m != target)
+        logger.info("[Mode] Primary text model set to %s (fallbacks=%s)", target, ", ".join(self.hydrogen.fallback_models))
+        return target
+
+    def set_circle_vision_model(self, model: str) -> str:
+        target = str(model or "auto").strip().lower() or "auto"
+        allowed = ("auto", "gemini-2.5-flash", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+        if target not in allowed:
+            raise ValueError(f"Unsupported Circle vision model {model!r}; choose one of {', '.join(allowed)}")
+        self._circle_vision_model = target
+        if self._circle_vision_engine is not None:
+            self._configure_circle_vision_engine(self._circle_vision_engine)
+        logger.info("[Mode] Circle-and-Ask vision model set to %s", target)
+        return target
+
+    def set_router_model(self, model: str) -> str:
+        selected = self.decision.set_preferred_model(model)
+        logger.info("[Mode] Decision router model set to %s", selected)
+        return selected
+
+    def _effective_web_search_backend(self) -> str:
+        if getattr(self, "_web_search_backend_explicit", False):
+            return str(getattr(self, "_web_search_backend", "codex") or "codex").strip().lower() or "codex"
+        return (os.environ.get("GIDEON_WEB_SEARCH_BACKEND") or getattr(self, "_web_search_backend", "codex") or "codex").strip().lower() or "codex"
+
+    def set_web_search_backend(self, backend: str) -> str:
+        norm = str(backend or "codex").strip().lower()
+        if norm not in {"codex", "gemini"}:
+            raise ValueError(f"Unsupported web search backend {backend!r}; choose 'codex' or 'gemini'")
+        self._web_search_backend = norm
+        self._web_search_backend_explicit = True
+        logger.info("[Mode] Web search backend set to %s", norm)
+        return norm
+
+    def set_hud_enabled(self, enabled: bool) -> bool:
+        val = bool(enabled)
+        self.hud_enabled = val
+        if not val:
+            self._terminate_optional_ui()
+        elif not self.gaming_mode.active and callable(self._hud_relaunch_fn):
+            try:
+                self._hud_relaunch_fn()
+            except Exception as exc:
+                logger.warning("[HUD] Could not launch HUD: %s", exc)
+        logger.info("[Mode] HUD overlay enabled=%s", val)
+        return val
+
+    def set_answer_view_enabled(self, enabled: bool) -> bool:
+        val = bool(enabled)
+        self.answer_view_enabled = val
+        self._answer_view_enabled_override = val
+        if not val:
+            self.dismiss_answer()
+        logger.info("[Mode] Answer cards enabled=%s", val)
+        return val
+
+    def set_speak_enabled(self, enabled: bool) -> bool:
+        self.speak_enabled = bool(enabled)
+        logger.info("[Mode] Spoken replies enabled=%s", self.speak_enabled)
+        return self.speak_enabled
+
+    def set_tts_gain(self, gain: float) -> float:
+        val = tts_win._resolve_tts_gain(str(gain))
+        tts_win.TTS_GAIN = val
+        logger.info("[Mode] TTS gain set to %.2f", val)
+        return val
+
+    def set_fish_model(self, model: str) -> str:
+        target = str(model or "s3-pro-free").strip()
+        if target not in {"s3-pro-free", "s1"}:
+            raise ValueError(f"Unsupported Fish model {model!r}; choose 's3-pro-free' or 's1'")
+        tts_win.FISH_MODEL = target
+        logger.info("[Mode] Fish TTS model set to %s", target)
+        return target
+
+    def set_proactive_agy_notify(self, enabled: bool) -> bool:
+        self._proactive_agy_notify = bool(enabled)
+        logger.info("[Mode] Antigravity finish alerts enabled=%s", self._proactive_agy_notify)
+        return self._proactive_agy_notify
+
+    def set_circle_hotkey(self, spec: str) -> bool:
+        hk = getattr(self, "_hotkey_listener", None)
+        norm = str(spec or "").strip().lower()
+        if hk is not None and callable(getattr(hk, "set_circle_hotkey", None)):
+            return bool(hk.set_circle_hotkey(norm))
+        return bool(norm and norm not in {"off", "none", "disabled"})
 
     @property
     def hud_alive(self) -> bool:
@@ -6095,7 +6235,7 @@ class GideonWindows:
             query = str(payload.get("query") or "").strip()
             if not query:
                 return {"ok": False, "error": "Missing search query"}
-            search_backend = os.environ.get("GIDEON_WEB_SEARCH_BACKEND", "codex").strip().lower()
+            search_backend = self._effective_web_search_backend()
             primary_err: Optional[str] = None
             if search_backend == "gemini":
                 try:
@@ -7905,11 +8045,23 @@ class GideonWindows:
         answer_displayed = bool(self._launch_answer_view_if_enabled(force=force)) if should_publish else False
         return answer_written, answer_displayed
 
+    def _configure_circle_vision_engine(self, eng: WinGeminiAPIEngine) -> None:
+        """Configure Circle-and-Ask vision model chain (fast gemini-2.5-flash first in auto)."""
+        choice = str(getattr(self, "_circle_vision_model", "auto") or "auto").strip().lower()
+        order = ("gemini-2.5-flash", "gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+        if choice in order:
+            eng.model = choice
+            eng.fallback_models = tuple(m for m in order if m != choice)
+        else:
+            eng.model = "gemini-2.5-flash"
+            eng.fallback_models = ("gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it")
+
     def _ensure_circle_vision_engine(self) -> WinGeminiAPIEngine:
         """Return a dedicated Gemini vision engine isolated from main self.hydrogen."""
         eng = getattr(self, "_circle_vision_engine", None)
         if eng is None:
             eng = WinGeminiAPIEngine(None, None)
+            self._configure_circle_vision_engine(eng)
             self._circle_vision_engine = eng
         return eng
 
@@ -8024,10 +8176,40 @@ class GideonWindows:
             self._publish_circle_answer(result)
         return result
 
+    def active_circle_target(self) -> Optional[tuple[int, str]]:
+        """Pin a spoken follow-up to the displayed answer and its specific crop."""
+        if not self.answer_view_open or self.bus.answer_domain != "screen":
+            return None
+        crop = self.circle_ask.get_active_crop()
+        return (self.bus.answer_revision, crop.crop_id) if crop else None
+
+    async def run_circle_voice_followup(self, target: tuple[int, str], text: str) -> None:
+        if target != self.active_circle_target() or not text.strip():
+            return
+        self.bus.set_state("thinking", detail="Asking about selection", transcript=text)
+        result = await asyncio.to_thread(
+            self.ask_circle_followup, text, loop=asyncio.get_running_loop(), publish_answer=False,
+            expected_crop_id=target[1],
+        )
+        if target == self.active_circle_target() and result.get("status") in {"ok", "fallback_text", "error"}:
+            self._publish_circle_answer(result)
+            raw_speech = str(result.get("speech_summary") or "").strip()
+            speech = circle_ask_win.strip_fish_stage_tags(raw_speech)
+            tts_obj = getattr(self, "tts", None)
+            if (
+                speech
+                and result.get("status") in {"ok", "fallback_text"}
+                and getattr(self, "speak_enabled", False)
+                and tts_obj is not None
+                and callable(getattr(tts_obj, "queue_sentence", None))
+            ):
+                tts_obj.queue_sentence(speech)
+
     def ask_circle_followup(
         self,
         question: str,
         *,
+        expected_crop_id: Optional[str] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         cancel_event: Optional[threading.Event] = None,
         publish_answer: bool = True,
@@ -8038,7 +8220,7 @@ class GideonWindows:
         if loop is not None:
             self._circle_loop_local.loop = loop
         try:
-            result = self.circle_ask.ask_followup(q, cancel_event=cancel_event)
+            result = self.circle_ask.ask_followup(q, cancel_event=cancel_event, expected_crop_id=expected_crop_id)
         finally:
             self._circle_loop_local.loop = prev_loop
         if publish_answer and result.get("status") in {"ok", "fallback_text", "crop_expired", "error"}:
@@ -9464,7 +9646,7 @@ class GideonWindows:
 
             if intent == "web_search":
                 ctx["use_search"] = True
-                search_backend = os.environ.get("GIDEON_WEB_SEARCH_BACKEND", "codex").strip().lower()
+                search_backend = self._effective_web_search_backend()
                 if search_backend == "gemini" and self._use_hydrogen_conversation():
                     actual_engine, reply = await self._dispatch_to_hydrogen(
                         raw,
@@ -9719,25 +9901,77 @@ _TRAY_HUD_STYLES: tuple[tuple[str, str], ...] = (
     ("compact_bottom", "Top Pill + Bottom Dictation"),
 )
 
-_TRAY_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
-    ("off", "Off"),
-    ("local", "Local"),
-    ("cloud", "Cloud"),
-    ("auto", "Auto"),
+_TRAY_CLEANUP_PRESETS: tuple[tuple[str, str, str], ...] = (
+    ("off", "", "Off (Raw)"),
+    ("auto", "", "Auto (Default Cloud)"),
+    ("cloud", "gemini-2.5-flash", "Gemini — gemini-2.5-flash (Fast)"),
+    ("cloud", "gemma-4-31b-it", "Gemini — gemma-4-31b-it"),
+    ("cloud", "gemini-3.5-flash-lite", "Gemini — gemini-3.5-flash-lite"),
+    ("cloud", "qwen/qwen3-32b", "Groq — qwen/qwen3-32b"),
 )
 
-_TRAY_PROVIDER_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
+# Backwards-compatible aliases kept for external callers/tests
+_TRAY_CLEANUP_MODES: tuple[tuple[str, str], ...] = (
     ("off", "Off (Raw)"),
-    ("auto", "Auto"),
-    ("local", "Local (Ollama)"),
-    ("cloud", "Cloud (Groq / Gemini)"),
+    ("auto", "Auto (Default Cloud)"),
+    ("cloud", "Cloud (gemma-4-31b-it / gemini-2.5-flash)"),
 )
+
+_TRAY_PROVIDER_CLEANUP_MODES: tuple[tuple[str, str], ...] = _TRAY_CLEANUP_MODES
 
 _TRAY_STT_BACKENDS: tuple[tuple[str, str], ...] = (
-    ("auto", "Auto (Gemini Live -> Groq)"),
+    ("auto", "Auto (Live -> Transcribe 1 -> Groq -> Local)"),
     ("live", "Gemini Live (gemini-transcribe-live-1)"),
+    ("gemini_batch", "Gemini Batch (gemini-transcribe-1)"),
     ("groq", "Groq Whisper (whisper-large-v3)"),
     ("whispercpp", "Local (whisper.cpp)"),
+)
+
+_TRAY_HYDROGEN_MODELS: tuple[tuple[str, str], ...] = (
+    ("gemini-helium", "gemini-helium (Default)"),
+    ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+    ("gemini-2.5-flash", "gemini-2.5-flash"),
+    ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
+    ("gemma-4-31b-it", "gemma-4-31b-it"),
+)
+
+_TRAY_ROUTER_MODELS: tuple[tuple[str, str], ...] = (
+    ("auto", "Auto (gemini-decision-2 -> decision-1)"),
+    ("gemini-decision-2", "gemini-decision-2"),
+    ("gemini-decision-1", "gemini-decision-1"),
+    ("local-reflex", "Local Reflex Only (No API)"),
+)
+
+_TRAY_WEB_SEARCH_BACKENDS: tuple[tuple[str, str], ...] = (
+    ("codex", "Codex (Default)"),
+    ("gemini", "Gemini Grounding"),
+)
+
+_TRAY_CIRCLE_VISION_MODELS: tuple[tuple[str, str], ...] = (
+    ("auto", "Auto (gemini-2.5-flash -> Helium)"),
+    ("gemini-2.5-flash", "gemini-2.5-flash (Fast)"),
+    ("gemini-helium", "gemini-helium"),
+    ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+    ("gemma-4-31b-it", "gemma-4-31b-it"),
+)
+
+_TRAY_FISH_MODELS: tuple[tuple[str, str], ...] = (
+    ("s3-pro-free", "s3-pro-free (Default)"),
+    ("s1", "s1"),
+)
+
+_TRAY_TTS_GAINS: tuple[tuple[float, str], ...] = (
+    (0.6, "0.6x (Soft)"),
+    (0.8, "0.8x (Default)"),
+    (1.0, "1.0x (Full)"),
+    (1.2, "1.2x (Loud)"),
+)
+
+_TRAY_CIRCLE_HOTKEYS: tuple[tuple[str, str], ...] = (
+    ("lctrl+lalt", "LCtrl + LAlt (Default)"),
+    ("lctrl+lshift", "LCtrl + LShift"),
+    ("lalt+f1", "LAlt + F1"),
+    ("off", "Disabled"),
 )
 
 
@@ -9759,7 +9993,7 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
         return overrides
     try:
         stt_backend = str(getattr(getattr(daemon, "stt", None), "backend", "") or "").strip().lower()
-        if stt_backend in {"auto", "live", "groq", "whispercpp"}:
+        if stt_backend in {"auto", "live", "gemini_batch", "groq", "whispercpp"}:
             overrides["stt_backend"] = stt_backend
             overrides["transcription"] = {"backend": stt_backend}
     except Exception:
@@ -9777,26 +10011,42 @@ def _collect_tray_provider_overrides(daemon: Any) -> dict[str, Any]:
     except Exception:
         pass
     try:
+        router_pref = str(getattr(getattr(daemon, "decision", None), "preferred_model", "") or "").strip().lower()
+        if router_pref in {"gemini-decision-2", "gemini-decision-1", "local-reflex"}:
+            overrides["routing"] = {
+                "manual_selection": router_pref,
+                "actual_active_model": router_pref,
+            }
+    except Exception:
+        pass
+    try:
+        h_model = str(getattr(getattr(daemon, "hydrogen", None), "model", "") or "").strip()
         codex_model = str(getattr(getattr(daemon, "codex", None), "model", "") or "").strip()
         last_engine = str(getattr(daemon, "_last_engine", "") or "").strip().lower()
         last_h = getattr(daemon, "_last_hydrogen_dispatch", None) or {}
         quota_until = float(getattr(daemon, "_codex_quota_until", 0.0) or 0.0)
         if last_engine == "hydrogen" and isinstance(last_h, dict) and last_h.get("model"):
             overrides["reasoning"] = {
-                "manual_selection": codex_model or None,
+                "manual_selection": h_model or codex_model or None,
                 "actual_active_model": str(last_h["model"]),
                 "fallback_active": quota_until > time.monotonic(),
             }
+        elif h_model:
+            overrides["reasoning"] = {"actual_active_model": h_model}
         elif codex_model:
             overrides["reasoning"] = {"actual_active_model": codex_model}
     except Exception:
         pass
     try:
         cleanup_mode = str(getattr(daemon, "dictation_cleanup_mode", "") or "").strip().lower()
+        cleanup_model = str(getattr(daemon, "dictation_cleanup_model", "") or "").strip()
         if cleanup_mode in transcript_cleanup_win.VALID_MODES:
             overrides["cleanup_mode"] = cleanup_mode
+            if cleanup_model:
+                overrides["cleanup_model"] = cleanup_model
             overrides["cleanup"] = {
                 "manual_selection": cleanup_mode if getattr(daemon, "_dictation_cleanup_mode_explicit", False) else None,
+                "actual_active_model": cleanup_model or None,
             }
     except Exception:
         pass
@@ -9819,7 +10069,7 @@ def _create_tray_controller(
     icon_builder_fn: Optional[Callable[..., Any]] = None,
     music_opener_fn: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
-    """Build the Windows tray icon, dynamic pystray menu, and callbacks without starting the loop."""
+    """Build the Windows tray icon, full interactive pystray menu, and callbacks."""
     if pystray_module is None:
         import pystray as pystray_module
 
@@ -9840,13 +10090,52 @@ def _create_tray_controller(
     _restart_fn = tray_menu_win.trigger_clean_restart if restart_fn is None else restart_fn
     _roles_fn = tray_menu_win.inspect_provider_roles if provider_roles_fn is None else provider_roles_fn
     _services_fn = tray_menu_win.inspect_optional_services if optional_services_fn is None else optional_services_fn
+    sep = getattr(pystray_module.Menu, "SEPARATOR", None)
 
+    def _open_path(target: str) -> None:
+        opener = os.startfile if music_opener_fn is None else music_opener_fn
+        try:
+            opener(target)
+        except OSError as exc:
+            logger.warning("[Tray] Could not open %s: %s", target, exc)
+
+    # --- Voice Mode, Live Model, Live Voice ---
     def on_toggle_voice_mode(icon=None, item=None):
         def _apply():
             next_mode = "classic" if daemon.voice_mode == "live" else "live"
             daemon.set_voice_mode(next_mode)
 
         _dispatch_to_loop(loop, _apply)
+
+    def _make_voice_mode_item(mode_key: str, mode_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_voice_mode(m))
+
+        return pystray_module.MenuItem(
+            mode_label,
+            _on_select,
+            checked=lambda item, m=mode_key: str(getattr(daemon, "voice_mode", "live") or "live").strip().lower() == m,
+            radio=True,
+        )
+
+    voice_mode_submenu = pystray_module.Menu(
+        _make_voice_mode_item("live", "Gemini Live (Jori)"),
+        _make_voice_mode_item("classic", "Classic (Fish Audio)"),
+    )
+
+    def _make_live_model_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_live_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(getattr(daemon, "live", None), "model", "") or "").strip().lower() == m,
+            radio=True,
+        )
+
+    live_model_items = [_make_live_model_item(k, lbl) for k, lbl in _get_live_model_options()]
+    live_model_submenu = pystray_module.Menu(*live_model_items)
 
     def _make_voice_item(voice_name: str):
         def _on_select(icon=None, item=None):
@@ -9862,6 +10151,141 @@ def _create_tray_controller(
     voice_items = [_make_voice_item(v) for v in LIVE_VOICES]
     voice_submenu = pystray_module.Menu(*voice_items)
 
+    # --- Transcription (STT) ---
+    def _make_stt_backend_item(backend_key: str, backend_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda b=backend_key: daemon.set_stt_backend(b))
+
+        return pystray_module.MenuItem(
+            backend_label,
+            _on_select,
+            checked=lambda item, b=backend_key: str(getattr(getattr(daemon, "stt", None), "backend", "auto") or "auto").strip().lower() == b,
+            radio=True,
+        )
+
+    stt_backend_items = [_make_stt_backend_item(k, lbl) for k, lbl in _TRAY_STT_BACKENDS]
+    stt_submenu = pystray_module.Menu(*stt_backend_items)
+
+    # --- Dictation Cleanup (with exact model names & prompt/vocab editor) ---
+    def on_edit_cleanup_prompt(icon=None, item=None):
+        try:
+            prompt_path = transcript_cleanup_win.ensure_cleanup_prompt_file()
+            _open_path(str(prompt_path))
+        except Exception as exc:
+            logger.warning("[Tray] Could not open cleanup prompt file: %s", exc)
+
+    def _make_cleanup_preset_item(mode_key: str, model_key: str, label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(
+                loop,
+                lambda m=mode_key, mdl=model_key: daemon.set_dictation_cleanup_mode(m, model=mdl),
+            )
+
+        def _is_checked(item, m=mode_key, mdl=model_key) -> bool:
+            cur_mode = str(getattr(daemon, "dictation_cleanup_mode", "off") or "off").strip().lower()
+            cur_model = str(getattr(daemon, "dictation_cleanup_model", "") or "").strip()
+            if m == "off":
+                return cur_mode == "off"
+            if m == "auto":
+                return cur_mode == "auto" and not cur_model
+            if m == "local":
+                return cur_mode == "local"
+            return cur_mode in {"cloud", "auto"} and cur_model == mdl
+
+        return pystray_module.MenuItem(label, _on_select, checked=_is_checked, radio=True)
+
+    def _build_cleanup_items():
+        items: list[Any] = [
+            _make_cleanup_preset_item(m, mdl, lbl)
+            for m, mdl, lbl in _TRAY_CLEANUP_PRESETS
+        ]
+        if (os.environ.get("GIDEON_DICTATION_CLEANUP_LOCAL_URL") or "").strip():
+            items.append(_make_cleanup_preset_item("local", "", "Local (Ollama)"))
+        if sep is not None:
+            items.append(sep)
+        items.append(pystray_module.MenuItem("Edit Cleanup Prompt & Vocabulary...", on_edit_cleanup_prompt))
+        return tuple(items)
+
+    cleanup_items = list(_build_cleanup_items())
+    cleanup_submenu = pystray_module.Menu(_build_cleanup_items)
+
+    # --- Models & Routing (all interactive!) ---
+    def _make_hydrogen_model_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_hydrogen_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(getattr(daemon, "hydrogen", None), "model", "") or "").strip() == m,
+            radio=True,
+        )
+
+    hydrogen_model_submenu = pystray_module.Menu(
+        *[_make_hydrogen_model_item(k, lbl) for k, lbl in _TRAY_HYDROGEN_MODELS]
+    )
+
+    def _make_router_model_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_router_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(getattr(daemon, "decision", None), "preferred_model", "auto") or "auto").strip().lower() == m,
+            radio=True,
+        )
+
+    router_model_submenu = pystray_module.Menu(
+        *[_make_router_model_item(k, lbl) for k, lbl in _TRAY_ROUTER_MODELS]
+    )
+
+    def _make_web_search_item(backend_key: str, backend_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda b=backend_key: daemon.set_web_search_backend(b))
+
+        return pystray_module.MenuItem(
+            backend_label,
+            _on_select,
+            checked=lambda item, b=backend_key: str(getattr(daemon, "_web_search_backend", "codex") or "codex").strip().lower() == b,
+            radio=True,
+        )
+
+    web_search_submenu = pystray_module.Menu(
+        *[_make_web_search_item(k, lbl) for k, lbl in _TRAY_WEB_SEARCH_BACKENDS]
+    )
+
+    def _make_circle_vision_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_circle_vision_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(daemon, "_circle_vision_model", "auto") or "auto").strip().lower() == m,
+            radio=True,
+        )
+
+    circle_vision_submenu = pystray_module.Menu(
+        *[_make_circle_vision_item(k, lbl) for k, lbl in _TRAY_CIRCLE_VISION_MODELS]
+    )
+
+    def _make_fish_model_item(model_key: str, model_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_fish_model(m))
+
+        return pystray_module.MenuItem(
+            model_label,
+            _on_select,
+            checked=lambda item, m=model_key: str(getattr(tts_win, "FISH_MODEL", "s3-pro-free") or "s3-pro-free").strip() == m,
+            radio=True,
+        )
+
+    fish_model_submenu = pystray_module.Menu(
+        *[_make_fish_model_item(k, lbl) for k, lbl in _TRAY_FISH_MODELS]
+    )
+
+    # --- HUD & Circle-and-Ask ---
     def _make_hud_style_item(style_key: str, style_label: str):
         def _on_select(icon=None, item=None):
             _dispatch_to_loop(loop, lambda s=style_key: daemon.set_hud_style(s))
@@ -9876,23 +10300,121 @@ def _create_tray_controller(
     hud_style_items = [_make_hud_style_item(k, lbl) for k, lbl in _TRAY_HUD_STYLES]
     hud_style_submenu = pystray_module.Menu(*hud_style_items)
 
-    def _make_cleanup_item(mode_key: str, mode_label: str):
+    def on_toggle_hud_enabled(icon=None, item=None):
+        _dispatch_to_loop(loop, lambda: daemon.set_hud_enabled(not bool(daemon.hud_enabled)))
+
+    def on_toggle_answer_cards(icon=None, item=None):
+        _dispatch_to_loop(loop, lambda: daemon.set_answer_view_enabled(not bool(daemon._effective_answer_view_enabled())))
+
+    def on_dismiss_answer_card(icon=None, item=None):
+        _dispatch_to_loop(loop, daemon.dismiss_answer)
+
+    def on_trigger_circle_ask(icon=None, item=None):
+        hook = getattr(daemon, "_circle_trigger_hook", None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception as exc:
+                logger.warning("[Tray] Circle-and-Ask trigger failed: %s", exc)
+
+    def _make_circle_hotkey_item(spec_key: str, spec_label: str):
         def _on_select(icon=None, item=None):
-            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_dictation_cleanup_mode(m))
+            _dispatch_to_loop(loop, lambda s=spec_key: daemon.set_circle_hotkey(s))
+
+        def _is_checked(item, s=spec_key) -> bool:
+            hk = getattr(daemon, "_hotkey_listener", None)
+            if hk is not None:
+                if not getattr(hk, "_circle_enabled", False):
+                    return s == "off"
+                return str(getattr(hk, "_circle_spec", "") or "").strip().lower() == s
+            env_spec = str(os.environ.get("GIDEON_CIRCLE_HOTKEY", "lctrl+lalt") or "").strip().lower()
+            if s == "off":
+                return env_spec in {"", "off", "none", "disabled"}
+            return env_spec == s
+
+        return pystray_module.MenuItem(spec_label, _on_select, checked=_is_checked, radio=True)
+
+    circle_hotkey_submenu = pystray_module.Menu(
+        *[_make_circle_hotkey_item(k, lbl) for k, lbl in _TRAY_CIRCLE_HOTKEYS]
+    )
+
+    hud_circle_items: list[Any] = [
+        *hud_style_items,
+    ]
+    if sep is not None:
+        hud_circle_items.append(sep)
+    hud_circle_items.extend([
+        pystray_module.MenuItem(
+            "HUD Overlay Enabled",
+            on_toggle_hud_enabled,
+            checked=lambda item: bool(daemon.hud_enabled),
+        ),
+        pystray_module.MenuItem(
+            "Answer Cards Enabled",
+            on_toggle_answer_cards,
+            checked=lambda item: bool(daemon._effective_answer_view_enabled()),
+        ),
+        pystray_module.MenuItem("Dismiss Open Answer Card", on_dismiss_answer_card),
+    ])
+    if sep is not None:
+        hud_circle_items.append(sep)
+    hud_circle_items.extend([
+        pystray_module.MenuItem("Circle & Ask Now", on_trigger_circle_ask),
+        pystray_module.MenuItem("Circle Hotkey", circle_hotkey_submenu),
+    ])
+    hud_circle_submenu = pystray_module.Menu(*hud_circle_items)
+
+    # --- Audio & Behavior ---
+    def on_toggle_speak_enabled(icon=None, item=None):
+        _dispatch_to_loop(loop, lambda: daemon.set_speak_enabled(not bool(daemon.speak_enabled)))
+
+    def _make_tts_gain_item(gain_val: float, gain_label: str):
+        def _on_select(icon=None, item=None):
+            _dispatch_to_loop(loop, lambda g=gain_val: daemon.set_tts_gain(g))
 
         return pystray_module.MenuItem(
-            mode_label,
+            gain_label,
             _on_select,
-            checked=lambda item, m=mode_key: str(daemon.dictation_cleanup_mode or "off").strip().lower() == m,
+            checked=lambda item, g=gain_val: abs(float(getattr(tts_win, "TTS_GAIN", 0.8)) - g) < 0.05,
             radio=True,
         )
 
-    cleanup_items = [_make_cleanup_item(k, lbl) for k, lbl in _TRAY_CLEANUP_MODES]
-    cleanup_submenu = pystray_module.Menu(*cleanup_items)
+    tts_gain_submenu = pystray_module.Menu(*[_make_tts_gain_item(g, lbl) for g, lbl in _TRAY_TTS_GAINS])
 
     def on_toggle_gaming_mode(icon=None, item=None):
         _dispatch_to_loop(loop, daemon.toggle_gaming_mode)
 
+    def on_toggle_proactive_agy(icon=None, item=None):
+        _dispatch_to_loop(
+            loop,
+            lambda: daemon.set_proactive_agy_notify(not bool(getattr(daemon, "_proactive_agy_notify", True))),
+        )
+
+    audio_behavior_items: list[Any] = [
+        pystray_module.MenuItem(
+            "Spoken Replies",
+            on_toggle_speak_enabled,
+            checked=lambda item: bool(daemon.speak_enabled),
+        ),
+        pystray_module.MenuItem("TTS Volume Gain", tts_gain_submenu),
+    ]
+    if sep is not None:
+        audio_behavior_items.append(sep)
+    audio_behavior_items.extend([
+        pystray_module.MenuItem(
+            "Gaming Mode",
+            on_toggle_gaming_mode,
+            checked=lambda item: bool(daemon.gaming_mode.active),
+        ),
+        pystray_module.MenuItem(
+            "Antigravity Finish Alerts",
+            on_toggle_proactive_agy,
+            checked=lambda item: bool(getattr(daemon, "_proactive_agy_notify", True)),
+        ),
+    ])
+    audio_behavior_submenu = pystray_module.Menu(*audio_behavior_items)
+
+    # --- Providers & Models (100% interactive submenus + honest key counts) ---
     def _format_provider_keys(creds: list[Any]) -> str:
         """Summarize key presence/count concisely without ever exposing secret text."""
         by_env: dict[str, dict[str, Any]] = {
@@ -9926,67 +10448,21 @@ def _create_tray_controller(
             parts.append("Cleanup API (present)")
         return ", ".join(parts)
 
-    def _make_stt_backend_item(backend_key: str, backend_label: str):
-        def _on_select(icon=None, item=None):
-            _dispatch_to_loop(loop, lambda b=backend_key: daemon.set_stt_backend(b))
-
-        return pystray_module.MenuItem(
-            backend_label,
-            _on_select,
-            checked=lambda item, b=backend_key: str(getattr(getattr(daemon, "stt", None), "backend", "auto") or "auto").strip().lower() == b,
-            radio=True,
-        )
-
-    def _make_provider_cleanup_item(mode_key: str, mode_label: str):
-        def _on_select(icon=None, item=None):
-            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_dictation_cleanup_mode(m))
-
-        return pystray_module.MenuItem(
-            mode_label,
-            _on_select,
-            checked=lambda item, m=mode_key: str(daemon.dictation_cleanup_mode or "off").strip().lower() == m,
-            radio=True,
-        )
-
-    def _make_provider_voice_mode_item(mode_key: str, mode_label: str):
-        def _on_select(icon=None, item=None):
-            _dispatch_to_loop(loop, lambda m=mode_key: daemon.set_voice_mode(m))
-
-        return pystray_module.MenuItem(
-            mode_label,
-            _on_select,
-            checked=lambda item, m=mode_key: str(getattr(daemon, "voice_mode", "live") or "live").strip().lower() == m,
-            radio=True,
-        )
-
-    def _make_live_model_item(model_key: str, model_label: str):
-        def _on_select(icon=None, item=None):
-            _dispatch_to_loop(loop, lambda m=model_key: daemon.set_live_model(m))
-
-        return pystray_module.MenuItem(
-            model_label,
-            _on_select,
-            checked=lambda item, m=model_key: str(getattr(getattr(daemon, "live", None), "model", "") or "").strip().lower() == m,
-            radio=True,
-        )
-
-    live_model_submenu = pystray_module.Menu(
-        *[_make_live_model_item(k, lbl) for k, lbl in _get_live_model_options()]
-    )
-
     def _cleanup_route_header() -> str:
         cur_mode = str(getattr(daemon, "dictation_cleanup_mode", "off") or "off").strip().lower()
+        cur_model = str(getattr(daemon, "dictation_cleanup_model", "") or "").strip()
         try:
-            route, _uses_cloud = transcript_cleanup_win.resolve_cleanup_destination(cur_mode)
+            route, model_label = transcript_cleanup_win.resolve_cleanup_display_model(cur_mode, cur_model)
         except Exception:
             route = "off" if cur_mode == "off" else "fallback_raw"
-        if route == "cloud":
-            return "Route: Cloud ready (Groq / Gemini)"
-        if route == "local":
-            return "Route: Local (Ollama)"
+            model_label = cur_model or "Off (Raw)"
         if route == "off":
-            return "Route: Off (Raw)"
-        return "Route: Raw fallback (no backend)"
+            return "Active: Off (Raw)"
+        if route == "local":
+            return f"Active: {model_label} (Local)"
+        if route == "cloud":
+            return f"Active: {model_label}"
+        return "Active: Raw fallback (no key)"
 
     def _build_provider_items():
         sep_local = getattr(pystray_module.Menu, "SEPARATOR", None)
@@ -10003,67 +10479,79 @@ def _create_tray_controller(
                 continue
             role_label = str(info.get("label") or role_key.title())
             active_model = str(info.get("actual_active_model") or "unconfigured")
-            source = str(info.get("selection_source") or "default")
-            manual = info.get("manual_selection") or "auto"
-            fallbacks = [str(f) for f in (info.get("automatic_fallback") or [])]
             creds = list(info.get("credentials") or [])
             keys_text = _format_provider_keys(creds)
 
             if role_key == "transcription":
-                sub_items: list[Any] = [
-                    pystray_module.MenuItem(f"Active: {active_model}", None, enabled=False),
-                ]
+                sub_items: list[Any] = list(stt_backend_items)
                 if keys_text:
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
                     sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
-                if sep_local is not None:
-                    sub_items.append(sep_local)
-                for b_key, b_label in _TRAY_STT_BACKENDS:
-                    sub_items.append(_make_stt_backend_item(b_key, b_label))
             elif role_key == "cleanup":
-                sub_items = [
-                    pystray_module.MenuItem(_cleanup_route_header(), None, enabled=False),
-                ]
+                sub_items = list(_build_cleanup_items())
                 if keys_text:
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
                     sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
-                if sep_local is not None:
-                    sub_items.append(sep_local)
-                for m_key, m_label in _TRAY_PROVIDER_CLEANUP_MODES:
-                    sub_items.append(_make_provider_cleanup_item(m_key, m_label))
             elif role_key == "live":
                 sub_items = [
-                    pystray_module.MenuItem(f"Active: {active_model}", None, enabled=False),
+                    _make_voice_mode_item("live", "Gemini Live (Jori)"),
+                    _make_voice_mode_item("classic", "Classic (Fish Audio)"),
                 ]
-                if keys_text:
-                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
-                if sep_local is not None:
-                    sub_items.append(sep_local)
-                sub_items.append(_make_provider_voice_mode_item("live", "Gemini Live"))
-                sub_items.append(_make_provider_voice_mode_item("classic", "Classic (Fish Audio)"))
                 if sep_local is not None:
                     sub_items.append(sep_local)
                 sub_items.append(pystray_module.MenuItem("Live Model", live_model_submenu))
-            else:
-                sub_items = [
-                    pystray_module.MenuItem(f"Active: {active_model} ({source})", None, enabled=False),
-                    pystray_module.MenuItem(f"Manual: {manual}", None, enabled=False),
-                    pystray_module.MenuItem(
-                        f"Fallback: {', '.join(fallbacks) if fallbacks else 'none'}",
-                        None,
-                        enabled=False,
-                    ),
-                ]
+                sub_items.append(pystray_module.MenuItem("Live Voice", voice_submenu))
                 if keys_text:
-                    sub_items.append(
-                        pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False)
-                    )
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+            elif role_key == "routing":
+                sub_items = [_make_router_model_item(k, lbl) for k, lbl in _TRAY_ROUTER_MODELS]
+                if keys_text:
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+            elif role_key == "reasoning":
+                sub_items = [_make_hydrogen_model_item(k, lbl) for k, lbl in _TRAY_HYDROGEN_MODELS]
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                sub_items.append(pystray_module.MenuItem("Web Search Backend", web_search_submenu))
+                sub_items.append(pystray_module.MenuItem("Circle-and-Ask Vision", circle_vision_submenu))
+                if keys_text:
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+            elif role_key == "tts":
+                sub_items = [_make_fish_model_item(k, lbl) for k, lbl in _TRAY_FISH_MODELS]
+                if sep_local is not None:
+                    sub_items.append(sep_local)
+                sub_items.append(pystray_module.MenuItem("TTS Volume Gain", tts_gain_submenu))
+                if keys_text:
+                    if sep_local is not None:
+                        sub_items.append(sep_local)
+                    sub_items.append(pystray_module.MenuItem(f"Keys: {keys_text}", None, enabled=False))
+            else:
+                sub_items = [pystray_module.MenuItem(f"Active: {active_model}", None, enabled=False)]
+
+            if role_key == "cleanup":
+                display_active = _cleanup_route_header().replace("Active: ", "")
+            else:
+                display_active = active_model
             items.append(
                 pystray_module.MenuItem(
-                    f"{role_label}: {active_model}",
+                    f"{role_label}: {display_active}",
                     pystray_module.Menu(*sub_items),
                 )
             )
-        if not items:
-            items.append(pystray_module.MenuItem("No provider data", None, enabled=False))
+
+        # Also expose Vision & Web Search directly inside Providers & Models
+        vision_active = str(getattr(daemon, "_circle_vision_model", "auto") or "auto")
+        vision_display = "gemini-2.5-flash (auto)" if vision_active == "auto" else vision_active
+        items.append(pystray_module.MenuItem(f"Circle Vision: {vision_display}", circle_vision_submenu))
+        ws_active = str(getattr(daemon, "_web_search_backend", "codex") or "codex")
+        items.append(pystray_module.MenuItem(f"Web Search: {ws_active}", web_search_submenu))
         return tuple(items)
 
     def _build_optional_service_items():
@@ -10085,8 +10573,8 @@ def _create_tray_controller(
         return tuple(items)
 
     providers_submenu = pystray_module.Menu(_build_provider_items)
-    services_submenu = pystray_module.Menu(_build_optional_service_items)
 
+    # --- Actions & Utilities ---
     def on_quick_health_check(icon=None, item=None):
         def _worker():
             try:
@@ -10117,6 +10605,18 @@ def _create_tray_controller(
         last_health_thread[0] = worker
         worker.start()
 
+    def on_sync_lyrics(icon=None, item=None):
+        def _worker():
+            try:
+                import lyrics_sync_win
+
+                res = lyrics_sync_win.sync_library_lyrics()
+                logger.info("[Tray] Lyrics sync finished: %s", res)
+            except Exception as exc:
+                logger.warning("[Tray] Lyrics sync failed: %s", exc)
+
+        threading.Thread(target=_worker, name="gideon-tray-lyrics", daemon=True).start()
+
     def on_dismiss(icon=None, item=None):
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(daemon.handle_dismiss(play_clip=False), loop)
@@ -10124,12 +10624,23 @@ def _create_tray_controller(
             loop.run_until_complete(daemon.handle_dismiss(play_clip=False))
 
     def on_open_music(icon=None, item=None):
-        music_dir = str(Path.home() / "Music")
-        opener = os.startfile if music_opener_fn is None else music_opener_fn
-        try:
-            opener(music_dir)
-        except OSError:
-            pass
+        _open_path(str(Path.home() / "Music"))
+
+    def on_open_logs(icon=None, item=None):
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _open_path(str(LOG_DIR))
+
+    def on_open_config(icon=None, item=None):
+        cfg_dir = Path.home() / ".config" / "gideon"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        _open_path(str(cfg_dir))
+
+    folders_submenu = pystray_module.Menu(
+        pystray_module.MenuItem("Edit Cleanup Prompt & Vocabulary...", on_edit_cleanup_prompt),
+        pystray_module.MenuItem("Open Logs Folder", on_open_logs),
+        pystray_module.MenuItem("Open Config & Keys Folder", on_open_config),
+        pystray_module.MenuItem("Open Music Folder", on_open_music),
+    )
 
     def on_restart(icon=None, item=None):
         target_icon = icon if icon is not None else icon_ref[0]
@@ -10156,38 +10667,27 @@ def _create_tray_controller(
             except Exception:
                 pass
 
-    sep = getattr(pystray_module.Menu, "SEPARATOR", None)
     menu_items: list[Any] = [
-        pystray_module.MenuItem("Gideon (Windows)", None, enabled=False),
-        pystray_module.MenuItem(
-            lambda item: (
-                "Voice Mode: Gemini Live"
-                if daemon.voice_mode == "live"
-                else "Voice Mode: Classic (Fish Audio)"
-            ),
-            on_toggle_voice_mode,
-        ),
+        pystray_module.MenuItem("Voice Mode", voice_mode_submenu),
+        pystray_module.MenuItem("Live Model", live_model_submenu),
         pystray_module.MenuItem("Live Voice", voice_submenu),
-        pystray_module.MenuItem("HUD Style", hud_style_submenu),
+        pystray_module.MenuItem("Transcription (STT)", stt_submenu),
         pystray_module.MenuItem("Dictation Cleanup", cleanup_submenu),
-        pystray_module.MenuItem(
-            "Gaming Mode",
-            on_toggle_gaming_mode,
-            checked=lambda item: bool(daemon.gaming_mode.active),
-        ),
     ]
     if sep is not None:
         menu_items.append(sep)
     menu_items.extend([
         pystray_module.MenuItem("Providers & Models", providers_submenu),
-        pystray_module.MenuItem("Optional Services", services_submenu),
+        pystray_module.MenuItem("HUD & Circle-and-Ask", hud_circle_submenu),
+        pystray_module.MenuItem("Audio & Behavior", audio_behavior_submenu),
     ])
     if sep is not None:
         menu_items.append(sep)
     menu_items.extend([
         pystray_module.MenuItem("Health Check (Quick)", on_quick_health_check),
+        pystray_module.MenuItem("Sync Dynamic Island Lyrics", on_sync_lyrics),
+        pystray_module.MenuItem("Folders & Config", folders_submenu),
         pystray_module.MenuItem("Unload Engines (Bye Bye)", on_dismiss),
-        pystray_module.MenuItem("Open Music Folder", on_open_music),
         pystray_module.MenuItem("Restart GIDEON", on_restart),
     ])
     if sep is not None:
@@ -10195,7 +10695,7 @@ def _create_tray_controller(
     menu_items.append(pystray_module.MenuItem("Quit", on_quit))
 
     menu = pystray_module.Menu(*menu_items)
-    tray = pystray_module.Icon("gideon-win", img, "Gideon Windows", menu)
+    tray = pystray_module.Icon("gideon-win", img, "GIDEON Windows", menu)
     icon_ref[0] = tray
 
     return {
@@ -10207,14 +10707,26 @@ def _create_tray_controller(
         "callbacks": {
             "toggle_voice_mode": on_toggle_voice_mode,
             "voice_items": tuple(voice_items),
+            "live_model_items": tuple(live_model_items),
+            "stt_backend_items": tuple(stt_backend_items),
             "hud_style_items": tuple(hud_style_items),
             "cleanup_items": tuple(cleanup_items),
+            "edit_cleanup_prompt": on_edit_cleanup_prompt,
+            "toggle_hud_enabled": on_toggle_hud_enabled,
+            "toggle_answer_cards": on_toggle_answer_cards,
+            "dismiss_answer_card": on_dismiss_answer_card,
+            "trigger_circle_ask": on_trigger_circle_ask,
+            "toggle_speak_enabled": on_toggle_speak_enabled,
             "toggle_gaming_mode": on_toggle_gaming_mode,
+            "toggle_proactive_agy": on_toggle_proactive_agy,
             "build_provider_items": _build_provider_items,
             "build_optional_service_items": _build_optional_service_items,
             "quick_health_check": on_quick_health_check,
+            "sync_lyrics": on_sync_lyrics,
             "unload_engines": on_dismiss,
             "open_music_folder": on_open_music,
+            "open_logs_folder": on_open_logs,
+            "open_config_folder": on_open_config,
             "restart_gideon": on_restart,
             "quit": on_quit,
         },
@@ -10510,6 +11022,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
     live_turn_epoch_ref = [0]
     live_committed_epoch_ref = [0]
     warm_gideon_turn_active_ref = [False]
+    circle_ptt_target = [None]
     live_turn_ready_ref = [False]
     live_turn_task_ref: list[Optional[asyncio.Task[bool]]] = [None]
     classic_ptt_task_ref: list[Optional[asyncio.Task[None]]] = [None]
@@ -10549,7 +11062,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         daemon.tts.abort_active_speech()
         daemon.live.abort_audio_now()
         cue_done = threading.Event()
-        is_warm_gideon_ptt = daemon.voice_mode == "live" and daemon.is_gideon_warm()
+        selection = daemon.active_circle_target()
+        is_warm_gideon_ptt = selection is None and daemon.voice_mode == "live" and daemon.is_gideon_warm()
         if daemon.voice_mode == "live":
             cue_done.set()
         capture.begin_ptt(listen_cue_done=cue_done)
@@ -10559,6 +11073,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             prev_epoch = ptt_epoch_ref[0]
             ptt_epoch_ref[0] += 1
             press_epoch = ptt_epoch_ref[0]
+            circle_ptt_target[0] = selection
             prev_stt = active_live_stt_ref[0]
             active_live_stt_ref[0] = None
             prev_closed = active_live_stt_closed_ref[0]
@@ -10596,7 +11111,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     pass
         prev_sender_task = live_pcm_sender_tasks.pop(prev_epoch, None)
 
-        if daemon.voice_mode == "live" and not is_warm_gideon_ptt:
+        if selection is None and daemon.voice_mode == "live" and not is_warm_gideon_ptt:
             with ptt_state_lock:
                 live_turn_active_ref[0] = True
                 live_turn_epoch_ref[0] = press_epoch
@@ -10947,7 +11462,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 loop.call_soon_threadsafe(commit_ev.set)
             except RuntimeError:
                 pass
-        if daemon.voice_mode == "live" and not warm_gideon_turn_active_ref[0]:
+        if circle_ptt_target[0] is None and daemon.voice_mode == "live" and not warm_gideon_turn_active_ref[0]:
             daemon.bus.set_state(
                 "listening",
                 detail="PTT (Locked)",
@@ -11007,6 +11522,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 live_turn_active_ref[0] = False
                 live_turn_epoch_ref[0] = 0
                 warm_gideon_turn_active_ref[0] = False
+                circle_ptt_target[0] = None
                 live_turn_ready_ref[0] = False
                 prep_task = live_turn_task_ref[0]
                 live_turn_task_ref[0] = None
@@ -11096,7 +11612,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 except RuntimeError:
                     pass
             if has_audio:
-                if daemon.voice_mode == "live" and not is_warm_gideon:
+                if circle_ptt_target[0] is not None:
+                    daemon.bus.set_state("transcribing", detail="Circle follow-up")
+                elif daemon.voice_mode == "live" and not is_warm_gideon:
                     daemon.bus.set_state(
                         "thinking",
                         detail="Thinking",
@@ -11403,10 +11921,15 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             else:
                 cleanup_mode = env_cleanup_cfg.mode
             if cleanup_mode != "off":
+                cleanup_model = str(getattr(daemon, "dictation_cleanup_model", "") or "").strip() or env_cleanup_cfg.model
                 _cleanup_route, is_cloud_cleanup = transcript_cleanup_win.resolve_cleanup_destination(
                     cleanup_mode,
+                    model=cleanup_model,
                     backend=getattr(daemon, "_cleanup_backend", None),
                 )
+                eff_timeout_s: Optional[float] = None
+                if is_cloud_cleanup and not os.environ.get("GIDEON_DICTATION_CLEANUP_TIMEOUT_S", "").strip():
+                    eff_timeout_s = transcript_cleanup_win.DEFAULT_CLOUD_TIMEOUT_S
                 if rec.epoch == ptt_epoch_ref[0]:
                     daemon.bus.set_state(
                         "transcribing",
@@ -11426,6 +11949,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 cleanup_res = transcript_cleanup_win.cleanup_transcript(
                     text,
                     mode=cleanup_mode,
+                    model=cleanup_model,
+                    timeout_s=eff_timeout_s,
                     snippet_matched=False,
                     app_context=rec.destination_app,
                     paste_guard=paste_guard,
@@ -11718,6 +12243,7 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
             ptt_locked_ref[0] = False
             dictation_locked_ref[0] = False
             dictation_turn_active_ref[0] = True
+            circle_ptt_target[0] = None
 
         # Preserve any RAlt head-start audio (captured during the 80-300ms before RShift landed)
         # instead of discarding the user's first syllable.
@@ -12440,6 +12966,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
         on_answer_dismiss=on_answer_dismiss,
     )
     hotkeys.start()
+    daemon._hotkey_listener = hotkeys
+    daemon._circle_trigger_hook = on_circle_press
     tray = _start_tray(loop, daemon, capture, stop_event)
 
     if cli_mode:
@@ -12502,13 +13030,11 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                 logger.debug("Music library / STT vocab startup preload skipped: %s", exc)
 
         async def _watch_agy_completion() -> None:
-            flag = os.environ.get("GIDEON_PROACTIVE_AGY_NOTIFY", "1").strip().lower()
-            if flag in {"0", "false", "no", "off"}:
-                return
             monitor = AgyCompletionMonitor()
             while not stop_event.is_set():
                 try:
-                    await monitor.poll_once(daemon)
+                    if getattr(daemon, "_proactive_agy_notify", True):
+                        await monitor.poll_once(daemon)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -12574,6 +13100,8 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                     turn_epoch = live_turn_epoch_ref[0] if was_ptt_live else 0
                     live_turn_epoch_ref[0] = 0
                     was_ptt_warm_gideon = warm_gideon_turn_active_ref[0]
+                    selection_target = circle_ptt_target[0]
+                    circle_ptt_target[0] = None
                     warm_gideon_turn_active_ref[0] = False
                     prep_task = live_turn_task_ref[0]
                     live_turn_task_ref[0] = None
@@ -12602,6 +13130,13 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                                 daemon.stt.transcribe_pcm, pcm, sample_rate=capture.sample_rate, channels=1
                             )
                         stt_s = time.monotonic() - t_stt
+                        if selection_target is not None:
+                            try:
+                                await daemon.run_circle_voice_followup(selection_target, str(text or ""))
+                            finally:
+                                if not capture._ptt_active.is_set():
+                                    daemon.bus.set_state("idle")
+                            return
                         if text:
                             logger.info("[STT] (%.2fs) -> %r", stt_s, text)
                             t0 = parse_tier0(text)
@@ -12662,7 +13197,9 @@ async def run_daemon(*, cli_mode: bool = False) -> int:
                         if res.get("refresh_mpv"):
                             mpv_active_ref[0] = await asyncio.to_thread(music_win.mpv_has_active_media)
 
-                    if was_ptt_warm_gideon or (
+                    if selection_target is not None:
+                        await _run_classic_on_pcm(live_stt_session)
+                    elif was_ptt_warm_gideon or (
                         daemon.voice_mode == "live" and not was_ptt_live and daemon.is_gideon_warm()
                     ):
                         await _run_warm_gideon_on_pcm(live_stt_session)

@@ -27,7 +27,12 @@ from typing import Any, Callable, Optional, Sequence
 
 import httpx
 
-from decision_router import gemini_api_keys, gemini_keys_file_path
+from decision_router import (
+    gemini_api_keys,
+    gemini_keys_file_path,
+    parse_retry_after_seconds,
+    select_rest_gemini_keys,
+)
 from hud_status_win import HudActivity, activity_for_codex_item
 from tts_win import clean_text_for_tts
 
@@ -57,7 +62,12 @@ if "GIDEON_HYDROGEN_FALLBACK_MODELS" in os.environ:
         m.strip() for m in os.environ["GIDEON_HYDROGEN_FALLBACK_MODELS"].split(",") if m.strip()
     )
 else:
-    DEFAULT_HYDROGEN_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite")
+    DEFAULT_HYDROGEN_FALLBACK_MODELS = (
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemma-4-31b-it",
+    )
 _RAW_HYDROGEN_THINKING = os.environ.get("GIDEON_HYDROGEN_THINKING_LEVEL", "medium").strip().lower()
 DEFAULT_HYDROGEN_THINKING_LEVEL = (
     _RAW_HYDROGEN_THINKING if _RAW_HYDROGEN_THINKING in HYDROGEN_THINKING_LEVELS else "medium"
@@ -91,6 +101,7 @@ _HYDROGEN_MODEL_COOLDOWN_S = 90.0
 _HYDROGEN_MODEL_NOT_FOUND_COOLDOWN_S = 3600.0
 _HYDROGEN_MODEL_BAD_REQ_COOLDOWN_S = 300.0
 _HYDROGEN_FALLBACK_INIT_BUDGET_S = 6.0
+_HYDROGEN_FINAL_FALLBACK_RESERVE_S = 4.5
 
 
 class HydrogenUnavailableError(RuntimeError):
@@ -107,7 +118,7 @@ class CodexTurnError(RuntimeError):
 
 
 _CODEX_QUOTA_RE = re.compile(
-    r"usage\s*limit|rate\s*limit|\b429\b|quota|credits|try\s*again",
+    r"usage\s*limit|rate\s*limit|too\s*many\s*requests|\b429\b|quota|credits",
     re.IGNORECASE,
 )
 
@@ -1543,7 +1554,7 @@ class WinGeminiAPIEngine:
 
         self._explicit_keys = api_keys is not None
         self._keys_file: Optional[Path] = None if self._explicit_keys else gemini_keys_file_path()
-        raw_keys = api_keys if api_keys is not None else gemini_api_keys()
+        raw_keys = api_keys if api_keys is not None else select_rest_gemini_keys(gemini_api_keys())
         self.api_keys: tuple[str, ...] = tuple(k.strip() for k in raw_keys if k and k.strip())[: self.max_keys]
         self._key_index = 0
         self._key_lock = threading.Lock()
@@ -1596,7 +1607,7 @@ class WinGeminiAPIEngine:
             if sig == self._keys_file_sig:
                 return
             self._keys_file_sig = sig
-            fresh = gemini_api_keys()[: self.max_keys]
+            fresh = select_rest_gemini_keys(gemini_api_keys())[: self.max_keys]
             self.api_keys = fresh
             live = set(fresh)
             for tracked in list(self._cooldown_until):
@@ -1660,9 +1671,11 @@ class WinGeminiAPIEngine:
                 ]
             until = time.monotonic() + cooldown
             if model_name:
-                self._model_key_cooldown_until[(model_name, key)] = until
+                self._model_key_cooldown_until[(model_name, key)] = max(
+                    self._model_key_cooldown_until.get((model_name, key), 0.0), until
+                )
             else:
-                self._cooldown_until[key] = until
+                self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), until)
 
     def _mark_success(self, key: str, *, model_name: Optional[str] = None) -> None:
         with self._key_lock:
@@ -1672,15 +1685,7 @@ class WinGeminiAPIEngine:
 
     @staticmethod
     def _parse_retry_after(headers: Any) -> Optional[float]:
-        if not headers:
-            return None
-        raw = headers.get("retry-after") or headers.get("Retry-After")
-        if not raw:
-            return None
-        try:
-            return float(str(raw).strip())
-        except ValueError:
-            return None
+        return parse_retry_after_seconds(headers)
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._injected_client is not None:
@@ -1894,7 +1899,9 @@ class WinGeminiAPIEngine:
             "contents": contents,
         }
         m_low = model_name.strip().lower()
-        if "lite" in m_low:
+        if m_low.startswith("gemma-4-"):
+            payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": "minimal"}}
+        elif "lite" in m_low:
             pass
         elif m_low.startswith("gemini-2.5"):
             payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
@@ -1905,9 +1912,13 @@ class WinGeminiAPIEngine:
                     "includeThoughts": False,
                 }
             }
-        if use_search:
+        if use_search and not m_low.startswith("gemma-"):
             payload["tools"] = [{"google_search": {}}]
         return payload
+
+    @staticmethod
+    def _is_gemma_model(model_name: str) -> bool:
+        return model_name.strip().lower().startswith("gemma-")
 
     def _model_cooldown_expiry(self, model_name: str, *, use_search: bool) -> float:
         until = self._model_cooldown_until.get(model_name, 0.0)
@@ -2041,12 +2052,55 @@ class WinGeminiAPIEngine:
         context_prefix: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
-        if not text.strip():
-            return ""
+        reply, _meta = await self._send_prompt_with_meta(
+            text,
+            speak=speak,
+            timeout_s=timeout_s,
+            initial_timeout_s=initial_timeout_s,
+            image_paths=image_paths,
+            image_bytes=image_bytes,
+            image_mime=image_mime,
+            inline_images=inline_images,
+            use_search=use_search,
+            thinking_level=thinking_level,
+            stateless=stateless,
+            context_prefix=context_prefix,
+            cancel_event=cancel_event,
+        )
+        return reply
+
+    async def _send_prompt_with_meta(
+        self,
+        text: str,
+        *,
+        speak: bool = True,
+        timeout_s: Optional[float] = None,
+        initial_timeout_s: Optional[float] = None,
+        image_paths: Optional[Sequence[str]] = None,
+        image_bytes: Optional[bytes] = None,
+        image_mime: str = "image/png",
+        inline_images: Optional[Sequence[tuple[bytes, str]]] = None,
+        use_search: bool = False,
+        thinking_level: Optional[str] = None,
+        stateless: bool = False,
+        context_prefix: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[str, dict[str, Any]]:
         lvl_pre = (thinking_level or "").strip().lower()
         resolved_level_pre = lvl_pre if lvl_pre in HYDROGEN_THINKING_LEVELS else self.thinking_level
+        if not text.strip():
+            return "", {
+                "model": self.model,
+                "thinking_level": resolved_level_pre,
+                "use_search": bool(use_search),
+                "attempts": 0,
+                "first_token_s": None,
+                "elapsed_s": 0.0,
+                "partial": False,
+                "error": None,
+            }
         if cancel_event is not None and cancel_event.is_set():
-            self.last_call_meta = {
+            meta = {
                 "model": self.model,
                 "thinking_level": resolved_level_pre,
                 "use_search": bool(use_search),
@@ -2056,11 +2110,12 @@ class WinGeminiAPIEngine:
                 "partial": False,
                 "error": "interrupted",
             }
-            return ""
+            self.last_call_meta = dict(meta)
+            return "", meta
         speech_gen = _tts_current_gen(self.tts) if speak else None
         self._refresh_keys()
         if not self.api_keys:
-            self.last_call_meta = {
+            meta = {
                 "model": self.model,
                 "thinking_level": thinking_level or self.thinking_level,
                 "use_search": bool(use_search),
@@ -2070,6 +2125,7 @@ class WinGeminiAPIEngine:
                 "partial": False,
                 "error": "No Gemini API keys configured.",
             }
+            self.last_call_meta = dict(meta)
             raise HydrogenUnavailableError("No Gemini API keys configured.")
 
         if speak:
@@ -2089,17 +2145,34 @@ class WinGeminiAPIEngine:
         def _is_cancelled() -> bool:
             return self._interrupted or (cancel_event is not None and cancel_event.is_set())
 
+        lvl = (thinking_level or "").strip().lower()
+        resolved_level = lvl if lvl in HYDROGEN_THINKING_LEVELS else self.thinking_level
+
         all_models = [self.model, *self.fallback_models]
+        eligible_models = [
+            m for m in all_models
+            if not (use_search and self._is_gemma_model(m) and m != self.model)
+        ]
         if self.fallback_models:
             candidate_models = [
-                m for m in all_models if self._model_cooldown_expiry(m, use_search=use_search) <= start_ts
+                m for m in eligible_models if self._model_cooldown_expiry(m, use_search=use_search) <= start_ts
             ]
             if not candidate_models:
-                candidate_models = sorted(
-                    all_models, key=lambda m: self._model_cooldown_expiry(m, use_search=use_search)
-                )
+                last_reason = "all models cooling down"
+                meta = {
+                    "model": eligible_models[0] if eligible_models else self.model,
+                    "thinking_level": resolved_level,
+                    "use_search": bool(use_search),
+                    "attempts": 0,
+                    "first_token_s": None,
+                    "elapsed_s": round(time.monotonic() - start_ts, 3),
+                    "partial": False,
+                    "error": last_reason,
+                }
+                self.last_call_meta = dict(meta)
+                raise HydrogenUnavailableError(f"Hydrogen unavailable ({last_reason})")
         else:
-            candidate_models = all_models
+            candidate_models = eligible_models
         self._bus_set_thinking(model=candidate_models[0])
 
         prefix_clean = str(context_prefix).strip() if context_prefix else ""
@@ -2123,19 +2196,21 @@ class WinGeminiAPIEngine:
                 ",".join(f"{m}:{n}B" for m, n in inline_image_meta),
             )
 
-        lvl = (thinking_level or "").strip().lower()
-        resolved_level = lvl if lvl in HYDROGEN_THINKING_LEVELS else self.thinking_level
-
         last_reason = "all keys cooling down"
         last_model = candidate_models[0]
         total_keys = len(self.api_keys)
         total_attempts = 0
         has_fallback_chain = bool(self.fallback_models)
         sticky_key: Optional[str] = None
+        final_reserve_s = (
+            _HYDROGEN_FINAL_FALLBACK_RESERVE_S
+            if total_budget_s > (_HYDROGEN_FINAL_FALLBACK_RESERVE_S + 1.0)
+            else min(_HYDROGEN_FINAL_FALLBACK_RESERVE_S, total_budget_s * 0.25)
+        )
 
         for model_idx, target_model in enumerate(candidate_models):
             if _is_cancelled():
-                self.last_call_meta = {
+                meta = {
                     "model": target_model,
                     "thinking_level": resolved_level,
                     "use_search": bool(use_search),
@@ -2145,6 +2220,7 @@ class WinGeminiAPIEngine:
                     "partial": False,
                     "error": "interrupted",
                 }
+                self.last_call_meta = dict(meta)
                 if inline_image_meta:
                     logger.info(
                         "[Hydrogen] model=%s cancelled after %.2fs%s",
@@ -2152,7 +2228,7 @@ class WinGeminiAPIEngine:
                         time.monotonic() - start_ts,
                         inline_log_summary,
                     )
-                return ""
+                return "", meta
             now_model = time.monotonic()
             total_rem = overall_deadline - now_model
             if total_rem <= 0:
@@ -2163,10 +2239,15 @@ class WinGeminiAPIEngine:
             last_model = target_model
             if model_idx > 0:
                 self._bus_set_thinking(model=target_model)
-            if model_idx == 0:
-                model_init_budget = min(total_rem, init_budget_s)
+            has_next_model = model_idx + 1 < len(candidate_models)
+            base_cap = init_budget_s if model_idx == 0 else _HYDROGEN_FALLBACK_INIT_BUDGET_S
+            if has_next_model:
+                avail_before_final = max(0.2, total_rem - final_reserve_s)
+                pre_final_left = len(candidate_models) - 1 - model_idx
+                fair_slice = avail_before_final / max(1, pre_final_left)
+                model_init_budget = min(total_rem, base_cap, fair_slice)
             else:
-                model_init_budget = min(total_rem, _HYDROGEN_FALLBACK_INIT_BUDGET_S)
+                model_init_budget = min(total_rem, base_cap)
             model_initial_deadline = now_model + model_init_budget
 
             payload = self._build_payload_for_model(
@@ -2178,12 +2259,11 @@ class WinGeminiAPIEngine:
             )
             url = f"{GEMINI_API_BASE}/{target_model}:streamGenerateContent?alt=sse"
             attempted: set[str] = set()
-            has_next_model = model_idx + 1 < len(candidate_models)
             saw_model_failover = False
 
             for attempt_idx in range(total_keys):
                 if _is_cancelled():
-                    self.last_call_meta = {
+                    meta = {
                         "model": target_model,
                         "thinking_level": resolved_level,
                         "use_search": bool(use_search),
@@ -2193,6 +2273,7 @@ class WinGeminiAPIEngine:
                         "partial": False,
                         "error": "interrupted",
                     }
+                    self.last_call_meta = dict(meta)
                     if inline_image_meta:
                         logger.info(
                             "[Hydrogen] model=%s cancelled after %.2fs%s",
@@ -2200,7 +2281,7 @@ class WinGeminiAPIEngine:
                             time.monotonic() - start_ts,
                             inline_log_summary,
                         )
-                    return ""
+                    return "", meta
                 rem_initial = model_initial_deadline - time.monotonic()
                 if rem_initial <= 0 or (
                     attempt_idx > 0 and rem_initial < min(_MIN_HYDROGEN_RETRY_BUDGET_S, model_init_budget * 0.25)
@@ -2258,7 +2339,7 @@ class WinGeminiAPIEngine:
                     final_reply, emitted_audio, fail_reason, has_visible_output, first_token_ts = await task
                 except asyncio.CancelledError:
                     if _is_cancelled():
-                        self.last_call_meta = {
+                        meta = {
                             "model": target_model,
                             "thinking_level": resolved_level,
                             "use_search": bool(use_search),
@@ -2268,6 +2349,7 @@ class WinGeminiAPIEngine:
                             "partial": False,
                             "error": "interrupted",
                         }
+                        self.last_call_meta = dict(meta)
                         if inline_image_meta:
                             logger.info(
                                 "[Hydrogen] model=%s cancelled after %.2fs%s",
@@ -2275,7 +2357,7 @@ class WinGeminiAPIEngine:
                                 time.monotonic() - start_ts,
                                 inline_log_summary,
                             )
-                        return ""
+                        return "", meta
                     raise
                 except (httpx.HTTPError, TimeoutError, OSError) as exc:
                     last_reason = type(exc).__name__
@@ -2308,7 +2390,7 @@ class WinGeminiAPIEngine:
                         self._active_task = None
 
                 if cancel_event is not None and cancel_event.is_set():
-                    self.last_call_meta = {
+                    meta = {
                         "model": target_model,
                         "thinking_level": resolved_level,
                         "use_search": bool(use_search),
@@ -2318,6 +2400,7 @@ class WinGeminiAPIEngine:
                         "partial": False,
                         "error": "interrupted",
                     }
+                    self.last_call_meta = dict(meta)
                     if inline_image_meta:
                         logger.info(
                             "[Hydrogen] model=%s cancelled after %.2fs%s",
@@ -2325,7 +2408,7 @@ class WinGeminiAPIEngine:
                             time.monotonic() - start_ts,
                             inline_log_summary,
                         )
-                    return ""
+                    return "", meta
 
                 now_done = time.monotonic()
                 elapsed_total = now_done - start_ts
@@ -2333,13 +2416,14 @@ class WinGeminiAPIEngine:
 
                 if fail_reason is None:
                     self._mark_success(key, model_name=target_model)
-                    if use_search:
+                    if use_search and self._model_search_cooldown_until.get((target_model, True), 0.0) <= now_done:
                         self._model_search_cooldown_until.pop((target_model, True), None)
-                    self._model_cooldown_until.pop(target_model, None)
+                    if self._model_cooldown_until.get(target_model, 0.0) <= now_done:
+                        self._model_cooldown_until.pop(target_model, None)
                     if not stateless:
                         self._record_history_turn(text, final_reply, attached_image=attached_image)
                     self.last_used_ts = now_done
-                    self.last_call_meta = {
+                    meta = {
                         "model": target_model,
                         "thinking_level": resolved_level,
                         "use_search": bool(use_search),
@@ -2349,6 +2433,7 @@ class WinGeminiAPIEngine:
                         "partial": False,
                         "error": None,
                     }
+                    self.last_call_meta = dict(meta)
                     if target_model != self.model:
                         logger.info(
                             "[Hydrogen] model=%s (fallback from %s) thinking=%s search=%s attempts=%d first_token=%.2fs elapsed=%.2fs chars=%d%s",
@@ -2374,16 +2459,17 @@ class WinGeminiAPIEngine:
                             len(final_reply),
                             inline_log_summary,
                         )
-                    return final_reply
+                    return final_reply, meta
 
                 if has_visible_output or emitted_audio:
-                    if use_search:
+                    if use_search and self._model_search_cooldown_until.get((target_model, True), 0.0) <= now_done:
                         self._model_search_cooldown_until.pop((target_model, True), None)
-                    self._model_cooldown_until.pop(target_model, None)
+                    if self._model_cooldown_until.get(target_model, 0.0) <= now_done:
+                        self._model_cooldown_until.pop(target_model, None)
                     if not stateless:
                         self._record_history_turn(text, final_reply, attached_image=attached_image)
                     self.last_used_ts = now_done
-                    self.last_call_meta = {
+                    meta = {
                         "model": target_model,
                         "thinking_level": resolved_level,
                         "use_search": bool(use_search),
@@ -2393,6 +2479,7 @@ class WinGeminiAPIEngine:
                         "partial": True,
                         "error": fail_reason,
                     }
+                    self.last_call_meta = dict(meta)
                     logger.warning(
                         "[Hydrogen] partial response preserved after %s (model=%s thinking=%s first_token=%.2fs elapsed=%.2fs chars=%d%s; no fallback)",
                         fail_reason,
@@ -2403,7 +2490,7 @@ class WinGeminiAPIEngine:
                         len(final_reply),
                         inline_log_summary,
                     )
-                    return final_reply
+                    return final_reply, meta
 
                 last_reason = fail_reason
                 is_model_fail = has_fallback_chain and self._is_model_failover_reason(fail_reason)
@@ -2435,7 +2522,7 @@ class WinGeminiAPIEngine:
                     saw_model_failover = True
                     break
                 if fail_reason in {"HTTP 400", "HTTP 404"}:
-                    self.last_call_meta = {
+                    meta = {
                         "model": target_model,
                         "thinking_level": resolved_level,
                         "use_search": bool(use_search),
@@ -2445,13 +2532,14 @@ class WinGeminiAPIEngine:
                         "partial": False,
                         "error": fail_reason,
                     }
+                    self.last_call_meta = dict(meta)
                     raise HydrogenUnavailableError(fail_reason)
 
             if not saw_model_failover or not has_next_model:
                 break
 
         elapsed_total = time.monotonic() - start_ts
-        self.last_call_meta = {
+        meta = {
             "model": last_model,
             "thinking_level": resolved_level,
             "use_search": bool(use_search),
@@ -2461,7 +2549,48 @@ class WinGeminiAPIEngine:
             "partial": False,
             "error": last_reason,
         }
+        self.last_call_meta = dict(meta)
         raise HydrogenUnavailableError(f"Hydrogen unavailable ({last_reason})")
+
+    async def ask_with_ephemeral_image_result(
+        self,
+        prompt: str,
+        png_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        cancel_event: Optional[threading.Event] = None,
+        speak: bool = False,
+        timeout_s: Optional[float] = None,
+        initial_timeout_s: Optional[float] = None,
+        use_search: bool = False,
+        thinking_level: Optional[str] = None,
+        stateless: bool = True,
+        context_prefix: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Submit an ephemeral image and return text plus request-local model metadata."""
+        reply, meta = await self._send_prompt_with_meta(
+            prompt,
+            speak=speak,
+            timeout_s=timeout_s,
+            initial_timeout_s=initial_timeout_s,
+            image_bytes=png_bytes,
+            image_mime=mime_type,
+            use_search=use_search,
+            thinking_level=thinking_level,
+            stateless=stateless,
+            context_prefix=context_prefix,
+            cancel_event=cancel_event,
+        )
+        return {
+            "text": reply,
+            "model": meta.get("model", self.model),
+            "meta": dict(meta),
+            "partial": bool(meta.get("partial", False)),
+            "error": meta.get("error"),
+            "attempts": int(meta.get("attempts", 0)),
+            "elapsed_s": float(meta.get("elapsed_s", 0.0)),
+            "first_token_s": meta.get("first_token_s"),
+        }
 
     async def ask_with_ephemeral_image(
         self,

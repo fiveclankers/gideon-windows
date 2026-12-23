@@ -15,7 +15,12 @@ from transcript_cleanup_win import (
     CandidateSpec,
     CleanupConfig,
     DEFAULT_EVAL_CORPUS,
+    DEFAULT_GEMINI_CLEANUP_MODEL,
     SinglePasteGuard,
+    _GEMINI_CLEANUP_COOLDOWNS,
+    _GEMINI_CLEANUP_STRIKES,
+    _build_default_cloud_backend,
+    _post_gemini_generate,
     build_cleanup_prompt,
     classify_cleanup_bypass,
     cleanup_transcript,
@@ -866,6 +871,104 @@ class TestDaemonCleanupAndHudWiring(unittest.TestCase):
             launched_cmd = mock_popen.call_args.args[0]
             self.assertIn("--hud-style", launched_cmd)
             self.assertEqual(launched_cmd[launched_cmd.index("--hud-style") + 1], "compact_bottom")
+
+
+class TestGemmaCloudCleanupDefaults(unittest.TestCase):
+    def setUp(self) -> None:
+        _GEMINI_CLEANUP_COOLDOWNS.clear()
+        _GEMINI_CLEANUP_STRIKES.clear()
+
+    def tearDown(self) -> None:
+        _GEMINI_CLEANUP_COOLDOWNS.clear()
+        _GEMINI_CLEANUP_STRIKES.clear()
+
+    def test_default_cloud_prefers_gemma_4_31b_it_over_groq(self) -> None:
+        self.assertEqual(DEFAULT_GEMINI_CLEANUP_MODEL, "gemma-4-31b-it")
+        built = _build_default_cloud_backend(
+            {"GEMINI_API_KEY": "k1", "GROQ_API_KEY": "gsk_1"},
+            "",
+            allow_key_file=False,
+        )
+        self.assertIsNotNone(built)
+        _fn, model = built  # type: ignore[misc]
+        self.assertEqual(model, "gemma-4-31b-it")
+
+        # Falls back to Groq when Gemini key is unconfigured
+        groq_built = _build_default_cloud_backend(
+            {"GROQ_API_KEY": "gsk_1"},
+            "",
+            allow_key_file=False,
+        )
+        self.assertIsNotNone(groq_built)
+        self.assertEqual(groq_built[1], "qwen/qwen3-32b")  # type: ignore[index]
+
+    def test_gemini_cleanup_payload_sets_minimal_thinking_and_filters_thought_parts(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        captured: dict = {}
+        fake_resp = MagicMock(status_code=200, headers={})
+        fake_resp.raise_for_status.return_value = None
+        fake_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "thinking scratchpad"},
+                            {"text": "Cleaned sentence."},
+                        ]
+                    }
+                }
+            ]
+        }
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+
+        def _post(url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            return fake_resp
+
+        fake_client.post.side_effect = _post
+
+        with patch("transcript_cleanup_win.httpx.Client", return_value=fake_client):
+            out = _post_gemini_generate("gemma-4-31b-it", "sys", "cleaned sentence", 2.5, "rest-key-1")
+
+        self.assertEqual(out, "Cleaned sentence.")
+        self.assertIn("gemma-4-31b-it:generateContent", captured["url"])
+        self.assertEqual(captured["headers"]["x-goog-api-key"], "rest-key-1")
+        gen_cfg = captured["json"]["generationConfig"]
+        self.assertEqual(gen_cfg["temperature"], 0.0)
+        self.assertEqual(gen_cfg["thinkingConfig"], {"thinkingLevel": "minimal"})
+        self.assertIn("maxOutputTokens", gen_cfg)
+
+    def test_gemini_cleanup_429_cools_key_and_falls_over_to_groq(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        import httpx
+
+        fake_resp = MagicMock(status_code=429, headers={"Retry-After": "30"})
+        fake_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "429", request=MagicMock(), response=fake_resp
+        )
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.__exit__.return_value = False
+        fake_client.post.return_value = fake_resp
+
+        with patch("transcript_cleanup_win.httpx.Client", return_value=fake_client):
+            with self.assertRaises(httpx.HTTPStatusError):
+                _post_gemini_generate("gemma-4-31b-it", "sys", "user", 2.5, "k1")
+
+        # Now k1 is cooling down -> cloud selection skips Gemini and picks Groq
+        built = _build_default_cloud_backend(
+            {"GEMINI_API_KEY": "k1", "GROQ_API_KEY": "gsk_1"},
+            "",
+            allow_key_file=False,
+        )
+        self.assertIsNotNone(built)
+        self.assertEqual(built[1], "qwen/qwen3-32b")  # type: ignore[index]
 
 
 if __name__ == "__main__":

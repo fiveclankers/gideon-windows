@@ -68,6 +68,67 @@ LIVE_WS_URL_TEMPLATE = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
 )
+LIVE_INTERACTIONS_WS_URL = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+
+LIVE_MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "gemini-4-live": {
+        "label": "gemini-4-live (Default)",
+        "transport": "bidi",
+        "rpd": None,
+        "skip_model_role_seed": False,
+        "allow_prewarm": True,
+    },
+    "gemini-live-1": {
+        "label": "gemini-live-1 (20 RPD)",
+        "transport": "bidi",
+        "rpd": 20,
+        "skip_model_role_seed": True,
+        "allow_prewarm": False,
+    },
+    "gemini-live-duplex-1": {
+        "label": "gemini-live-duplex-1 (5 RPD)",
+        "transport": "interactions_live",
+        "rpd": 5,
+        "skip_model_role_seed": True,
+        "allow_prewarm": False,
+    },
+}
+LIVE_MODELS: tuple[str, ...] = tuple(LIVE_MODEL_CATALOG.keys())
+_LIVE_MODEL_MAP: dict[str, str] = {m.lower(): m for m in LIVE_MODELS}
+_TRANSIENT_OVERLOAD_COOLDOWN_S = 5.0
+
+
+class _LiveSetupError(RuntimeError):
+    """Structured error raised when a Live setup frame contains an ``error`` object."""
+
+    def __init__(self, payload: Any) -> None:
+        self.payload = payload
+        code: Optional[int] = None
+        msg = ""
+        if isinstance(payload, dict):
+            raw_code = payload.get("code") or payload.get("status")
+            if isinstance(raw_code, int):
+                code = raw_code
+            elif isinstance(raw_code, str) and raw_code.isdigit():
+                code = int(raw_code)
+            msg = str(payload.get("message") or payload.get("status") or payload)
+        else:
+            msg = str(payload or "Live setup error")
+        self.status_code = code
+        super().__init__(msg)
+
+
+def get_live_model_spec(model: str) -> dict[str, Any]:
+    """Return a copy of the capability specification for a supported Live model."""
+    cleaned = str(model or "").strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    canonical = _LIVE_MODEL_MAP.get(cleaned.lower())
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported Live model {model!r}; choose from {', '.join(LIVE_MODELS)}"
+        )
+    return dict(LIVE_MODEL_CATALOG[canonical])
 
 NON_BLOCKING_TOOLS: frozenset[str] = frozenset({"ask_codex", "ask_gideon", "window_control", "open_local_file", "launch_app"})
 
@@ -346,11 +407,20 @@ TOOL_STATUS_LABELS: dict[str, str] = {
 }
 
 
-def _normalize_live_model(raw: Optional[str]) -> str:
+def _normalize_live_model(raw: Optional[str], *, strict: bool = False) -> str:
     cleaned = str(raw or "").strip()
     if cleaned.startswith("models/"):
         cleaned = cleaned[len("models/") :]
-    return cleaned or DEFAULT_LIVE_MODEL
+    if not cleaned:
+        return DEFAULT_LIVE_MODEL
+    canonical = _LIVE_MODEL_MAP.get(cleaned.lower())
+    if canonical is not None:
+        return canonical
+    if strict:
+        raise ValueError(
+            f"Unsupported Live model {raw!r}; choose from {', '.join(LIVE_MODELS)}"
+        )
+    return DEFAULT_LIVE_MODEL
 
 
 def _normalize_live_voice(raw: Optional[str], *, strict: bool = False) -> str:
@@ -1746,6 +1816,8 @@ class WinGeminiLiveEngine:
         self._setup_complete = False
         self._reconnect_required = False
         self._reader_task: Optional[asyncio.Task[Any]] = None
+        self._preconnect_task: Optional[asyncio.Task[Any]] = None
+        self._next_connect_allowed_ts: float = 0.0
         self._turn_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
         self.resumption_handle: Optional[str] = None
@@ -1845,6 +1917,44 @@ class WinGeminiLiveEngine:
             self.resumption_handle = None
             self._resumption_key = ""
         return self._voice
+
+    def _is_interactions_live(self) -> bool:
+        try:
+            return get_live_model_spec(self.model).get("transport") == "interactions_live"
+        except ValueError:
+            return False
+
+    async def set_model(self, model: str) -> str:
+        """Validate and switch the Live model cleanly, preserving quota cooldowns."""
+        canonical = _normalize_live_model(model, strict=True)
+        if canonical == self.model:
+            return self.model
+
+        # Cancel any obsolete preconnect task before acquiring _connect_lock.
+        pre_task = self._preconnect_task
+        self._preconnect_task = None
+        if pre_task is not None and not pre_task.done() and pre_task is not asyncio.current_task():
+            pre_task.cancel()
+            await asyncio.gather(pre_task, return_exceptions=True)
+
+        async with self._connect_lock:
+            if canonical == self.model:
+                return self.model
+            self.model = canonical
+            await self._close_transport()
+            self.resumption_handle = None
+            self._resumption_key = ""
+            self._reconnect_required = False
+            self._last_active_window_context = ""
+            self._voice_turn_open = False
+            self._activity_open = False
+            self._turn_active = False
+            self._receiving_response = False
+            self._active_turn_epoch = None
+            self._phase = "IDLE"
+            self._clear_turn_queue()
+            # Quota cooldowns (_cooldown_until / _rate_limit_strikes) are intentionally preserved.
+        return self.model
 
     # ------------------------------------------------------------------
     # SignalBus helpers (tolerant of minimal test stubs)
@@ -1983,28 +2093,81 @@ class WinGeminiLiveEngine:
                 cooldown = _LIVE_KEY_COOLDOWN_ESCALATION_S[
                     min(strikes - 1, len(_LIVE_KEY_COOLDOWN_ESCALATION_S) - 1)
                 ]
-            self._cooldown_until[key] = time.monotonic() + cooldown
+            until = time.monotonic() + cooldown
+            self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), until)
+
+    def _mark_transient_overload(self, key: str) -> None:
+        if not key:
+            return
+        with self._key_lock:
+            until = time.monotonic() + _TRANSIENT_OVERLOAD_COOLDOWN_S
+            self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), until)
 
     def _mark_success(self, key: str) -> None:
         if not key:
             return
         with self._key_lock:
-            self._rate_limit_strikes.pop(key, None)
+            now = time.monotonic()
+            if self._cooldown_until.get(key, 0.0) <= now:
+                self._rate_limit_strikes.pop(key, None)
+                self._cooldown_until.pop(key, None)
 
     @staticmethod
     def _is_rate_limit_error(exc: BaseException, *, close_code: Optional[int] = None) -> bool:
-        if close_code in {1011, 4429}:
+        if close_code == 4429:
             return True
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        if status in {429, 503}:
+        if status is None and isinstance(exc, _LiveSetupError):
+            status = exc.status_code
+        if status == 429:
             return True
         rcvd = getattr(exc, "rcvd", None)
         reason = getattr(rcvd, "reason", None) or ""
         msg = f"{exc} {reason}".lower()
         return any(
             tok in msg
-            for tok in ("429", "1011", "quota", "resource_exhausted", "rate limit", "too many requests")
+            for tok in ("429", "quota", "resource_exhausted", "rate limit", "too many requests")
         )
+
+    @staticmethod
+    def _is_transient_overload_error(exc: BaseException, *, close_code: Optional[int] = None) -> bool:
+        if close_code == 1011:
+            return True
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is None and isinstance(exc, _LiveSetupError):
+            status = exc.status_code
+        if status in {502, 503, 504}:
+            return True
+        rcvd = getattr(exc, "rcvd", None)
+        reason = getattr(rcvd, "reason", None) or ""
+        msg = f"{exc} {reason}".lower()
+        return any(tok in msg for tok in ("overloaded", "unavailable", "internal error", "503"))
+
+    @staticmethod
+    def _is_stale_handle_error(exc: BaseException, *, close_code: Optional[int] = None) -> bool:
+        rcvd = getattr(exc, "rcvd", None)
+        reason = getattr(rcvd, "reason", None) or ""
+        msg = f"{exc} {reason}".lower()
+        if any(
+            tok in msg
+            for tok in (
+                "session not found",
+                "invalid handle",
+                "handle expired",
+                "stale handle",
+                "resumption",
+            )
+        ):
+            return True
+        return close_code == 1008 and ("session" in msg or "handle" in msg)
+
+    @staticmethod
+    def _sanitize_ws_text(raw: Any, max_len: int = 200) -> str:
+        text = str(raw or "")
+        text = re.sub(r"([?&]key=)[^&\s\"']+", r"\1***", text, flags=re.IGNORECASE)
+        text = re.sub(r"\bAIza[0-9A-Za-z\-_]{16,}\b", "[REDACTED]", text)
+        text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", text).strip()
+        return text[:max_len]
 
     @staticmethod
     def _format_ws_error(exc: BaseException, *, ws: Any = None) -> str:
@@ -2012,17 +2175,21 @@ class WinGeminiLiveEngine:
         code = getattr(rcvd, "code", None) or getattr(ws, "close_code", None)
         reason = getattr(rcvd, "reason", None)
         status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is None and isinstance(exc, _LiveSetupError):
+            status = exc.status_code
         parts = [type(exc).__name__]
         if status is not None:
             parts.append(f"http={status}")
         if code is not None:
             parts.append(f"code={code}")
         if reason:
-            parts.append(f"reason={reason!r}")
+            safe_reason = WinGeminiLiveEngine._sanitize_ws_text(reason)
+            if safe_reason:
+                parts.append(f"reason={safe_reason!r}")
         if code is None and status is None:
-            raw_msg = re.sub(r"([?&]key=)[^&\s]+", r"\1***", str(exc or "").strip())
+            raw_msg = WinGeminiLiveEngine._sanitize_ws_text(exc)
             if raw_msg:
-                parts.append(raw_msg[:200])
+                parts.append(raw_msg)
         return " ".join(parts)
 
     # ------------------------------------------------------------------
@@ -2074,6 +2241,140 @@ class WinGeminiLiveEngine:
                 "tools": [{"functionDeclarations": build_live_tool_declarations()}],
             }
         }
+
+    def _build_interactions_setup_payload(self) -> dict[str, Any]:
+        return {
+            "interaction.create": {
+                "model": f"models/{self.model}",
+                "systemInstruction": build_live_system_instruction(),
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "temperature": self.temperature,
+                    "topP": DEFAULT_LIVE_TOP_P,
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": self._voice,
+                            }
+                        }
+                    },
+                },
+                "tools": [{"functionDeclarations": build_live_tool_declarations()}],
+            }
+        }
+
+    async def _send_interactions_setup(self, ws: Any) -> None:
+        await self._send_json(ws, self._build_interactions_setup_payload())
+
+    @staticmethod
+    def _translate_interactions_event(msg: dict[str, Any]) -> dict[str, Any]:
+        """Translate Live Interactions WebSocket events into the engine's internal frame format."""
+        if "serverContent" in msg or "toolCall" in msg or "toolCallCancellation" in msg:
+            return msg
+        ev_type = str(msg.get("type") or msg.get("event") or "").strip()
+        if ev_type in {"interaction.output.audio", "output.audio"}:
+            audio = msg.get("audio") if isinstance(msg.get("audio"), dict) else msg
+            data_b64 = audio.get("data")
+            mime = str(audio.get("mimeType") or audio.get("mime_type") or f"audio/pcm;rate={LIVE_SAMPLE_RATE_OUT}")
+            if isinstance(data_b64, str) and data_b64:
+                return {
+                    "serverContent": {
+                        "modelTurn": {"parts": [{"inlineData": {"mimeType": mime, "data": data_b64}}]}
+                    }
+                }
+            return {}
+        if ev_type in {"interaction.output.transcript", "output.transcript"}:
+            txt = msg.get("text")
+            if isinstance(txt, str) and txt:
+                return {"serverContent": {"outputTranscription": {"text": txt}}}
+            return {}
+        if ev_type in {"interaction.input.transcript", "input.transcript"}:
+            txt = msg.get("text")
+            if isinstance(txt, str) and txt:
+                return {"serverContent": {"inputTranscription": {"text": txt}}}
+            return {}
+        if ev_type in {"interaction.tool_call", "tool_call"}:
+            calls = msg.get("functionCalls") or msg.get("calls")
+            if isinstance(calls, list):
+                return {"toolCall": {"functionCalls": calls}}
+            if isinstance(msg.get("call"), dict):
+                return {"toolCall": {"functionCalls": [msg["call"]]}}
+            return {}
+        if ev_type in {"interaction.interrupted", "interrupted"}:
+            return {"serverContent": {"interrupted": True}}
+        if ev_type in {"interaction.turn_complete", "interaction.completed", "turn_complete"}:
+            return {"serverContent": {"turnComplete": True}}
+        if "interaction.output.audio" in msg and isinstance(msg["interaction.output.audio"], dict):
+            audio = msg["interaction.output.audio"]
+            data_b64 = audio.get("data")
+            mime = str(audio.get("mimeType") or audio.get("mime_type") or f"audio/pcm;rate={LIVE_SAMPLE_RATE_OUT}")
+            if isinstance(data_b64, str) and data_b64:
+                return {
+                    "serverContent": {
+                        "modelTurn": {"parts": [{"inlineData": {"mimeType": mime, "data": data_b64}}]}
+                    }
+                }
+        if "interaction.output.transcript" in msg:
+            raw_t = msg["interaction.output.transcript"]
+            txt = raw_t.get("text") if isinstance(raw_t, dict) else raw_t
+            if isinstance(txt, str) and txt:
+                return {"serverContent": {"outputTranscription": {"text": txt}}}
+        if "interaction.input.transcript" in msg:
+            raw_t = msg["interaction.input.transcript"]
+            txt = raw_t.get("text") if isinstance(raw_t, dict) else raw_t
+            if isinstance(txt, str) and txt:
+                return {"serverContent": {"inputTranscription": {"text": txt}}}
+        if "interaction.turn_complete" in msg:
+            return {"serverContent": {"turnComplete": True}}
+        if "interaction.interrupted" in msg:
+            return {"serverContent": {"interrupted": True}}
+        return msg
+
+    async def _connect_interactions_live(self, key: str) -> tuple[Any, Any]:
+        """Connect a Duplex model strictly to ``v1beta/interactions/live`` (never BidiGenerateContent)."""
+        url = f"{LIVE_INTERACTIONS_WS_URL}?key={key}"
+        ws = None
+        cm = None
+        self._connecting_key = key
+        try:
+            ws, cm = await self._open_ws(url)
+            await self._send_interactions_setup(ws)
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                rem = max(0.1, deadline - time.monotonic())
+                raw = await asyncio.wait_for(self._read_next_frame(ws), timeout=rem)
+                msg = self._decode_frame(raw)
+                if msg is None:
+                    continue
+                if "error" in msg:
+                    raise _LiveSetupError(msg["error"])
+                ev_type = str(msg.get("type") or msg.get("event") or "").strip()
+                if (
+                    "setupComplete" in msg
+                    or "interaction.created" in msg
+                    or "interaction.ready" in msg
+                    or ev_type in {"interaction.created", "interaction.ready", "setupComplete"}
+                ):
+                    ready = True
+                    break
+            if not ready:
+                raise TimeoutError("Timed out waiting for interactions/live ready frame")
+            return ws, cm
+        except BaseException:
+            if cm is not None:
+                try:
+                    await cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            elif ws is not None and hasattr(ws, "close"):
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self._connecting_key = ""
 
     async def _send_json(self, ws: Any, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, ensure_ascii=False)
@@ -2213,7 +2514,10 @@ class WinGeminiLiveEngine:
             is_rl = self._is_rate_limit_error(exc, close_code=close_code)
             if is_rl:
                 self._mark_rate_limited(self._active_key)
-                logger.warning("Live WS reader closed with rate-limit/server error (%s)", error_msg)
+                logger.warning("Live WS reader closed with rate-limit error (%s)", error_msg)
+            elif self._is_transient_overload_error(exc, close_code=close_code):
+                self._mark_transient_overload(self._active_key)
+                logger.warning("Live WS reader closed with transient overload (%s)", error_msg)
             elif close_code in {1000, 1001} or "inactivity" in close_reason.lower():
                 logger.info("Live WS reader closed cleanly (%s)", error_msg)
             else:
@@ -2235,6 +2539,15 @@ class WinGeminiLiveEngine:
     async def _dispatch_incoming_raw(self, raw: Any) -> None:
         msg = self._decode_frame(raw)
         if msg is None:
+            return
+        if self._is_interactions_live():
+            msg = self._translate_interactions_event(msg)
+            if not msg:
+                return
+        if "error" in msg:
+            err_msg = self._sanitize_ws_text(msg.get("error"))
+            logger.warning("Live WS error frame received (%s)", err_msg)
+            await self._turn_queue.put({"_ws_closed": True, "close_code": None, "error": err_msg})
             return
         if self._handle_session_control_frame(msg):
             return
@@ -2370,7 +2683,7 @@ class WinGeminiLiveEngine:
         await self._turn_queue.put(msg)
 
     async def ensure_connected(self) -> bool:
-        """Ensure an authenticated, setup-complete Live WebSocket session is open."""
+        """Ensure an authenticated, setup-complete Live session is open on the model's transport."""
         async with self._connect_lock:
             if self._reconnect_required:
                 await self._close_transport()
@@ -2379,6 +2692,14 @@ class WinGeminiLiveEngine:
                 return True
             if self._ws is not None:
                 await self._close_transport()
+
+            spec = get_live_model_spec(self.model) if self.model in _LIVE_MODEL_MAP else {
+                "transport": "bidi",
+                "skip_model_role_seed": False,
+                "allow_prewarm": True,
+            }
+            use_interactions = spec.get("transport") == "interactions_live"
+            skip_seed = bool(spec.get("skip_model_role_seed", False))
 
             attempted: set[str] = set()
             last_error = "No Gemini API keys available"
@@ -2391,6 +2712,42 @@ class WinGeminiLiveEngine:
                 if not key:
                     break
                 attempted.add(key)
+
+                if use_interactions:
+                    # Duplex models are 5 RPD on interactions/live: never send resumption handles,
+                    # never send model-role fewshot seeds, and never do speculative retries.
+                    self.resumption_handle = None
+                    self._resumption_key = ""
+                    try:
+                        ws, cm = await self._connect_interactions_live(key)
+                        self._ws = ws
+                        self._ws_cm = cm
+                        self._active_key = key
+                        self._connecting_key = ""
+                        self._setup_complete = True
+                        self._connection_gen += 1
+                        self._activity_open = False
+                        self.last_used_ts = time.monotonic()
+                        self._set_drain_aborted(False)
+                        self._server_turn_open = False
+                        self._trailing_turn_complete_deadline = 0.0
+                        self._clear_turn_queue()
+                        self._reader_task = asyncio.create_task(self._ws_reader_loop(ws))
+                        return True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        err_detail = self._format_ws_error(exc)
+                        last_error = err_detail
+                        rcvd = getattr(exc, "rcvd", None)
+                        close_code = getattr(rcvd, "code", None)
+                        if self._is_rate_limit_error(exc, close_code=close_code):
+                            self._mark_rate_limited(key)
+                        elif self._is_transient_overload_error(exc, close_code=close_code):
+                            self._mark_transient_overload(key)
+                        logger.warning("Live interactions connect failed (%s)", err_detail)
+                        break
+
                 if self.resumption_handle and self._resumption_key and self._resumption_key != key:
                     # Resumption handles are scoped to the key/session that issued them.
                     self.resumption_handle = None
@@ -2413,6 +2770,8 @@ class WinGeminiLiveEngine:
                             msg = self._decode_frame(raw)
                             if msg is None:
                                 continue
+                            if "error" in msg:
+                                raise _LiveSetupError(msg["error"])
                             self._handle_session_control_frame(msg)
                             if "setupComplete" in msg:
                                 setup_ok = True
@@ -2421,7 +2780,7 @@ class WinGeminiLiveEngine:
                         if not setup_ok:
                             raise TimeoutError("Timed out waiting for setupComplete")
 
-                        if not used_handle:
+                        if not used_handle and not skip_seed:
                             await self._send_json(
                                 ws,
                                 {
@@ -2440,7 +2799,6 @@ class WinGeminiLiveEngine:
                         self._connection_gen += 1
                         self._activity_open = False
                         self.last_used_ts = time.monotonic()
-                        self._mark_success(key)
                         self._set_drain_aborted(False)
                         self._server_turn_open = False
                         self._trailing_turn_complete_deadline = 0.0
@@ -2467,8 +2825,11 @@ class WinGeminiLiveEngine:
                         rcvd = getattr(exc, "rcvd", None)
                         close_code = getattr(rcvd, "code", None) or getattr(ws, "close_code", None)
                         is_rl = self._is_rate_limit_error(exc, close_code=close_code)
+                        is_overload = (not is_rl) and self._is_transient_overload_error(exc, close_code=close_code)
                         if is_rl:
                             self._mark_rate_limited(key)
+                        elif is_overload:
+                            self._mark_transient_overload(key)
                         if cm is not None:
                             try:
                                 await cm.__aexit__(None, None, None)
@@ -2483,14 +2844,20 @@ class WinGeminiLiveEngine:
                         if used_handle:
                             self.resumption_handle = None
                             self._resumption_key = ""
-                            if not is_rl and _attempt_with_key == 0:
-                                # Stale/expired resumption handle on this key: retry immediately fresh.
+                            if (
+                                not is_rl
+                                and not is_overload
+                                and _attempt_with_key == 0
+                                and self._is_stale_handle_error(exc, close_code=close_code)
+                            ):
+                                # Identified stale/expired resumption handle on this key: retry immediately fresh.
                                 continue
                         # Rotating to another key must start a fresh session
                         self.resumption_handle = None
                         self._resumption_key = ""
                         break
 
+            self._next_connect_allowed_ts = time.monotonic() + 2.0
             self.last_turn_meta = {
                 "model": self.model,
                 "voice": self._voice,
@@ -2501,8 +2868,20 @@ class WinGeminiLiveEngine:
             return False
 
     async def preconnect(self) -> bool:
-        """Pre-warm the Live WebSocket session (e.g. on Alt-down during PTT ack)."""
-        return await self.ensure_connected()
+        """Pre-warm the Live WebSocket session when the active model permits prewarming."""
+        try:
+            spec = get_live_model_spec(self.model)
+        except ValueError:
+            return False
+        if not spec.get("allow_prewarm", False):
+            return False
+        task = asyncio.create_task(self.ensure_connected())
+        self._preconnect_task = task
+        try:
+            return await task
+        finally:
+            if self._preconnect_task is task:
+                self._preconnect_task = None
 
     # ------------------------------------------------------------------
     # Turn lifecycle (Voice, Text, Proactive System Event)
@@ -2787,18 +3166,19 @@ class WinGeminiLiveEngine:
             self._bus_set("listening", transcript="", reply="")
         ctx = str(active_window_context or "").strip()
         try:
-            if ctx and ctx != self._last_active_window_context and self.is_connected:
-                self._last_active_window_context = ctx
-                await self._send_json(
-                    self._ws,
-                    {
-                        "clientContent": {
-                            "turns": [{"role": "user", "parts": [{"text": f"[Active window: {ctx}]"}]}],
-                            "turnComplete": False,
-                        }
-                    },
-                )
-            await self._send_json(self._ws, {"realtimeInput": {"activityStart": {}}})
+            if not self._is_interactions_live():
+                if ctx and ctx != self._last_active_window_context and self.is_connected:
+                    self._last_active_window_context = ctx
+                    await self._send_json(
+                        self._ws,
+                        {
+                            "clientContent": {
+                                "turns": [{"role": "user", "parts": [{"text": f"[Active window: {ctx}]"}]}],
+                                "turnComplete": False,
+                            }
+                        },
+                    )
+                await self._send_json(self._ws, {"realtimeInput": {"activityStart": {}}})
             self._activity_open = True
             self.last_used_ts = time.monotonic()
         except Exception as exc:
@@ -2822,17 +3202,23 @@ class WinGeminiLiveEngine:
             return False
         b64 = base64.b64encode(pcm_16k_bytes).decode("ascii")
         try:
-            await self._send_json(
-                self._ws,
-                {
+            if self._is_interactions_live():
+                payload = {
+                    "interaction.input.audio": {
+                        "mimeType": f"audio/pcm;rate={LIVE_SAMPLE_RATE_IN}",
+                        "data": b64,
+                    }
+                }
+            else:
+                payload = {
                     "realtimeInput": {
                         "audio": {
                             "mimeType": f"audio/pcm;rate={LIVE_SAMPLE_RATE_IN}",
                             "data": b64,
                         }
                     }
-                },
-            )
+                }
+            await self._send_json(self._ws, payload)
             self._pcm_bytes_sent += len(pcm_16k_bytes)
             self.last_used_ts = time.monotonic()
             return True
@@ -2949,7 +3335,12 @@ class WinGeminiLiveEngine:
             self._bus_set("thinking", transcript="".join(self._turn_input_parts).strip(), reply="")
         if self._activity_open:
             try:
-                await self._send_json(self._ws, {"realtimeInput": {"activityEnd": {}}})
+                end_payload = (
+                    {"interaction.input.end": {}}
+                    if self._is_interactions_live()
+                    else {"realtimeInput": {"activityEnd": {}}}
+                )
+                await self._send_json(self._ws, end_payload)
             except Exception as exc:
                 finished_epoch = self._active_turn_epoch
                 self._activity_open = False
@@ -3067,19 +3458,25 @@ class WinGeminiLiveEngine:
             self._phase = "RESPONDING"
             try:
                 self._server_turn_open = True
-                await self._send_json(
-                    self._ws,
-                    {
+                if self._is_interactions_live():
+                    turn_payload: dict[str, Any] = {
+                        "interaction.input": {
+                            "turns": [{"role": "user", "parts": parts}],
+                            "turnComplete": True,
+                        }
+                    }
+                else:
+                    turn_payload = {
                         "clientContent": {
                             "turns": [{"role": "user", "parts": parts}],
                             "turnComplete": True,
                         }
-                    },
-                )
+                    }
+                await self._send_json(self._ws, turn_payload)
                 self.last_used_ts = time.monotonic()
             except Exception as exc:
                 await self._close_transport()
-                if attempt == 0 and allow_reconnect_retry:
+                if attempt == 0 and allow_reconnect_retry and not self._is_interactions_live():
                     self.resumption_handle = None
                     continue
                 failed_epoch = self._active_turn_epoch
@@ -3100,9 +3497,12 @@ class WinGeminiLiveEngine:
             if (
                 attempt == 0
                 and allow_reconnect_retry
+                and not self._is_interactions_live()
                 and summary.get("outcome") == "error"
                 and not summary.get("reply")
                 and summary.get("first_audio_s") is None
+                and not summary.get("tool_calls")
+                and not self._turn_tool_calls
             ):
                 await self._close_transport()
                 continue
@@ -3307,9 +3707,18 @@ class WinGeminiLiveEngine:
                 silent_flag[0] = False
 
         for mime_type, img_bytes in pending_images:
-            await self._send_json(
-                self._ws,
-                {
+            b64_img = base64.b64encode(img_bytes).decode("ascii")
+            if self._is_interactions_live():
+                img_payload: dict[str, Any] = {
+                    "interaction.input": {
+                        "media": {
+                            "mimeType": mime_type,
+                            "data": b64_img,
+                        }
+                    }
+                }
+            else:
+                img_payload = {
                     "clientContent": {
                         "turns": [
                             {
@@ -3318,7 +3727,7 @@ class WinGeminiLiveEngine:
                                     {
                                         "inlineData": {
                                             "mimeType": mime_type,
-                                            "data": base64.b64encode(img_bytes).decode("ascii"),
+                                            "data": b64_img,
                                         }
                                     }
                                 ],
@@ -3326,13 +3735,18 @@ class WinGeminiLiveEngine:
                         ],
                         "turnComplete": False,
                     }
-                },
-            )
+                }
+            await self._send_json(self._ws, img_payload)
 
         if responses:
             all_silent = all(r.get("scheduling") == "SILENT" for r in responses)
             self._server_turn_open = not (self._delegated_silence or all_silent)
-            await self._send_json(self._ws, {"toolResponse": {"functionResponses": responses}})
+            tool_resp_payload = (
+                {"interaction.tool_result": {"functionResponses": responses}}
+                if self._is_interactions_live()
+                else {"toolResponse": {"functionResponses": responses}}
+            )
+            await self._send_json(self._ws, tool_resp_payload)
 
     async def _collect_turn_response(self, *, timeout_s: float) -> dict[str, Any]:
         t_start = time.monotonic()
@@ -3606,6 +4020,8 @@ class WinGeminiLiveEngine:
         }
         if error:
             summary["error"] = error
+        if outcome == "ok" and self._active_key:
+            self._mark_success(self._active_key)
         self.last_turn_meta = dict(summary)
         self.last_used_ts = time.monotonic()
         return summary

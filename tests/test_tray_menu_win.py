@@ -282,7 +282,7 @@ class ProviderRolesTests(unittest.TestCase):
             self.assertEqual(reasoning["selection_source"], "default")
             self.assertEqual(
                 reasoning["automatic_fallback"],
-                ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gpt-6.1-terra"],
+                ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it", "gpt-6.1-terra"],
             )
 
         # Explicit GIDEON_REASONING_PROVIDER=codex promotes codex model to primary.
@@ -664,9 +664,37 @@ class MenuModelTests(unittest.TestCase):
         provider_ids = [c["value"] for c in by_id["providers_models"]["children"]]
         self.assertEqual(provider_ids, list(tray_menu_win.PROVIDER_ROLES))
 
+        # Live model radio items appear under Providers & Models -> Live.
+        live_sub = next(c for c in by_id["providers_models"]["children"] if c["id"] == "provider:live")
+        live_radios = [c for c in live_sub["children"] if c["kind"] == "radio"]
+        self.assertEqual(
+            [c["value"] for c in live_radios],
+            ["gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"],
+        )
+        self.assertEqual([c["value"] for c in live_radios if c["checked"]], ["gemini-4-live"])
+
         # Warm services submenu contains only provided installed services.
         svc_ids = [c["value"] for c in by_id["warm_services"]["children"]]
         self.assertEqual(svc_ids, ["codex", "hud"])
+
+    def test_stt_and_cleanup_chains_reflect_gemini_defaults(self) -> None:
+        report = tray_menu_win.inspect_provider_roles(
+            environ={
+                "GEMINI_API_KEY": "AIzaSyTEST_ONLY_000000000000",
+                "GROQ_API_KEY": "gsk_TEST_ONLY_0000000000",
+                "GIDEON_DICTATION_CLEANUP": "cloud",
+            },
+        )
+        stt = report["roles"]["transcription"]
+        self.assertEqual(stt["actual_active_model"], "gemini-transcribe-live-1")
+        self.assertEqual(
+            stt["automatic_fallback"],
+            ["gemini-transcribe-1", "whisper-large-v3 (groq)", "whisper.cpp"],
+        )
+        cleanup = report["roles"]["cleanup"]
+        self.assertEqual(cleanup["provider"], "gemini")
+        self.assertEqual(cleanup["actual_active_model"], "gemma-4-31b-it (gemini)")
+        self.assertEqual(cleanup["automatic_fallback"], ["qwen/qwen3-32b (groq)", "raw (passthrough)"])
 
 
 class _FakeMenuItem:

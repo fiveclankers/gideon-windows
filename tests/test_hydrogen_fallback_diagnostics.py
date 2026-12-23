@@ -521,5 +521,150 @@ class TestAgentEnvSanitization(unittest.TestCase):
             self.assertNotIn(secret_key, cleaned)
 
 
+class TestGemmaFallbackAndQuotaHygiene(unittest.TestCase):
+    def test_default_fallback_chain_includes_gemma_4_31b_it(self):
+        self.assertEqual(
+            engines_win.DEFAULT_HYDROGEN_FALLBACK_MODELS,
+            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"),
+        )
+
+    def test_gemma_payload_uses_minimal_thinking_preserves_system_instruction_and_omits_search(self):
+        eng = engines_win.WinGeminiAPIEngine(_Bus(), _TTS(), api_keys=("k1",), client=MagicMock())
+        payload = eng._build_payload_for_model(
+            "gemma-4-31b-it",
+            [{"text": "Hello Gemma"}],
+            resolved_level="high",
+            use_search=True,
+            stateless=True,
+        )
+        self.assertIn("systemInstruction", payload)
+        self.assertEqual(payload["generationConfig"], {"thinkingConfig": {"thinkingLevel": "minimal"}})
+        self.assertNotIn("tools", payload)
+
+    def test_gemma_skipped_when_use_search_true_and_reachable_when_false(self):
+        called_urls: list[str] = []
+
+        class _Resp:
+            def __init__(self, status_code: int, text: str = ""):
+                self.status_code = status_code
+                self.headers = {}
+                self._text = text
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def aread(self):
+                return b'{"error":{"message":"unavailable"}}'
+
+            async def aiter_lines(self):
+                if self._text:
+                    chunk = json.dumps({"candidates": [{"content": {"parts": [{"text": self._text}]}}]})
+                    yield f"data: {chunk}"
+
+        class _Client:
+            def stream(self, method, url, headers=None, json=None, timeout=None):
+                called_urls.append(url)
+                if "gemma-4-31b-it" in url:
+                    return _Resp(200, "Gemma answered.")
+                return _Resp(503)
+
+        # 1. use_search=False falls all the way through to gemma-4-31b-it
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            model="gemini-helium",
+            fallback_models=("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"),
+            api_keys=("k1", "k2"),
+            client=_Client(),
+        )
+        res = asyncio.run(eng.ask_with_ephemeral_image_result("What is this?", b"PNGDATA"))
+        self.assertEqual(res["text"], "Gemma answered.")
+        self.assertEqual(res["model"], "gemma-4-31b-it")
+        self.assertEqual(res["meta"]["model"], "gemma-4-31b-it")
+        self.assertTrue(any("gemma-4-31b-it" in u for u in called_urls))
+
+        # 2. use_search=True skips Gemma fallback automatically
+        called_urls.clear()
+        eng_search = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            model="gemini-helium",
+            fallback_models=("gemini-4-hydrogen", "gemma-4-31b-it"),
+            api_keys=("k1",),
+            client=_Client(),
+        )
+        with self.assertRaises(engines_win.HydrogenUnavailableError):
+            asyncio.run(eng_search.send_prompt("Latest news", speak=False, use_search=True))
+        self.assertFalse(any("gemma-4-31b-it" in u for u in called_urls))
+
+    def test_all_models_cooling_fails_fast_without_http_bypass(self):
+        class _FailIfCalled:
+            def stream(self, *args, **kwargs):
+                raise AssertionError("Must not issue HTTP when all models are cooling")
+
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            model="gemini-helium",
+            fallback_models=("gemini-4-hydrogen", "gemma-4-31b-it"),
+            api_keys=("k1", "k2"),
+            client=_FailIfCalled(),
+        )
+        now = time.monotonic()
+        for m in ("gemini-helium", "gemini-4-hydrogen", "gemma-4-31b-it"):
+            eng._model_cooldown_until[m] = now + 120.0
+        with self.assertRaises(engines_win.HydrogenUnavailableError) as ctx:
+            asyncio.run(eng.send_prompt("Hi", speak=False))
+        self.assertIn("all models cooling", str(ctx.exception))
+        self.assertEqual(eng.last_call_meta["attempts"], 0)
+
+    def test_final_fallback_reserves_budget_within_25s_total(self):
+        seen_init_budgets: list[tuple[str, float]] = []
+
+        class _Client:
+            def stream(self, *args, **kwargs):
+                raise AssertionError("unused")
+
+        eng = engines_win.WinGeminiAPIEngine(
+            _Bus(),
+            _TTS(),
+            model="gemini-helium",
+            fallback_models=("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"),
+            api_keys=("k1",),
+            initial_timeout_s=5.5,
+            stream_timeout_s=25.0,
+            client=_Client(),
+        )
+        fake_now = [1000.0]
+
+        async def _fake_stream_once(_key, url, _payload, **kw):
+            model = url.split("/models/")[1].split(":")[0]
+            budget = kw["initial_deadline"] - fake_now[0]
+            seen_init_budgets.append((model, round(budget, 2)))
+            if model == "gemma-4-31b-it":
+                return "Gemma saved it.", False, None, True, fake_now[0] + 0.5
+            fake_now[0] = kw["initial_deadline"]
+            return "", False, "InitialTimeout", False, None
+
+        with (
+            patch.object(engines_win.time, "monotonic", side_effect=lambda: fake_now[0]),
+            patch.object(eng, "_stream_once", side_effect=_fake_stream_once),
+        ):
+            out = asyncio.run(eng.send_prompt("Hello", speak=False))
+        self.assertEqual(out, "Gemma saved it.")
+        self.assertEqual(seen_init_budgets[-1][0], "gemma-4-31b-it")
+        self.assertGreaterEqual(seen_init_budgets[-1][1], 4.5)
+
+    def test_codex_quota_regex_excludes_generic_try_again(self):
+        self.assertIsNone(engines_win._CODEX_QUOTA_RE.search("Temporary hiccup, please try again."))
+        self.assertIsNotNone(engines_win._CODEX_QUOTA_RE.search("You have hit your usage limit."))
+        self.assertIsNotNone(engines_win._CODEX_QUOTA_RE.search("HTTP 429 Too Many Requests"))
+        self.assertIsNotNone(engines_win._CODEX_QUOTA_RE.search("Rate limit exceeded"))
+        self.assertIsNotNone(engines_win._CODEX_QUOTA_RE.search("Insufficient quota remaining"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

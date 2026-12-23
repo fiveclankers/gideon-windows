@@ -648,24 +648,26 @@ class TestDictationLiveReliability(unittest.TestCase):
         self.assertEqual(res.text, "Before the long pause.")
 
     def test_failed_middle_groq_chunk_retried_and_never_silently_omitted(self) -> None:
-        """Middle >120s Groq chunk is retried once and refuses partial transcript if retry also fails."""
+        """Failed >120s chunk does NOT blindly double-retry the full chain and refuses partial transcripts."""
         pcm = _make_speech_pcm(250.0)
         chunks = stt_win.split_pcm16_chunks(pcm, sample_rate=16000, channels=1, max_chunk_s=120.0)
         self.assertEqual(len(chunks), 3)
 
         stt = stt_win.WinSTT(backend="groq")
         try:
-            # 1. Middle chunk fails once then succeeds on retry -> full transcript returned
-            responses_retry = iter(["Part one.", None, "Part two.", "Part three."])
-            with patch.object(stt, "transcribe_wav_bytes", side_effect=lambda _w: next(responses_retry)):
-                text_ok = stt.transcribe_pcm(pcm, sample_rate=16000, channels=1)
-            self.assertEqual(text_ok, "Part one. Part two. Part three.")
+            # Middle chunk fails once -> no blind second full-chain retry, refuses partial ("Part one. Part three.")
+            calls = 0
+            responses_fail = iter(["Part one.", None, "Part three."])
 
-            # 2. Middle chunk fails twice -> refuses partial ("Part one. Part three.") and returns ""
-            responses_fail = iter(["Part one.", None, None, "Part three."])
-            with patch.object(stt, "transcribe_wav_bytes", side_effect=lambda _w: next(responses_fail)):
+            def _fake_wav(_w):
+                nonlocal calls
+                calls += 1
+                return next(responses_fail)
+
+            with patch.object(stt, "transcribe_wav_bytes", side_effect=_fake_wav):
                 text_fail = stt.transcribe_pcm(pcm, sample_rate=16000, channels=1)
             self.assertEqual(text_fail, "")
+            self.assertEqual(calls, 2)
         finally:
             stt.close()
 
@@ -758,7 +760,7 @@ class TestDictationLiveReliability(unittest.TestCase):
         class FakeClient:
             is_closed = False
 
-            def post(self, url, *, headers=None, data=None, files=None):
+            def post(self, url, *, headers=None, data=None, files=None, timeout=None):
                 captured_post["url"] = url
                 captured_post["data"] = dict(data or {})
                 return FakeResp()
@@ -1801,6 +1803,227 @@ class TestDictationLatencyAndTailTimeoutFixes(unittest.TestCase):
         for line in timing_logs:
             self.assertNotIn("zxqsecretphrase", line)
             self.assertNotIn("uniqueword99", line)
+
+
+class TestGeminiTranscribeBatchAndHedgeHygiene(unittest.TestCase):
+    def test_gemini_transcribe_1_payload_and_audio_transcription_parsing(self) -> None:
+        stt = stt_win.WinSTT(backend="auto")
+        captured: list[dict] = []
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {}
+        fake_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "internal thought"},
+                            {"audioTranscription": {"text": "Hello from Gemini batch."}},
+                            {"text": "Should not override audioTranscription."},
+                        ]
+                    }
+                }
+            ]
+        }
+
+        def _fake_post(url, headers=None, json=None, timeout=None):
+            captured.append({"url": url, "headers": headers, "json": json})
+            return fake_resp
+
+        fake_client = MagicMock(is_closed=False)
+        fake_client.post.side_effect = _fake_post
+        stt._http = fake_client
+
+        with patch.object(stt_win, "_load_gemini_api_keys", return_value=("k1", "k2", "k3", "k4")):
+            out = stt._transcribe_gemini_batch(_make_speech_pcm(1.0), 16000, 1)
+
+        self.assertEqual(out, "Hello from Gemini batch.")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("models/gemini-transcribe-1:generateContent", captured[0]["url"])
+        self.assertEqual(captured[0]["headers"]["x-goog-api-key"], "k3")
+        payload = captured[0]["json"]
+        self.assertEqual(payload["generationConfig"], {"audioTranscriptionConfig": {"mode": "SMART"}})
+        self.assertEqual(payload["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/wav")
+
+        # Fallback to plain text part if audioTranscription absent
+        self.assertEqual(
+            stt._extract_gemini_transcription_text(
+                {"candidates": [{"content": {"parts": [{"text": "Fallback plain text."}]}}]}
+            ),
+            "Fallback plain text.",
+        )
+
+    def test_auto_stt_chain_falls_through_gemini_batch_groq_whispercpp_and_tracks_last_backend(self) -> None:
+        wav = stt_win.pcm16_to_wav_bytes(_make_speech_pcm(1.0))
+        stt = stt_win.WinSTT(backend="auto")
+        order: list[str] = []
+
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=("k1", "k2", "k3")),
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test"}, clear=False),
+            patch.object(stt_win, "_find_whisper_cli", return_value=Path("whisper-cli.exe")),
+            patch.object(stt, "_transcribe_gemini_batch_wav", side_effect=lambda *_a, **_kw: (order.append("gemini_batch"), "thank you")[1]),
+            patch.object(stt, "_transcribe_groq", side_effect=lambda *_a, **_kw: (order.append("groq"), None)[1]),
+            patch.object(stt, "_transcribe_whispercpp_bytes", side_effect=lambda *_a, **_kw: (order.append("whispercpp"), "Local recovery worked.")[1]),
+        ):
+            text = stt.transcribe_wav_bytes(wav)
+            self.assertEqual(text, "Local recovery worked.")
+            self.assertEqual(order, ["gemini_batch", "groq", "whispercpp"])
+            self.assertEqual(stt.last_backend, "whispercpp")
+            self.assertEqual(stt.last_model, "whisper.cpp")
+
+            # transcribe_with_live_fallback must report actual winning backend ("whispercpp"), never "groq"
+            res_text, res_backend = stt.transcribe_with_live_fallback(None, _make_speech_pcm(1.0))
+            self.assertEqual(res_text, "Local recovery worked.")
+            self.assertEqual(res_backend, "whispercpp")
+            self.assertEqual(stt.last_dictation_timing["winning_backend"], "whispercpp")
+
+    def test_gemini_batch_429_respects_retry_after_and_cools_key(self) -> None:
+        stt = stt_win.WinSTT(backend="gemini_batch")
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "45"})
+        fake_client = MagicMock(is_closed=False)
+        fake_client.post.return_value = resp_429
+        stt._http = fake_client
+
+        with patch.object(stt_win, "_load_gemini_api_keys", return_value=("k1", "k2", "k3")):
+            self.assertIsNone(stt._transcribe_gemini_batch(_make_speech_pcm(1.0), 16000, 1))
+            self.assertEqual(fake_client.post.call_count, 1)
+            # Second call must skip cooling key without hitting HTTP
+            self.assertIsNone(stt._transcribe_gemini_batch(_make_speech_pcm(1.0), 16000, 1))
+            self.assertEqual(fake_client.post.call_count, 1)
+
+    def test_hedge_cancelled_on_live_win_and_skipped_for_long_healthy_clips(self) -> None:
+        # 1. Live wins after hedge started -> cancel_event is set
+        seen_ev: list[threading.Event] = []
+
+        class _DelayedWS(ScriptedLiveWebSocket):
+            async def send(self, raw: str) -> None:
+                payload = json.loads(raw)
+                if (payload.get("realtimeInput") or {}).get("audioStreamEnd"):
+                    async def _done() -> None:
+                        await asyncio.sleep(0.22)
+                        self.push_server({
+                            "serverContent": {
+                                "inputTranscription": {"text": "Live still won."},
+                                "generationComplete": True,
+                            }
+                        })
+                    asyncio.create_task(_done())
+                    return
+                await super().send(raw)
+
+        sess = stt_win.GeminiTranscribeLiveSession(
+            api_keys=["k3"], vocabulary=[], ws_connector=lambda _: _DelayedWS(), continuous=True
+        )
+        t = stt_win.ContinuousLiveTranscriber(lambda: sess, rate=16000)
+        t.start_preconnect()
+        pcm = _make_speech_pcm(1.0)
+        t.push_pcm(pcm)
+        time.sleep(0.04)
+
+        def _fb(*, cancel_event: threading.Event | None = None) -> str:
+            if cancel_event is not None:
+                seen_ev.append(cancel_event)
+            time.sleep(0.35)
+            return "Late fallback"
+
+        with patch.dict(os.environ, {"GIDEON_STT_HEDGE_DELAY_S": "0.08", "GIDEON_STT_HEDGE_CUTOVER_S": "0.90"}):
+            res = t.resolve(pcm, _fb, "gemini_batch")
+        self.assertEqual(res.backend, "gemini_transcribe_live")
+        self.assertTrue(seen_ev and seen_ev[0].is_set())
+
+        # 2. Healthy long clip (>30s) skips speculative hedge
+        def _long_on_audio(_ws, idx, _pcm):
+            return [
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": f"word{idx}"},
+                    }
+                }
+            ]
+
+        class _LongOkWS(ScriptedLiveWebSocket):
+            async def send(self, raw: str) -> None:
+                payload = json.loads(raw)
+                if (payload.get("realtimeInput") or {}).get("audioStreamEnd"):
+                    async def _done() -> None:
+                        await asyncio.sleep(0.25)
+                        self.push_server({
+                            "serverContent": {
+                                "inputTranscription": {"text": "Long healthy clip finished cleanly."},
+                                "generationComplete": True,
+                            }
+                        })
+                    asyncio.create_task(_done())
+                    return
+                await super().send(raw)
+
+        def _make_long_sess():
+            return stt_win.GeminiTranscribeLiveSession(
+                api_keys=["k3"],
+                vocabulary=[],
+                ws_connector=lambda _: _LongOkWS(on_audio=_long_on_audio),
+                continuous=True,
+            )
+
+        t2 = stt_win.ContinuousLiveTranscriber(_make_long_sess, rate=16000)
+        t2.start_preconnect()
+        half_s = _make_speech_pcm(0.5)
+        long_pcm = half_s * 62  # 31.0s
+        for _ in range(62):
+            t2.push_pcm(half_s)
+            time.sleep(0.005)
+        time.sleep(0.05)
+        fb_called = False
+
+        def _fb_long() -> str:
+            nonlocal fb_called
+            fb_called = True
+            return "Must not run"
+
+        with patch.dict(os.environ, {"GIDEON_STT_HEDGE_DELAY_S": "0.05"}):
+            res2 = t2.resolve(long_pcm, _fb_long, "gemini_batch")
+        self.assertFalse(fb_called)
+        self.assertFalse(res2.timing["batch_parallel"])
+        self.assertEqual(res2.backend, "gemini_transcribe_live")
+
+    def test_rollover_factory_storm_guarded_by_cooldown_and_budget(self) -> None:
+        calls = 0
+
+        class _StubSess:
+            def __init__(self) -> None:
+                self.failed = False
+                self.is_ready = True
+                self._transport = 1
+                self._events = 1
+
+            def start_preconnect(self) -> None:
+                pass
+
+            def push_pcm(self, _chunk: bytes) -> None:
+                pass
+
+            def progress(self) -> tuple[float, float, float]:
+                return (0.0, 0.0, 0.0)
+
+            def finish_result(self, failure: str = ""):
+                return stt_win.LiveSessionResult("", 0, 0, 0.0, 0, 0, (), 0, False, failure or "failed", 0)
+
+            def cancel(self) -> None:
+                pass
+
+        def _factory():
+            nonlocal calls
+            calls += 1
+            return _StubSess() if calls == 1 else None
+
+        t = stt_win.ContinuousLiveTranscriber(_factory, rate=16000, rollover_cooldown_s=10.0)
+        chunk = _make_speech_pcm(1.0)
+        for _ in range(30):
+            t.push_pcm(chunk)
+        # 1 initial session + 1 rollover attempt at 25s (NOT repeated on 26s, 27s, 28s, 29s, 30s!)
+        self.assertEqual(calls, 2)
+        t.cancel()
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from decision_router import (
     _INTENT_INSTRUCTIONS,
     gemini_api_keys,
     load_intent_criteria,
+    select_rest_gemini_keys,
 )
 
 
@@ -344,8 +345,10 @@ class TestHotReloadKeysFile(unittest.TestCase):
             dispatcher._cooldown_until["key-a"] = time.monotonic() + 300.0
             dispatcher._rate_limit_strikes["key-a"] = 2
 
+            # Adding a 3rd key keeps REST routing strictly capped to Keys #1-#2 (reserving Key #3 for Live).
             self.path.write_text("key-a\nkey-b\nkey-c\n", encoding="utf-8")
-            self.assertEqual(dispatcher.key_pool_status()["total_keys"], 3)
+            self.assertEqual(dispatcher.key_pool_status()["total_keys"], 2)
+            self.assertEqual(dispatcher.api_keys, ("key-a", "key-b"))
             self.assertIn("key-a", dispatcher._cooldown_until)
             self.assertEqual(dispatcher._rate_limit_strikes["key-a"], 2)
 
@@ -446,6 +449,45 @@ class TestGeminiApiKeys(unittest.TestCase):
         env = {"GIDEON_GEMINI_KEYS_FILE": "", "GEMINI_API_KEY": "", "GEMINI_API_KEYS": " k1 , k2 , k1 "}
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(gemini_api_keys(), ("k1", "k2"))
+
+    def test_select_rest_gemini_keys_caps_pool_to_first_two(self):
+        self.assertEqual(select_rest_gemini_keys(("k1", "k2", "k3", "k4")), ("k1", "k2"))
+        self.assertEqual(select_rest_gemini_keys(("k1", "k1", "k2", "k3")), ("k1", "k2"))
+        self.assertEqual(select_rest_gemini_keys(("k1", "k2")), ("k1", "k2"))
+        self.assertEqual(select_rest_gemini_keys(("k1",)), ("k1",))
+        self.assertEqual(select_rest_gemini_keys(()), ())
+
+    def test_dispatcher_auto_loads_only_rest_pool_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gemini_keys.txt"
+            path.write_text("k1\nk2\nk3\nk4\n", encoding="utf-8")
+            with patch.dict(os.environ, {"GIDEON_GEMINI_KEYS_FILE": str(path)}, clear=True):
+                dispatcher = GeminiDecisionDispatcher(client=MagicMock())
+                self.assertEqual(dispatcher.api_keys, ("k1", "k2"))
+
+    def test_all_models_cooling_returns_fallback_without_http(self):
+        client = MagicMock()
+        dispatcher = GeminiDecisionDispatcher(api_keys=["k1", "k2"], client=client)
+        with patch.object(decision_router.time, "monotonic", return_value=1000.0):
+            dispatcher._model_cooldown_until["gemini-decision-2"] = 1200.0
+            dispatcher._model_cooldown_until["gemini-decision-1"] = 1200.0
+            intent, conf, probs = dispatcher.predict("pause music")
+        self.assertEqual((intent, conf, probs), ("conversation", 0.0, {"conversation": 1.0}))
+        self.assertEqual(client.post.call_count, 0)
+        self.assertEqual(dispatcher.fallback_count, 1)
+
+    def test_429_honours_http_date_retry_after_header(self):
+        from email.utils import formatdate
+
+        future_date = formatdate(time.time() + 45.0, usegmt=True)
+        client = MagicMock()
+        client.post.return_value = _response({}, status_code=429, headers={"retry-after": future_date})
+        dispatcher = GeminiDecisionDispatcher(api_keys=["key-a"], client=client)
+        with patch.object(decision_router.time, "monotonic", return_value=500.0):
+            self.assertEqual(dispatcher.predict("pause")[0], "conversation")
+        cd = dispatcher._cooldown_until["key-a"] - 500.0
+        self.assertGreaterEqual(cd, 30.0)
+        self.assertLessEqual(cd, 60.0)
 
 
 if __name__ == "__main__":

@@ -434,11 +434,15 @@ class TestWindowsAgentsHotkeyAndGroq(unittest.TestCase):
     def test_groq_stt_active_when_env_loaded(self):
         import inspect
 
-        with patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_fake_key"}, clear=False):
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=()),
+            patch.dict("os.environ", {"GROQ_API_KEY": "gsk_test_fake_key"}, clear=False),
+        ):
             stt = stt_win.WinSTT()
             self.assertEqual(stt.active_backend(), "groq")
+        self.assertEqual(stt_win.DEFAULT_GROQ_STT_MODEL, "whisper-large-v3")
         src = inspect.getsource(stt_win.WinSTT._transcribe_groq)
-        self.assertIn('"whisper-large-v3"', src)
+        self.assertIn("DEFAULT_GROQ_STT_MODEL", src)
         self.assertNotIn("whisper-large-v3-turbo", src)
 
 

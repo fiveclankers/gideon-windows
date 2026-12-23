@@ -38,6 +38,11 @@ WHISPER_DIR = ROOT / "bin" / "whisper"
 WHISPER_MODEL_DEFAULT = WHISPER_DIR / "ggml-base.en-q5_1.bin"
 
 GEMINI_TRANSCRIBE_LIVE_MODEL = "models/gemini-transcribe-live-1"
+GEMINI_TRANSCRIBE_BATCH_MODEL = "gemini-transcribe-1"
+DEFAULT_GROQ_STT_MODEL = "whisper-large-v3"
+GEMINI_GENERATE_URL_TEMPLATE = (
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+)
 GEMINI_LIVE_WS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -69,6 +74,28 @@ _VOCAB_CACHE_TTL_S = 300.0
 _VOCAB_CACHE_LOCK = threading.Lock()
 _VOCAB_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
 _LIVE_KEY_COOLDOWN_S = 30.0
+_BATCH_KEY_COOLDOWN_ESCALATION_S: tuple[float, ...] = (62.0, 300.0, 3600.0)
+_TRANSIENT_STT_COOLDOWN_S = 10.0
+
+
+@dataclass(frozen=True)
+class BatchTranscriptionResult:
+    """Structured outcome from a batch STT provider chain execution."""
+
+    text: str
+    backend: str
+    model: str
+    elapsed_ms: float = 0.0
+    reason: str = ""
+
+
+def _parse_retry_after_seconds(headers: Any) -> Optional[float]:
+    try:
+        from decision_router import parse_retry_after_seconds
+
+        return parse_retry_after_seconds(headers)
+    except Exception:
+        return None
 
 WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset({
     "thank you",
@@ -1312,7 +1339,14 @@ def _join_overlap(left: str, right: str) -> str:
 class ContinuousLiveTranscriber:
     """Single capture-thread producer. Retire sockets off the microphone thread."""
 
-    def __init__(self, factory: Callable[[], Optional[GeminiTranscribeLiveSession]], rate: int = 16000):
+    def __init__(
+        self,
+        factory: Callable[[], Optional[GeminiTranscribeLiveSession]],
+        rate: int = 16000,
+        *,
+        max_recovery_reconnects: int = 2,
+        rollover_cooldown_s: float = 5.0,
+    ):
         self.factory = factory
         self.bps = rate * 2
         self.current = factory()
@@ -1326,7 +1360,39 @@ class ContinuousLiveTranscriber:
         self.cancelled = False
         self._resolved = False
         self._retrying = False
+        self._next_rollover_attempt_ts: float = 0.0
+        self._rollover_cooldown_s: float = max(0.0, float(rollover_cooldown_s))
+        self._recovery_reconnects: int = 0
+        self._max_recovery_reconnects: int = max(0, int(max_recovery_reconnects))
         self.on_recovering: Optional[Callable[[], None]] = None
+
+    def _safe_create_session(self) -> Optional[GeminiTranscribeLiveSession]:
+        now = time.monotonic()
+        if now < self._next_rollover_attempt_ts:
+            return None
+        sess = self.factory()
+        if sess is None or getattr(sess, "failed", False):
+            if sess is not None:
+                try:
+                    sess.cancel()
+                except Exception:
+                    pass
+            self._next_rollover_attempt_ts = now + self._rollover_cooldown_s
+            return None
+        return sess
+
+    def _has_failed_session(self) -> bool:
+        for sess in (self.current, self.next_session):
+            if sess is not None and getattr(sess, "failed", False):
+                return True
+        for _, fut in self.pending:
+            if fut.done() and not fut.cancelled():
+                try:
+                    if fut.exception() is not None or not fut.result().verified:
+                        return True
+                except Exception:
+                    return True
+        return False
 
     def start_preconnect(self) -> None:
         if self.current:
@@ -1358,8 +1424,8 @@ class ContinuousLiveTranscriber:
             self.health = "Retrying"
         else:
             self.health = "healthy"
-        if age >= 25 and self.next_session is None:
-            self.next_session = self.factory()
+        if age >= 25 and self.next_session is None and time.monotonic() >= self._next_rollover_attempt_ts:
+            self.next_session = self._safe_create_session()
             if self.next_session:
                 self.next_session.start_preconnect()
         natural = age >= 30 and pause >= .4
@@ -1368,6 +1434,7 @@ class ContinuousLiveTranscriber:
         long_draft = age >= 35 and unsealed >= 20
         if not (natural or long_draft or age >= 45 or stalled or session.failed):
             return
+        is_recovery = bool(stalled or session.failed)
         failure = "speech_progress_stalled" if stalled and not session.failed else ""
         logger.info("[Dictation] rotate age=%.2fs unchanged=%.2fs unsealed=%.2fs pause=%.2fs failed=%s",
                     age, quiet_text, unsealed, pause, session.failed)
@@ -1377,13 +1444,25 @@ class ContinuousLiveTranscriber:
         if not self.current or self.current.failed:
             if self.current:
                 self.current.cancel()
-            self.current = self.factory()
-            self.start_preconnect()
+                self.current = None
+            if is_recovery and self._recovery_reconnects >= self._max_recovery_reconnects:
+                logger.warning(
+                    "[Dictation] Recovery reconnect budget (%d) exhausted; continuing locally.",
+                    self._max_recovery_reconnects,
+                )
+            else:
+                if is_recovery:
+                    self._recovery_reconnects += 1
+                self.current = self._safe_create_session()
+                if self.current:
+                    self.start_preconnect()
         if not self.current:
             self._retrying = False
             self.health = "Local audio"
+            self.window = self.overlap = 0
+            self.tail.clear()
             return
-        if stalled or session.failed:
+        if is_recovery:
             self._retrying = True
             self.health = "Retrying"
         self.window = self.overlap = 0 if natural else len(self.tail)
@@ -1402,7 +1481,14 @@ class ContinuousLiveTranscriber:
                 session.cancel()
         self.pool.shutdown(wait=False)
 
-    def resolve(self, pcm: bytes, fallback: Callable[[], str], backend: str) -> DictationResult:
+    def resolve(
+        self,
+        pcm: bytes,
+        fallback: Callable[..., str],
+        backend: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> DictationResult:
         if self.cancelled:
             return DictationResult("", "", (), "cancelled", {
                 "live_final_ms": None,
@@ -1431,6 +1517,7 @@ class ContinuousLiveTranscriber:
             tail_session = self.current
             self._retire()
 
+        hedge_cancel = cancel_event if cancel_event is not None else threading.Event()
         futures = [f for _, f in self.pending]
         hedge_future: Optional[Future[str]] = None
         hedge_done_ev = threading.Event()
@@ -1443,6 +1530,24 @@ class ContinuousLiveTranscriber:
             hedge_cutover_s = float(os.environ.get("GIDEON_STT_HEDGE_CUTOVER_S", "1.35"))
         except ValueError:
             hedge_cutover_s = 1.35
+
+        clip_duration_s = (len(pcm) / float(self.bps)) if self.bps > 0 else 0.0
+        allow_speculative_hedge = (
+            bool(futures)
+            and bool(pcm)
+            and hedge_delay_s > 0.0
+            and (clip_duration_s <= 30.0 or self._has_failed_session())
+        )
+
+        accepts_cancel = False
+        try:
+            sig = inspect.signature(fallback)
+            accepts_cancel = (
+                "cancel_event" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            accepts_cancel = False
 
         t_resolve_perf = time.perf_counter()
         timing_lock = threading.Lock()
@@ -1472,7 +1577,9 @@ class ContinuousLiveTranscriber:
             snap["fallback_reason"] = fallback_reason
             return snap
 
-        def _run_fallback_timed(parallel: bool) -> str:
+        def _run_fallback_timed(parallel: bool, ev: threading.Event) -> str:
+            if ev.is_set():
+                return ""
             t_start = time.perf_counter()
             start_offset_ms = round((t_start - t_resolve_perf) * 1000.0, 1)
             with timing_lock:
@@ -1480,14 +1587,16 @@ class ContinuousLiveTranscriber:
                 timing_state["batch_parallel"] = bool(parallel)
                 timing_state["batch_start_offset_ms"] = start_offset_ms
             try:
-                return fallback()
+                if accepts_cancel:
+                    return str(fallback(cancel_event=ev) or "")
+                return str(fallback() or "")
             finally:
                 t_end = time.perf_counter()
                 with timing_lock:
                     timing_state["batch_duration_ms"] = round((t_end - t_start) * 1000.0, 1)
                     timing_state["batch_finish_offset_ms"] = round((t_end - t_resolve_perf) * 1000.0, 1)
 
-        if futures and pcm and hedge_delay_s > 0.0:
+        if allow_speculative_hedge:
             _done, not_done = wait_futures(futures, timeout=hedge_delay_s)
             if not not_done:
                 with timing_lock:
@@ -1495,14 +1604,15 @@ class ContinuousLiveTranscriber:
                     timing_state["live_completed"] = True
             else:
                 # Start hedged batch fallback in parallel so a stalled Gemini tail
-                # doesn't incur a full serial 3.5s timeout + Groq upload delay.
+                # doesn't incur a full serial 3.5s timeout + fallback upload delay.
                 hedge_future = Future()
 
                 def _run_hedge() -> None:
                     try:
-                        hedge_future.set_result(_run_fallback_timed(parallel=True))
+                        hedge_future.set_result(_run_fallback_timed(parallel=True, ev=hedge_cancel))
                     except BaseException as exc:
-                        hedge_future.set_exception(exc)
+                        if not hedge_future.done():
+                            hedge_future.set_exception(exc)
                     finally:
                         hedge_done_ev.set()
 
@@ -1510,15 +1620,18 @@ class ContinuousLiveTranscriber:
                 while not_done:
                     elapsed = time.perf_counter() - t_resolve_perf
                     if hedge_done_ev.is_set() and elapsed >= hedge_cutover_s:
-                        # Gemini is still stuck well past normal completion and Groq returned usable text.
                         try:
                             _cand = str(hedge_future.result() or "").strip()
                         except Exception:
                             _cand = ""
                         if _cand:
                             hedge_early_win = True
-                            if tail_session is not None:
-                                tail_session.cancel()
+                            for sess in (tail_session, self.current, self.next_session):
+                                if sess is not None:
+                                    try:
+                                        sess.cancel()
+                                    except Exception:
+                                        pass
                             break
                     step = 0.05
                     _d2, not_done = wait_futures(list(not_done), timeout=step)
@@ -1542,7 +1655,11 @@ class ContinuousLiveTranscriber:
             )
             if self.on_recovering:
                 self.on_recovering()
-            fb_text = hedge_future.result()
+            try:
+                fb_text = str(hedge_future.result() or "")
+            except Exception as exc:
+                logger.warning("[Dictation] Hedged fallback raised unexpectedly: %s", exc)
+                fb_text = ""
             timing = _snapshot_timing(winning_backend=backend, fallback_reason="tail_timeout", early_win=True)
             self.result = DictationResult(fb_text, backend, (), "tail_timeout", timing)
             return self.result
@@ -1575,10 +1692,19 @@ class ContinuousLiveTranscriber:
             logger.warning("[Dictation] rollovers=%d fallback=%s", max(0, len(sessions)-1), reason)
             if self.on_recovering:
                 self.on_recovering()
-            fb_text = hedge_future.result() if hedge_future is not None else _run_fallback_timed(parallel=False)
+            if hedge_future is not None:
+                try:
+                    fb_text = str(hedge_future.result() or "")
+                except Exception as exc:
+                    logger.warning("[Dictation] Hedged fallback failed: %s", exc)
+                    fb_text = ""
+            else:
+                fb_text = _run_fallback_timed(parallel=False, ev=hedge_cancel)
             timing = _snapshot_timing(winning_backend=backend, fallback_reason=reason, early_win=False)
             self.result = DictationResult(fb_text, backend, sessions, reason, timing)
         else:
+            # Live won cleanly: immediately cancel any in-flight hedge so it stops issuing further calls/chunks.
+            hedge_cancel.set()
             timing = _snapshot_timing(winning_backend="gemini_transcribe_live", fallback_reason="", early_win=False)
             self.result = DictationResult(text, "gemini_transcribe_live", sessions, "", timing)
         return self.result
@@ -1593,6 +1719,16 @@ class WinSTT:
         self._live_key_lock = threading.Lock()
         self._live_key_index = 0
         self._live_key_cooldowns: dict[str, float] = {}
+        self._live_key_strikes: dict[str, int] = {}
+        self._batch_key_lock = threading.Lock()
+        self._batch_key_index = 0
+        self._batch_key_cooldowns: dict[str, float] = {}
+        self._batch_key_strikes: dict[str, int] = {}
+        self._groq_cooldown_until: float = 0.0
+        self._groq_strikes: int = 0
+        self.last_backend: str = ""
+        self.last_model: str = ""
+        self.last_batch_result: Optional[BatchTranscriptionResult] = None
         self.last_dictation_timing: dict[str, Any] = {}
 
     def close(self) -> None:
@@ -1603,15 +1739,34 @@ class WinSTT:
                 pass
             self._http = None
 
-    def _batch_backend(self) -> str:
-        if self.backend in {"groq", "whispercpp"}:
-            return self.backend
+    def _batch_candidates(self) -> list[str]:
+        if self.backend == "whispercpp":
+            return ["whispercpp"]
+        if self.backend == "gemini_batch":
+            return ["gemini_batch"]
+        if self.backend == "groq":
+            out = ["groq"]
+            if _find_whisper_cli() is not None:
+                out.append("whispercpp")
+            return out
+        # auto / live fallback chain: gemini-transcribe-1 -> groq -> whisper.cpp
+        candidates: list[str] = []
+        if select_live_stt_keys(_load_gemini_api_keys()):
+            candidates.append("gemini_batch")
         if os.environ.get("GROQ_API_KEY", "").strip():
-            return "groq"
-        return "whispercpp"
+            candidates.append("groq")
+        if _find_whisper_cli() is not None or not candidates:
+            candidates.append("whispercpp")
+        return candidates
+
+    def _batch_backend(self) -> str:
+        candidates = self._batch_candidates()
+        return candidates[0] if candidates else "whispercpp"
 
     def active_backend(self) -> str:
         if self.backend == "live":
+            return "live"
+        if self.backend == "auto" and self.live_streaming_enabled():
             return "live"
         return self._batch_backend()
 
@@ -1624,12 +1779,87 @@ class WinSTT:
         return bool(select_live_stt_keys(_load_gemini_api_keys()))
 
     def _record_live_key_failure(self, key: str, reason: str = "") -> None:
+        low = str(reason or "").lower()
+        is_quota = any(tok in low for tok in ("429", "quota", "resource_exhausted", "rate limit"))
         with self._live_key_lock:
-            self._live_key_cooldowns[key] = time.monotonic() + _LIVE_KEY_COOLDOWN_S
+            if is_quota:
+                strikes = self._live_key_strikes.get(key, 0) + 1
+                self._live_key_strikes[key] = strikes
+                cooldown = _BATCH_KEY_COOLDOWN_ESCALATION_S[
+                    min(strikes - 1, len(_BATCH_KEY_COOLDOWN_ESCALATION_S) - 1)
+                ]
+            else:
+                cooldown = _TRANSIENT_STT_COOLDOWN_S
+            until = time.monotonic() + cooldown
+            self._live_key_cooldowns[key] = max(self._live_key_cooldowns.get(key, 0.0), until)
 
     def _record_live_key_success(self, key: str) -> None:
         with self._live_key_lock:
-            self._live_key_cooldowns.pop(key, None)
+            now = time.monotonic()
+            if self._live_key_cooldowns.get(key, 0.0) <= now:
+                self._live_key_cooldowns.pop(key, None)
+                self._live_key_strikes.pop(key, None)
+
+    def _record_batch_key_rate_limit(
+        self,
+        key: str,
+        *,
+        retry_after_s: Optional[float] = None,
+        permanent: bool = False,
+    ) -> float:
+        with self._batch_key_lock:
+            strikes = self._batch_key_strikes.get(key, 0) + 1
+            self._batch_key_strikes[key] = strikes
+            if permanent:
+                cooldown = 3600.0
+            elif retry_after_s is not None:
+                cooldown = max(5.0, min(3600.0, float(retry_after_s)))
+            else:
+                cooldown = _BATCH_KEY_COOLDOWN_ESCALATION_S[
+                    min(strikes - 1, len(_BATCH_KEY_COOLDOWN_ESCALATION_S) - 1)
+                ]
+            until = time.monotonic() + cooldown
+            self._batch_key_cooldowns[key] = max(self._batch_key_cooldowns.get(key, 0.0), until)
+            return cooldown
+
+    def _record_batch_key_success(self, key: str) -> None:
+        with self._batch_key_lock:
+            now = time.monotonic()
+            if self._batch_key_cooldowns.get(key, 0.0) <= now:
+                self._batch_key_cooldowns.pop(key, None)
+                self._batch_key_strikes.pop(key, None)
+
+    def _next_batch_keys(self) -> tuple[str, ...]:
+        pool = select_live_stt_keys(_load_gemini_api_keys())
+        if not pool:
+            return ()
+        now = time.monotonic()
+        with self._batch_key_lock:
+            usable = [k for k in pool if self._batch_key_cooldowns.get(k, 0.0) <= now]
+            if not usable:
+                return ()
+            start = self._batch_key_index % len(usable)
+            rotated = tuple(usable[(start + i) % len(usable)] for i in range(len(usable)))
+            self._batch_key_index = (start + 1) % len(usable)
+            return rotated
+
+    def _record_groq_rate_limit(self, retry_after_s: Optional[float] = None) -> float:
+        with self._batch_key_lock:
+            self._groq_strikes += 1
+            if retry_after_s is not None:
+                cooldown = max(5.0, min(3600.0, float(retry_after_s)))
+            else:
+                cooldown = _BATCH_KEY_COOLDOWN_ESCALATION_S[
+                    min(self._groq_strikes - 1, len(_BATCH_KEY_COOLDOWN_ESCALATION_S) - 1)
+                ]
+            self._groq_cooldown_until = max(self._groq_cooldown_until, time.monotonic() + cooldown)
+            return cooldown
+
+    def _record_groq_success(self) -> None:
+        with self._batch_key_lock:
+            if self._groq_cooldown_until <= time.monotonic():
+                self._groq_strikes = 0
+                self._groq_cooldown_until = 0.0
 
     def _next_live_keys(self) -> tuple[str, ...]:
         pool = select_live_stt_keys(_load_gemini_api_keys())
@@ -1731,11 +1961,42 @@ class WinSTT:
         channels: int = 1,
     ) -> tuple[str, str]:
         if isinstance(live_session, ContinuousLiveTranscriber):
+            cancel_ev = threading.Event()
+            fallback_meta: dict[str, str] = {"backend": "", "model": ""}
+
+            def _fallback_cb(*, cancel_event: Optional[threading.Event] = None) -> str:
+                text = self.transcribe_pcm(
+                    fallback_pcm,
+                    sample_rate=sample_rate,
+                    channels=channels,
+                    cancel_event=cancel_event or cancel_ev,
+                )
+                fallback_meta["backend"] = self.last_backend
+                fallback_meta["model"] = self.last_model
+                return text
+
             result = live_session.resolve(
-                fallback_pcm, lambda: self.transcribe_pcm(fallback_pcm, sample_rate=sample_rate, channels=channels),
-                self._batch_backend())
-            self.last_dictation_timing = dict(result.timing)
-            return result.text, result.backend
+                fallback_pcm,
+                _fallback_cb,
+                self._batch_backend(),
+                cancel_event=cancel_ev,
+            )
+            if result.backend == "gemini_transcribe_live":
+                self.last_backend = "gemini_transcribe_live"
+                self.last_model = GEMINI_TRANSCRIBE_LIVE_MODEL.removeprefix("models/")
+                self.last_dictation_timing = dict(result.timing)
+                return result.text, result.backend
+            actual_backend = fallback_meta["backend"] or self.last_backend or result.backend
+            actual_model = fallback_meta["model"] or self.last_model
+            self.last_backend = actual_backend
+            self.last_model = actual_model
+            timing = dict(result.timing)
+            if actual_backend:
+                timing["winning_backend"] = actual_backend
+            if actual_model:
+                timing["winning_model"] = actual_model
+            self.last_dictation_timing = timing
+            return result.text, actual_backend
         t0 = time.perf_counter()
         live_final_ms: Optional[float] = None
         if live_session is not None:
@@ -1750,6 +2011,8 @@ class WinSTT:
                     sample_rate=sample_rate,
                     channels=channels,
                 ):
+                    self.last_backend = "gemini_transcribe_live"
+                    self.last_model = GEMINI_TRANSCRIBE_LIVE_MODEL.removeprefix("models/")
                     self.last_dictation_timing = {
                         "live_final_ms": live_final_ms,
                         "live_completed": True,
@@ -1762,13 +2025,17 @@ class WinSTT:
                         "resolve_total_ms": live_final_ms,
                         "rollovers": 0,
                         "winning_backend": "gemini_transcribe_live",
+                        "winning_model": self.last_model,
                         "fallback_reason": "",
                     }
                     return live_text.strip(), "gemini_transcribe_live"
         t_fb = time.perf_counter()
+        self.last_backend = ""
+        self.last_model = ""
         fallback_text = self.transcribe_pcm(fallback_pcm, sample_rate=sample_rate, channels=channels)
         t_end = time.perf_counter()
-        fallback_backend = self._batch_backend() if self.backend == "live" else self.active_backend()
+        fallback_backend = self.last_backend or self._batch_backend()
+        fallback_model = self.last_model
         self.last_dictation_timing = {
             "live_final_ms": live_final_ms,
             "live_completed": live_session is not None,
@@ -1781,12 +2048,23 @@ class WinSTT:
             "resolve_total_ms": round((t_end - t0) * 1000.0, 1),
             "rollovers": 0,
             "winning_backend": fallback_backend,
+            "winning_model": fallback_model,
             "fallback_reason": f"live_stt_fallback:{fallback_backend}" if live_session is not None else "",
         }
         return fallback_text, fallback_backend
 
-    def transcribe_pcm(self, pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1) -> str:
+    def transcribe_pcm(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        channels: int = 1,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> str:
         """Pre-filter pure silence, trim dead air padding, and transcribe PCM16 audio."""
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         if not pcm_bytes or len(pcm_bytes) < 4:
             return ""
         peak, rms = pcm16_peak_and_rms(pcm_bytes)
@@ -1806,59 +2084,322 @@ class WinSTT:
             max_chunk_s=120.0,
         )
         if len(chunks) <= 1:
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
             wav_bytes = pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate, channels=channels)
-            return self.transcribe_wav_bytes(wav_bytes) or ""
+            return self._transcribe_wav_for_pcm(
+                wav_bytes,
+                cancel_event=cancel_event,
+                deadline=deadline,
+                clip_duration_s=trimmed_s,
+            ) or ""
 
         logger.info("[STT] Chunking %.2fs audio into %d <=120s segments", trimmed_s, len(chunks))
         parts: list[str] = []
         for chunk in chunks:
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning("[STT] Deadline exceeded before chunk %d; refusing partial transcript", len(parts) + 1)
+                return ""
             c_peak, c_rms = pcm16_peak_and_rms(chunk)
             if c_peak < SILENCE_PEAK_THRESHOLD or c_rms < SILENCE_RMS_THRESHOLD:
                 continue
+            c_dur_s = len(chunk) / float(bytes_per_sec)
             wav_bytes = pcm16_to_wav_bytes(chunk, sample_rate=sample_rate, channels=channels)
-            seg = self.transcribe_wav_bytes(wav_bytes)
+            seg = self._transcribe_wav_for_pcm(
+                wav_bytes,
+                cancel_event=cancel_event,
+                deadline=deadline,
+                clip_duration_s=c_dur_s,
+            )
             if not seg:
-                seg = self.transcribe_wav_bytes(wav_bytes)
-            if not seg:
-                logger.error("[STT] Chunk %d failed twice, refusing partial transcript", len(parts) + 1)
+                logger.error("[STT] Chunk %d failed, refusing partial transcript", len(parts) + 1)
                 return ""
             parts.append(seg)
         return " ".join(parts).strip()
 
-    def transcribe_wav_bytes(self, wav_bytes: bytes) -> Optional[str]:
-        if not wav_bytes or len(wav_bytes) < 1024:
-            return None
-        mode = self._batch_backend()
-        text: Optional[str] = None
-        if mode == "groq":
-            text = self._transcribe_groq(wav_bytes)
-            if text is None and _find_whisper_cli() is not None:
-                logger.warning("Groq STT failed; falling back to whisper.cpp")
-                text = self._transcribe_whispercpp_bytes(wav_bytes)
-        else:
-            text = self._transcribe_whispercpp_bytes(wav_bytes)
+    def _transcribe_wav_for_pcm(
+        self,
+        wav_bytes: bytes,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+        clip_duration_s: float = 0.0,
+    ) -> Optional[str]:
+        """Call ``transcribe_wav_bytes`` while staying compatible with monkeypatched test doubles."""
+        fn = self.transcribe_wav_bytes
+        if getattr(fn, "__func__", None) is WinSTT.transcribe_wav_bytes:
+            res = self._transcribe_wav_bytes_detailed(
+                wav_bytes,
+                cancel_event=cancel_event,
+                deadline=deadline,
+                clip_duration_s=clip_duration_s,
+            )
+            return res.text or None
+        return fn(wav_bytes)
 
-        if is_hallucination(text):
-            logger.info("[STT] Filtered raw transcript: %r", text)
-            return None
-        return text.strip() if text else None
+    def _transcribe_wav_bytes_detailed(
+        self,
+        wav_bytes: bytes,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+        clip_duration_s: float = 0.0,
+    ) -> BatchTranscriptionResult:
+        t0 = time.perf_counter()
+        if cancel_event is not None and cancel_event.is_set():
+            return BatchTranscriptionResult("", "", "", 0.0, "cancelled")
+        if not wav_bytes or len(wav_bytes) < 1024:
+            return BatchTranscriptionResult("", "", "", 0.0, "too_short")
+
+        candidates = self._batch_candidates()
+        last_reason = "no_provider"
+        for idx, provider in enumerate(candidates):
+            if cancel_event is not None and cancel_event.is_set():
+                return BatchTranscriptionResult("", "", "", (time.perf_counter() - t0) * 1000.0, "cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                return BatchTranscriptionResult("", "", "", (time.perf_counter() - t0) * 1000.0, "deadline_exceeded")
+
+            raw_text: Optional[str] = None
+            model_name = ""
+            if provider == "gemini_batch":
+                model_name = GEMINI_TRANSCRIBE_BATCH_MODEL
+                raw_text = self._transcribe_gemini_batch_wav(
+                    wav_bytes,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                    clip_duration_s=clip_duration_s,
+                )
+            elif provider == "groq":
+                model_name = os.environ.get("GIDEON_GROQ_STT_MODEL", DEFAULT_GROQ_STT_MODEL).strip() or DEFAULT_GROQ_STT_MODEL
+                raw_text = self._transcribe_groq(
+                    wav_bytes,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                    clip_duration_s=clip_duration_s,
+                )
+            else:
+                model_name = "whisper.cpp"
+                raw_text = self._transcribe_whispercpp_bytes(wav_bytes)
+
+            if cancel_event is not None and cancel_event.is_set():
+                return BatchTranscriptionResult("", "", "", (time.perf_counter() - t0) * 1000.0, "cancelled")
+
+            if raw_text and not is_hallucination(raw_text):
+                cleaned = raw_text.strip()
+                res = BatchTranscriptionResult(
+                    text=cleaned,
+                    backend=provider,
+                    model=model_name,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    reason="",
+                )
+                self.last_backend = provider
+                self.last_model = model_name
+                self.last_batch_result = res
+                return res
+
+            last_reason = "empty_or_hallucinated" if raw_text is not None else "provider_failed"
+            if raw_text is not None:
+                logger.info("[STT] Filtered %s transcript %r; trying fallback", provider, raw_text)
+            elif idx + 1 < len(candidates):
+                logger.warning("[STT] %s failed; falling back to %s", provider, candidates[idx + 1])
+
+        res = BatchTranscriptionResult(
+            text="",
+            backend="",
+            model="",
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+            reason=last_reason,
+        )
+        self.last_backend = ""
+        self.last_model = ""
+        self.last_batch_result = res
+        return res
+
+    def transcribe_wav_bytes(
+        self,
+        wav_bytes: bytes,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+        clip_duration_s: float = 0.0,
+    ) -> Optional[str]:
+        res = self._transcribe_wav_bytes_detailed(
+            wav_bytes,
+            cancel_event=cancel_event,
+            deadline=deadline,
+            clip_duration_s=clip_duration_s,
+        )
+        return res.text or None
 
     def transcribe_wav_file(self, wav_path: Path | str) -> Optional[str]:
         path = Path(wav_path)
         if not path.is_file():
             return None
         mode = self._batch_backend()
-        if mode == "groq":
+        if mode in {"gemini_batch", "groq"}:
             return self.transcribe_wav_bytes(path.read_bytes())
         text = self._run_whispercpp_file(path)
         if is_hallucination(text):
             logger.info("[STT] Filtered raw transcript: %r", text)
             return None
+        self.last_backend = "whispercpp"
+        self.last_model = "whisper.cpp"
         return text.strip() if text else None
 
-    def _transcribe_groq(self, wav_bytes: bytes) -> Optional[str]:
+    @staticmethod
+    def _extract_gemini_transcription_text(data: Any) -> str:
+        """Extract ``audioTranscription.text`` parts first, falling back to ``text`` parts."""
+        if not isinstance(data, dict):
+            return ""
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            return ""
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return ""
+        audio_parts: list[str] = []
+        text_parts: list[str] = []
+        for part in parts:
+            if not isinstance(part, dict) or part.get("thought") is True:
+                continue
+            at = part.get("audioTranscription")
+            if isinstance(at, dict) and isinstance(at.get("text"), str) and at["text"]:
+                audio_parts.append(at["text"])
+            elif isinstance(part.get("text"), str) and part["text"]:
+                text_parts.append(part["text"])
+        if audio_parts:
+            return " ".join(p.strip() for p in audio_parts if p.strip()).strip()
+        return " ".join(p.strip() for p in text_parts if p.strip()).strip()
+
+    def _duration_timeout_s(self, clip_duration_s: float, deadline: Optional[float]) -> Optional[float]:
+        base = max(8.0, min(30.0, float(clip_duration_s) * 0.6 + 8.0)) if clip_duration_s > 0 else 20.0
+        if deadline is None:
+            return base
+        rem = deadline - time.monotonic()
+        if rem <= 0.2:
+            return None
+        return min(base, rem)
+
+    def _transcribe_gemini_batch(
+        self,
+        pcm: bytes,
+        sample_rate: int = 16000,
+        channels: int = 1,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> Optional[str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if not pcm or len(pcm) < 4:
+            return None
+        bytes_per_sec = max(1, int(sample_rate) * max(1, int(channels)) * 2)
+        clip_duration_s = (len(pcm) & ~1) / float(bytes_per_sec)
+        wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate=sample_rate, channels=channels)
+        return self._transcribe_gemini_batch_wav(
+            wav_bytes,
+            cancel_event=cancel_event,
+            deadline=deadline,
+            clip_duration_s=clip_duration_s,
+        )
+
+    def _transcribe_gemini_batch_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+        clip_duration_s: float = 0.0,
+    ) -> Optional[str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        keys = self._next_batch_keys()
+        if not keys:
+            return None
+        url = GEMINI_GENERATE_URL_TEMPLATE.format(model=GEMINI_TRANSCRIBE_BATCH_MODEL)
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "audio/wav",
+                                "data": base64.b64encode(wav_bytes).decode("ascii"),
+                            }
+                        }
+                    ]
+                }
+            ],
+            "generationConfig": {"audioTranscriptionConfig": {"mode": "SMART"}},
+        }
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.Client(timeout=30.0)
+
+        for key in keys:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            timeout_s = self._duration_timeout_s(clip_duration_s, deadline)
+            if timeout_s is None:
+                return None
+            try:
+                resp = self._http.post(
+                    url,
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=timeout_s,
+                )
+            except Exception as exc:
+                logger.warning("Gemini batch STT error: %s", _redact_ws_secret(exc))
+                continue
+            status = getattr(resp, "status_code", None)
+            if status == 200:
+                self._record_batch_key_success(key)
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    logger.warning("Gemini batch STT unreadable JSON: %s", exc)
+                    continue
+                extracted = self._extract_gemini_transcription_text(data)
+                if is_hallucination(extracted):
+                    logger.info("[STT] Filtered Gemini batch transcript: %r", extracted)
+                    return None
+                return extracted.strip()
+            if status == 429:
+                retry_after = _parse_retry_after_seconds(getattr(resp, "headers", None))
+                cooldown = self._record_batch_key_rate_limit(key, retry_after_s=retry_after)
+                logger.warning("Gemini batch STT HTTP 429; key cooling %.0fs", cooldown)
+                continue
+            if status in {401, 403}:
+                cooldown = self._record_batch_key_rate_limit(key, permanent=True)
+                logger.warning("Gemini batch STT HTTP %s; key cooling %.0fs", status, cooldown)
+                continue
+            logger.warning("Gemini batch STT HTTP %s", status)
+            if isinstance(status, int) and 400 <= status < 500:
+                return None
+        return None
+
+    def _transcribe_groq(
+        self,
+        wav_bytes: bytes,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+        clip_duration_s: float = 0.0,
+    ) -> Optional[str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
         key = os.environ.get("GROQ_API_KEY", "").strip()
         if not key:
+            return None
+        if self._groq_cooldown_until > time.monotonic():
+            logger.warning("Groq STT is in rate-limit cooldown; skipping")
+            return None
+        timeout_s = self._duration_timeout_s(clip_duration_s, deadline)
+        if timeout_s is None:
             return None
         if self._http is None or self._http.is_closed:
             self._http = httpx.Client(timeout=30.0)
@@ -1867,15 +2408,22 @@ class WinSTT:
                 "https://api.groq.com/openai/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {key}"},
                 data={
-                    "model": os.environ.get("GIDEON_GROQ_STT_MODEL", "whisper-large-v3"),
+                    "model": os.environ.get("GIDEON_GROQ_STT_MODEL", DEFAULT_GROQ_STT_MODEL),
                     "language": "en",
                     "response_format": "json",
                     "prompt": ", ".join(build_live_stt_vocabulary(60))[:500],
                 },
                 files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                timeout=timeout_s,
             )
             if resp.status_code == 200:
+                self._record_groq_success()
                 return str(resp.json().get("text") or "").strip()
+            if resp.status_code == 429:
+                retry_after = _parse_retry_after_seconds(getattr(resp, "headers", None))
+                cooldown = self._record_groq_rate_limit(retry_after_s=retry_after)
+                logger.warning("Groq STT HTTP 429; cooling down %.0fs", cooldown)
+                return None
             logger.warning("Groq STT HTTP %s: %s", resp.status_code, resp.text[:150])
         except Exception as exc:
             logger.warning("Groq STT error: %s", exc)

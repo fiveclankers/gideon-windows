@@ -35,10 +35,17 @@ DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_LOCAL_MODEL = "qwen3:1.7b"
 DEFAULT_GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_GROQ_MODEL = "qwen/qwen3-32b"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_CLEANUP_MODEL = "gemma-4-31b-it"
+DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_CLEANUP_MODEL
 GEMINI_GENERATE_URL_TEMPLATE = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 )
+_CLEANUP_MAX_WORKERS = 2
+_CLEANUP_SEMAPHORE = threading.BoundedSemaphore(_CLEANUP_MAX_WORKERS)
+_GEMINI_CLEANUP_LOCK = threading.Lock()
+_GEMINI_CLEANUP_COOLDOWNS: Dict[str, float] = {}
+_GEMINI_CLEANUP_STRIKES: Dict[str, int] = {}
+_GEMINI_CLEANUP_ESCALATION_S: Tuple[float, ...] = (62.0, 300.0, 3600.0)
 
 MIN_WORDS_FOR_CLEANUP = 3
 MAX_LENGTH_RATIO = 1.5
@@ -663,6 +670,37 @@ def _post_ollama_chat(
     return str(data["message"]["content"]).strip()
 
 
+def _record_gemini_cleanup_rate_limit(key: str, headers: object = None, *, permanent: bool = False) -> float:
+    retry_after: Optional[float] = None
+    try:
+        from decision_router import parse_retry_after_seconds
+
+        retry_after = parse_retry_after_seconds(headers)
+    except Exception:
+        retry_after = None
+    with _GEMINI_CLEANUP_LOCK:
+        strikes = _GEMINI_CLEANUP_STRIKES.get(key, 0) + 1
+        _GEMINI_CLEANUP_STRIKES[key] = strikes
+        if permanent:
+            cooldown = 3600.0
+        elif retry_after is not None:
+            cooldown = max(5.0, min(3600.0, float(retry_after)))
+        else:
+            cooldown = _GEMINI_CLEANUP_ESCALATION_S[
+                min(strikes - 1, len(_GEMINI_CLEANUP_ESCALATION_S) - 1)
+            ]
+        until = time.monotonic() + cooldown
+        _GEMINI_CLEANUP_COOLDOWNS[key] = max(_GEMINI_CLEANUP_COOLDOWNS.get(key, 0.0), until)
+        return cooldown
+
+
+def _record_gemini_cleanup_success(key: str) -> None:
+    with _GEMINI_CLEANUP_LOCK:
+        if _GEMINI_CLEANUP_COOLDOWNS.get(key, 0.0) <= time.monotonic():
+            _GEMINI_CLEANUP_COOLDOWNS.pop(key, None)
+            _GEMINI_CLEANUP_STRIKES.pop(key, None)
+
+
 def _post_gemini_generate(
     model: str,
     system_prompt: str,
@@ -672,17 +710,33 @@ def _post_gemini_generate(
 ) -> str:
     url = GEMINI_GENERATE_URL_TEMPLATE.format(model=model)
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    max_output_tokens = max(128, min(2048, len(user_prompt) + 64))
+    gen_config: Dict[str, object] = {
+        "temperature": 0.0,
+        "maxOutputTokens": max_output_tokens,
+    }
+    if model.strip().lower().startswith("gemma-4-"):
+        gen_config["thinkingConfig"] = {"thinkingLevel": "minimal"}
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {"temperature": 0.0},
+        "generationConfig": gen_config,
     }
     with httpx.Client(timeout=httpx.Timeout(timeout_s)) as client:
         resp = client.post(url, headers=headers, json=payload)
+        if resp.status_code == 429:
+            _record_gemini_cleanup_rate_limit(api_key, getattr(resp, "headers", None))
+        elif resp.status_code in {401, 403}:
+            _record_gemini_cleanup_rate_limit(api_key, permanent=True)
         resp.raise_for_status()
+        _record_gemini_cleanup_success(api_key)
         data = resp.json()
     parts = data["candidates"][0]["content"]["parts"]
-    return "".join(str(p.get("text", "")) for p in parts).strip()
+    return "".join(
+        str(p.get("text", ""))
+        for p in parts
+        if isinstance(p, dict) and p.get("thought") is not True
+    ).strip()
 
 
 def _build_default_local_backend(env: Mapping[str, str], model_override: str) -> Tuple[CleanupBackend, str]:
@@ -739,21 +793,43 @@ def _effective_runtime_env(
     return merged, True
 
 
-def _resolve_gemini_api_key(env: Mapping[str, str], *, allow_key_file: bool = False) -> str:
-    """Resolve Gemini API key from env, falling back to ``gemini_keys.txt`` at live runtime only."""
+def _resolve_gemini_api_keys(env: Mapping[str, str], *, allow_key_file: bool = False) -> Tuple[str, ...]:
+    """Resolve REST-pool Gemini keys (Keys #1-#2), preferring role-aware file assignment at runtime."""
+    try:
+        from decision_router import gemini_api_keys, select_rest_gemini_keys
+    except Exception:
+        def select_rest_gemini_keys(keys):  # type: ignore[misc]
+            items = tuple(dict.fromkeys(str(k).strip() for k in keys if str(k).strip()))
+            return items[:2] if len(items) >= 3 else items
+
+        def gemini_api_keys():  # type: ignore[misc]
+            return ()
+
+    if allow_key_file:
+        pool = select_rest_gemini_keys(gemini_api_keys())
+        if pool:
+            return tuple(pool)
+    candidates: List[str] = []
     direct = (env.get("GEMINI_API_KEY") or "").strip()
     if direct:
-        return direct
-    if not allow_key_file:
-        return ""
-    try:
-        from decision_router import gemini_api_keys
+        candidates.append(direct)
+    for part in (env.get("GEMINI_API_KEYS") or "").split(","):
+        p = part.strip()
+        if p:
+            candidates.append(p)
+    return tuple(select_rest_gemini_keys(candidates))
 
-        keys = gemini_api_keys()
-        if keys:
-            return str(keys[0]).strip()
-    except Exception:
-        pass
+
+def _resolve_gemini_api_key(env: Mapping[str, str], *, allow_key_file: bool = False) -> str:
+    """Return the first non-cooling Gemini REST-pool API key (Keys #1-#2)."""
+    keys = _resolve_gemini_api_keys(env, allow_key_file=allow_key_file)
+    if not keys:
+        return ""
+    now = time.monotonic()
+    with _GEMINI_CLEANUP_LOCK:
+        for key in keys:
+            if _GEMINI_CLEANUP_COOLDOWNS.get(key, 0.0) <= now:
+                return key
     return ""
 
 
@@ -764,9 +840,30 @@ def _build_default_cloud_backend(
     allow_key_file: bool = False,
 ) -> Optional[Tuple[CleanupBackend, str]]:
     custom_url = (env.get("GIDEON_DICTATION_CLEANUP_CLOUD_URL") or "").strip()
+    explicit_provider = (env.get("GIDEON_DICTATION_CLEANUP_PROVIDER") or "").strip().lower()
     groq_key = (env.get("GROQ_API_KEY") or "").strip()
     gemini_key = _resolve_gemini_api_key(env, allow_key_file=allow_key_file)
     custom_key = (env.get("GIDEON_DICTATION_CLEANUP_API_KEY") or "").strip()
+
+    def _make_groq() -> Tuple[CleanupBackend, str]:
+        model = model_override or DEFAULT_GROQ_MODEL
+
+        def _call_groq(system_prompt: str, user_prompt: str, resolved_model: str, timeout_s: float) -> BackendResponse:
+            text = _post_openai_compatible(
+                DEFAULT_GROQ_URL, resolved_model, system_prompt, user_prompt, timeout_s, groq_key
+            )
+            return BackendResponse(text=text, model=resolved_model, used_cloud=True)
+
+        return _call_groq, model
+
+    def _make_gemini() -> Tuple[CleanupBackend, str]:
+        model = model_override or DEFAULT_GEMINI_CLEANUP_MODEL
+
+        def _call_gemini(system_prompt: str, user_prompt: str, resolved_model: str, timeout_s: float) -> BackendResponse:
+            text = _post_gemini_generate(resolved_model, system_prompt, user_prompt, timeout_s, gemini_key)
+            return BackendResponse(text=text, model=resolved_model, used_cloud=True)
+
+        return _call_gemini, model
 
     if custom_url:
         model = model_override or DEFAULT_GROQ_MODEL
@@ -778,25 +875,24 @@ def _build_default_cloud_backend(
 
         return _call_custom, model
 
-    if groq_key:
-        model = model_override or DEFAULT_GROQ_MODEL
+    if explicit_provider == "groq" or (
+        not explicit_provider and "/" in model_override
+    ):
+        if groq_key:
+            return _make_groq()
+        return None
 
-        def _call_groq(system_prompt: str, user_prompt: str, resolved_model: str, timeout_s: float) -> BackendResponse:
-            text = _post_openai_compatible(
-                DEFAULT_GROQ_URL, resolved_model, system_prompt, user_prompt, timeout_s, groq_key
-            )
-            return BackendResponse(text=text, model=resolved_model, used_cloud=True)
+    if explicit_provider == "gemini":
+        if gemini_key:
+            return _make_gemini()
+        return None
 
-        return _call_groq, model
-
+    # Default cloud precedence: Gemini (gemma-4-31b-it) BEFORE Groq.
     if gemini_key:
-        model = model_override or DEFAULT_GEMINI_MODEL
+        return _make_gemini()
 
-        def _call_gemini(system_prompt: str, user_prompt: str, resolved_model: str, timeout_s: float) -> BackendResponse:
-            text = _post_gemini_generate(resolved_model, system_prompt, user_prompt, timeout_s, gemini_key)
-            return BackendResponse(text=text, model=resolved_model, used_cloud=True)
-
-        return _call_gemini, model
+    if groq_key:
+        return _make_groq()
 
     return None
 
@@ -805,7 +901,9 @@ def _run_bounded(
     fn: Callable[[], Union[str, BackendResponse]],
     timeout_s: float,
 ) -> Union[str, BackendResponse]:
-    """Run ``fn`` in a daemon thread so timeout never waits on shutdown."""
+    """Run ``fn`` in a bounded pool of daemon threads (max 2) so timeouts never pile up workers."""
+    if not _CLEANUP_SEMAPHORE.acquire(blocking=False):
+        raise RuntimeError("cleanup_busy")
     fut: concurrent.futures.Future[Union[str, BackendResponse]] = concurrent.futures.Future()
 
     def _worker() -> None:
@@ -817,9 +915,15 @@ def _run_bounded(
         else:
             if not fut.done():
                 fut.set_result(result)
+        finally:
+            _CLEANUP_SEMAPHORE.release()
 
-    thread = threading.Thread(target=_worker, name="gideon-transcript-cleanup", daemon=True)
-    thread.start()
+    try:
+        thread = threading.Thread(target=_worker, name="gideon-transcript-cleanup", daemon=True)
+        thread.start()
+    except BaseException:
+        _CLEANUP_SEMAPHORE.release()
+        raise
     return fut.result(timeout=timeout_s)
 
 

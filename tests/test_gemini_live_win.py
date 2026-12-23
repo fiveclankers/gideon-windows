@@ -2506,7 +2506,7 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
         self.assertEqual(engines_win.DEFAULT_HYDROGEN_MODEL, "gemini-helium")
         self.assertEqual(
             engines_win.DEFAULT_HYDROGEN_FALLBACK_MODELS,
-            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            ("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"),
         )
         codex_preamble = engines_win.build_codex_win_preamble().lower()
         self.assertIn("never take screenshots for local file lookups", codex_preamble)
@@ -2806,6 +2806,213 @@ class TestWinGeminiLiveEngine(unittest.TestCase):
             self.assertIn("key=***", joined)
 
         asyncio.run(_run())
+
+    def test_live_model_catalog_and_gemini_live_1_skips_model_role_seed(self):
+        self.assertEqual(
+            le.LIVE_MODELS,
+            ("gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"),
+        )
+        self.assertTrue(le.get_live_model_spec("gemini-live-1")["skip_model_role_seed"])
+        self.assertFalse(le.get_live_model_spec("gemini-live-1")["allow_prewarm"])
+        self.assertEqual(le.get_live_model_spec("gemini-live-duplex-1")["transport"], "interactions_live")
+        self.assertFalse(le.get_live_model_spec("gemini-live-duplex-1")["allow_prewarm"])
+
+        ws_list: list[_FakeWebSocket] = []
+
+        def script(ws: _FakeWebSocket, msg: dict[str, Any]) -> None:
+            if "setup" in msg:
+                ws.push_server({"setupComplete": {}})
+            elif "clientContent" in msg and msg["clientContent"].get("turnComplete") is True:
+                ws.push_server({"serverContent": {"outputTranscription": {"text": "Ready."}, "turnComplete": True}})
+
+        def connector(_url: str) -> _FakeWebSocket:
+            ws = _FakeWebSocket(script)
+            ws_list.append(ws)
+            return ws
+
+        async def _run() -> None:
+            eng = le.WinGeminiLiveEngine(
+                _BusSpy(),
+                model="gemini-live-1",
+                speak_enabled=False,
+                api_keys=("k3",),
+                ws_connector=connector,
+            )
+            # Prewarm is disabled on scarce 20 RPD model
+            self.assertFalse(await eng.preconnect())
+            self.assertEqual(len(ws_list), 0)
+
+            res = await eng.send_text_turn("Hello")
+            self.assertEqual(res["outcome"], "ok")
+            self.assertEqual(len(ws_list), 1)
+            self.assertEqual(ws_list[0].sent[0]["setup"]["model"], "models/gemini-live-1")
+            # No model-role fewshot seed sent
+            model_role_turns = [
+                m for m in ws_list[0].sent
+                if "clientContent" in m
+                and any(t.get("role") == "model" for t in m["clientContent"].get("turns", []))
+            ]
+            self.assertEqual(model_role_turns, [])
+            await eng.shutdown()
+
+        asyncio.run(_run())
+
+    def test_gemini_live_duplex_1_routes_to_interactions_live_never_bidi(self):
+        urls_seen: list[str] = []
+        ws_list: list[_FakeWebSocket] = []
+
+        def script(ws: _FakeWebSocket, msg: dict[str, Any]) -> None:
+            if "interaction.create" in msg:
+                ws.push_server({"type": "interaction.ready"})
+            elif "interaction.input.end" in msg:
+                ws.push_server({"type": "interaction.output.transcript", "text": "Duplex reply."})
+                ws.push_server({"type": "interaction.turn_complete"})
+
+        def connector(url: str) -> _FakeWebSocket:
+            urls_seen.append(url)
+            ws = _FakeWebSocket(script)
+            ws_list.append(ws)
+            return ws
+
+        async def _run() -> None:
+            eng = le.WinGeminiLiveEngine(
+                _BusSpy(),
+                model="gemini-live-duplex-1",
+                speak_enabled=False,
+                api_keys=("k3", "k4"),
+                ws_connector=connector,
+            )
+            self.assertFalse(await eng.preconnect())
+            self.assertEqual(urls_seen, [])
+
+            ok = await eng.begin_voice_turn()
+            self.assertTrue(ok)
+            self.assertEqual(len(urls_seen), 1)
+            self.assertIn("v1beta/interactions/live", urls_seen[0])
+            self.assertNotIn("BidiGenerateContent", urls_seen[0])
+            self.assertIn("interaction.create", ws_list[0].sent[0])
+
+            await eng.push_pcm_chunk(b"\x00\x00" * 160)
+            self.assertIn("interaction.input.audio", ws_list[0].sent[1])
+
+            res = await eng.finish_voice_turn(timeout_s=2.0)
+            self.assertEqual(res["outcome"], "ok")
+            self.assertEqual(res["reply"], "Duplex reply.")
+            await eng.shutdown()
+
+        asyncio.run(_run())
+
+    def test_set_model_switches_lazily_clears_handle_and_preserves_cooldowns(self):
+        ws_list: list[_FakeWebSocket] = []
+
+        def script(ws: _FakeWebSocket, msg: dict[str, Any]) -> None:
+            if "setup" in msg:
+                ws.push_server({"setupComplete": {}})
+
+        async def _run() -> None:
+            eng = le.WinGeminiLiveEngine(
+                _BusSpy(),
+                model="gemini-4-live",
+                speak_enabled=False,
+                api_keys=("k3", "k4"),
+                ws_connector=lambda _url: (ws := _FakeWebSocket(script), ws_list.append(ws))[0],
+            )
+            self.assertTrue(await eng.ensure_connected())
+            eng.resumption_handle = "handles/old"
+            eng._resumption_key = "k3"
+            eng._mark_rate_limited("k4")
+            cd_before = eng._cooldown_until["k4"]
+
+            # No-op when selecting same model
+            self.assertEqual(await eng.set_model("gemini-4-live"), "gemini-4-live")
+            self.assertTrue(eng.is_connected)
+            self.assertEqual(eng.resumption_handle, "handles/old")
+
+            # Switching clears WS & resumption handle, preserves cooldowns, does not connect eagerly
+            self.assertEqual(await eng.set_model("gemini-live-1"), "gemini-live-1")
+            self.assertFalse(eng.is_connected)
+            self.assertIsNone(eng.resumption_handle)
+            self.assertEqual(eng._cooldown_until["k4"], cd_before)
+            self.assertEqual(len(ws_list), 1)
+
+            with self.assertRaises(ValueError):
+                await eng.set_model("unknown-model-xyz")
+            await eng.shutdown()
+
+        asyncio.run(_run())
+
+    def test_live_retry_hygiene_overload_stale_handle_and_no_tool_replay(self):
+        from websockets.exceptions import ConnectionClosedError
+        from websockets.frames import Close
+
+        # 1. 1011 / 503 classified as transient overload, not escalating quota
+        overload_exc = ConnectionClosedError(Close(1011, "Service overloaded"), Close(1011, "Service overloaded"), True)
+        self.assertFalse(le.WinGeminiLiveEngine._is_rate_limit_error(overload_exc, close_code=1011))
+        self.assertTrue(le.WinGeminiLiveEngine._is_transient_overload_error(overload_exc, close_code=1011))
+        quota_exc = RuntimeError("HTTP 429 quota exceeded")
+        self.assertTrue(le.WinGeminiLiveEngine._is_rate_limit_error(quota_exc))
+
+        # 2. Close reason sanitization redacts keys and strips newlines
+        bad_exc = ConnectionClosedError(
+            Close(1008, "bad?key=AIzaSySECRETKEY1234567890\nline2"),
+            Close(1008, "bad?key=AIzaSySECRETKEY1234567890\nline2"),
+            True,
+        )
+        formatted = le.WinGeminiLiveEngine._format_ws_error(bad_exc)
+        self.assertNotIn("AIzaSySECRETKEY1234567890", formatted)
+        self.assertNotIn("\n", formatted)
+
+        # 3. Non-stale handle error does NOT retry immediately on same key
+        attempts: list[str] = []
+
+        def non_stale_connector(url: str) -> _FakeWebSocket:
+            attempts.append(url)
+            raise ConnectionClosedError(Close(1008, "Permission denied"), Close(1008, "Permission denied"), True)
+
+        async def _run_non_stale() -> None:
+            eng = le.WinGeminiLiveEngine(
+                _BusSpy(), speak_enabled=False, api_keys=("k3",), ws_connector=non_stale_connector
+            )
+            eng.resumption_handle = "handles/foo"
+            eng._resumption_key = "k3"
+            self.assertFalse(await eng.ensure_connected())
+            self.assertEqual(len(attempts), 1)
+            await eng.shutdown()
+
+        asyncio.run(_run_non_stale())
+
+        # 4. Text turn is NOT replayed when a tool already executed
+        turn_calls = 0
+
+        async def _run_no_replay() -> None:
+            nonlocal turn_calls
+            eng = le.WinGeminiLiveEngine(_BusSpy(), speak_enabled=False, api_keys=("k3",))
+
+            async def _ensure_ok() -> bool:
+                eng._ws = object()
+                eng._setup_complete = True
+                return True
+
+            async def _fake_send(_ws: Any, _payload: dict[str, Any]) -> None:
+                nonlocal turn_calls
+                turn_calls += 1
+
+            async def _fake_collect(*, timeout_s: float) -> dict[str, Any]:
+                return {
+                    "outcome": "error",
+                    "reply": "",
+                    "first_audio_s": None,
+                    "tool_calls": [{"name": "launch_app", "result": {"ok": True}}],
+                }
+
+            eng.ensure_connected = _ensure_ok  # type: ignore[method-assign]
+            eng._send_json = _fake_send  # type: ignore[method-assign]
+            eng._collect_turn_response = _fake_collect  # type: ignore[method-assign]
+            res = await eng.send_text_turn("Open notepad")
+            self.assertEqual(res["outcome"], "error")
+            self.assertEqual(turn_calls, 1)
+
+        asyncio.run(_run_no_replay())
 
 
 if __name__ == "__main__":

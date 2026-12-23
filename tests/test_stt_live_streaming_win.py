@@ -325,13 +325,19 @@ class TestGeminiTranscribeLiveSession(unittest.TestCase):
 
 class TestWinSTTLiveIntegration(unittest.TestCase):
     def test_active_backend_backwards_compatibility(self) -> None:
-        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False):
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=()),
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_key"}, clear=False),
+        ):
             stt = stt_win.WinSTT(backend="auto")
             self.assertEqual(stt.active_backend(), "groq")
             self.assertEqual(stt_win.WinSTT(backend="whispercpp").active_backend(), "whispercpp")
             self.assertEqual(stt_win.WinSTT(backend="live").active_backend(), "live")
 
-        with patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False):
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=()),
+            patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=False),
+        ):
             self.assertEqual(stt_win.WinSTT(backend="auto").active_backend(), "whispercpp")
 
     def test_live_streaming_enabled_and_key_rotation_cooldown(self) -> None:
@@ -369,7 +375,10 @@ class TestWinSTTLiveIntegration(unittest.TestCase):
             self.assertFalse(stt_win.WinSTT(backend="auto").live_streaming_enabled())
 
     def test_transcribe_with_live_fallback_paths(self) -> None:
-        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_dummy"}, clear=False):
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=()),
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_dummy"}, clear=False),
+        ):
             stt = stt_win.WinSTT(backend="auto")
 
             # Live success skips transcribe_pcm
@@ -534,7 +543,10 @@ class TestWinSTTLiveIntegration(unittest.TestCase):
             async def close(self) -> None:
                 self.closed = True
 
-        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk_dummy"}, clear=False):
+        with (
+            patch.object(stt_win, "_load_gemini_api_keys", return_value=()),
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_dummy"}, clear=False),
+        ):
             stt = stt_win.WinSTT(backend="auto")
 
             # 1. Early close after partial segment MUST fall back to Groq on full PCM

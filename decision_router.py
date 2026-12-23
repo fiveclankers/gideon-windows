@@ -17,6 +17,7 @@ Secrets are read from the environment only. Nothing is logged except status.
 from __future__ import annotations
 
 import base64
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
@@ -108,6 +109,53 @@ def gemini_api_keys() -> Tuple[str, ...]:
     return tuple(unique)
 
 
+def select_rest_gemini_keys(all_keys: Iterable[str]) -> Tuple[str, ...]:
+    """Reserve Keys #1-#2 for REST pools when 3+ Gemini keys are configured."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in all_keys:
+        key = str(raw or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    if len(cleaned) >= 3:
+        return tuple(cleaned[:2])
+    return tuple(cleaned)
+
+
+def parse_retry_after_seconds(headers: Any) -> Optional[float]:
+    """Parse numeric or HTTP-date ``Retry-After`` headers into seconds."""
+    if headers is None:
+        return None
+    header: Any = None
+    try:
+        header = headers.get("Retry-After")
+        if header is None or not str(header).strip():
+            header = headers.get("retry-after")
+    except Exception:
+        return None
+    if header is None:
+        return None
+    raw = str(header).strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        if math.isfinite(val):
+            return val
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            delta = dt.timestamp() - time.time()
+            if math.isfinite(delta):
+                return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def compact_criteria_enabled() -> bool:
     """Resolve ``GIDEON_DECISION_COMPACT_CRITERIA`` (default: enabled)."""
     raw = os.environ.get("GIDEON_DECISION_COMPACT_CRITERIA")
@@ -164,7 +212,7 @@ class GeminiDecisionDispatcher:
         self._explicit_keys = api_keys is not None
         self._keys_file: Optional[Path] = None if self._explicit_keys else gemini_keys_file_path()
         if api_keys is None:
-            api_keys = gemini_api_keys()
+            api_keys = select_rest_gemini_keys(gemini_api_keys())
         self.api_keys: Tuple[str, ...] = tuple(k.strip() for k in api_keys if k and k.strip())
         self._key_index = 0
         self._key_lock = threading.Lock()
@@ -225,7 +273,7 @@ class GeminiDecisionDispatcher:
             if signature == self._keys_file_sig:
                 return
             self._keys_file_sig = signature
-            fresh = gemini_api_keys()
+            fresh = select_rest_gemini_keys(gemini_api_keys())
             self.api_keys = fresh
             live = set(fresh)
             # Preserve cooldowns/strikes for surviving keys, prune removed ones.
@@ -287,22 +335,20 @@ class GeminiDecisionDispatcher:
 
     def _record_success(self, key: str, model: Optional[str] = None) -> None:
         with self._key_lock:
+            now = time.monotonic()
             if model is None or model == DECISION_MODEL:
                 self._rate_limit_strikes.pop(key, None)
-                self._cooldown_until.pop(key, None)
+                if self._cooldown_until.get(key, 0.0) <= now:
+                    self._cooldown_until.pop(key, None)
             if model is not None:
                 self._model_key_strikes.pop((model, key), None)
-                self._model_key_cooldown_until.pop((model, key), None)
+                if self._model_key_cooldown_until.get((model, key), 0.0) <= now:
+                    self._model_key_cooldown_until.pop((model, key), None)
 
     def _record_rate_limit(self, key: str, response: Any, model: Optional[str] = None) -> float:
         """Cool ``key`` down for ``model``, honouring ``Retry-After`` and escalating streaks."""
-        header: Any = None
         headers = getattr(response, "headers", None)
-        if headers is not None:
-            try:
-                header = headers.get("Retry-After")
-            except Exception:  # exotic/mocked header objects
-                header = None
+        retry_after = parse_retry_after_seconds(headers)
         with self._key_lock:
             is_primary = model is None or model == DECISION_MODEL
             if model is not None:
@@ -313,14 +359,6 @@ class GeminiDecisionDispatcher:
                 strikes = self._rate_limit_strikes.get(key, 0) + 1
             if is_primary:
                 self._rate_limit_strikes[key] = strikes
-            retry_after: Optional[float] = None
-            if header is not None and str(header).strip():
-                try:
-                    retry_after = float(str(header).strip())
-                    if not math.isfinite(retry_after):
-                        retry_after = None
-                except (TypeError, ValueError):
-                    retry_after = None
             if retry_after is not None:
                 cooldown = min(max(retry_after, RETRY_AFTER_MIN_S), RETRY_AFTER_MAX_S)
             else:
@@ -328,9 +366,11 @@ class GeminiDecisionDispatcher:
                 cooldown = _COOLDOWN_ESCALATION_S[step]
             until = time.monotonic() + cooldown
             if model is not None:
-                self._model_key_cooldown_until[(model, key)] = until
+                self._model_key_cooldown_until[(model, key)] = max(
+                    self._model_key_cooldown_until.get((model, key), 0.0), until
+                )
             if is_primary:
-                self._cooldown_until[key] = until
+                self._cooldown_until[key] = max(self._cooldown_until.get(key, 0.0), until)
         return cooldown
 
     def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -344,16 +384,23 @@ class GeminiDecisionDispatcher:
         now = time.monotonic()
         active_models = [m for m in candidates if self._model_cooldown_until.get(m, 0.0) <= now]
         if not active_models:
-            active_models = candidates
+            raise DecisionAPIError("all Decision models are in cooldown")
 
+        deadline = now + max(self.timeout_s * 1.5, 2.5)
         any_attempted = False
         last_error: Optional[BaseException] = None
         for model_idx, model in enumerate(active_models):
+            if time.monotonic() >= deadline:
+                last_error = DecisionAPIError("Decision routing deadline exceeded")
+                break
             req_payload = payload if payload.get("model") == model else {**payload, "model": model}
             attempted: set[str] = set()
             saw_5xx = False
             model_switched = False
             while True:
+                if time.monotonic() >= deadline:
+                    last_error = DecisionAPIError("Decision routing deadline exceeded")
+                    break
                 key = self._take_key(attempted, model=model)
                 if key is None:
                     break
@@ -393,9 +440,13 @@ class GeminiDecisionDispatcher:
                     until = time.monotonic() + cooldown
                     with self._key_lock:
                         if model is not None:
-                            self._model_key_cooldown_until[(model, key)] = until
+                            self._model_key_cooldown_until[(model, key)] = max(
+                                self._model_key_cooldown_until.get((model, key), 0.0), until
+                            )
                         if model is None or model == DECISION_MODEL:
-                            self._cooldown_until[key] = until
+                            self._cooldown_until[key] = max(
+                                self._cooldown_until.get(key, 0.0), until
+                            )
                     last_error = DecisionAPIError(f"Decision ({model}) HTTP {status}")
                     logger.warning(
                         "Decision (%s) HTTP %s; cooling key %.0fs and rotating",

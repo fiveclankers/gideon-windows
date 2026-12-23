@@ -40,9 +40,17 @@ _UNSET: Any = object()
 
 try:
     from live_engine_win import DEFAULT_LIVE_MODEL as _DEFAULT_LIVE_MODEL
+    from live_engine_win import LIVE_MODEL_CATALOG as _LIVE_MODEL_CATALOG
+    from live_engine_win import LIVE_MODELS as _LIVE_MODELS
     from live_engine_win import LIVE_VOICES as _LIVE_VOICES
 except Exception:  # pragma: no cover - standalone fallback
     _DEFAULT_LIVE_MODEL = "gemini-4-live"
+    _LIVE_MODEL_CATALOG = {
+        "gemini-4-live": {"label": "gemini-4-live (Default)", "transport": "bidi", "rpd": None},
+        "gemini-live-1": {"label": "gemini-live-1 (20 RPD)", "transport": "bidi", "rpd": 20},
+        "gemini-live-duplex-1": {"label": "gemini-live-duplex-1 (5 RPD)", "transport": "interactions_live", "rpd": 5},
+    }
+    _LIVE_MODELS = tuple(_LIVE_MODEL_CATALOG.keys())
     _LIVE_VOICES = (
         "Jori",
         "Zephyr",
@@ -56,7 +64,41 @@ except Exception:  # pragma: no cover - standalone fallback
         "Sulafat",
     )
 
+try:
+    from engines_win import DEFAULT_CODEX_MODEL as _DEFAULT_CODEX_MODEL
+    from engines_win import DEFAULT_HYDROGEN_FALLBACK_MODELS as _DEFAULT_HYDROGEN_FALLBACK_MODELS
+    from engines_win import DEFAULT_HYDROGEN_MODEL as _DEFAULT_HYDROGEN_MODEL
+except Exception:  # pragma: no cover - standalone fallback
+    _DEFAULT_CODEX_MODEL = "gpt-6.1-terra"
+    _DEFAULT_HYDROGEN_MODEL = "gemini-helium"
+    _DEFAULT_HYDROGEN_FALLBACK_MODELS = (
+        "gemini-4-hydrogen",
+        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemma-4-31b-it",
+    )
+
+try:
+    from stt_win import DEFAULT_GROQ_STT_MODEL as _DEFAULT_GROQ_STT_MODEL
+    from stt_win import GEMINI_TRANSCRIBE_BATCH_MODEL as _GEMINI_TRANSCRIBE_BATCH_MODEL
+    from stt_win import GEMINI_TRANSCRIBE_LIVE_MODEL as _GEMINI_TRANSCRIBE_LIVE_MODEL
+except Exception:  # pragma: no cover - standalone fallback
+    _DEFAULT_GROQ_STT_MODEL = "whisper-large-v3"
+    _GEMINI_TRANSCRIBE_BATCH_MODEL = "gemini-transcribe-1"
+    _GEMINI_TRANSCRIBE_LIVE_MODEL = "models/gemini-transcribe-live-1"
+
+try:
+    from transcript_cleanup_win import DEFAULT_GEMINI_CLEANUP_MODEL as _DEFAULT_GEMINI_CLEANUP_MODEL
+    from transcript_cleanup_win import DEFAULT_GROQ_MODEL as _DEFAULT_GROQ_CLEANUP_MODEL
+except Exception:  # pragma: no cover - standalone fallback
+    _DEFAULT_GEMINI_CLEANUP_MODEL = "gemma-4-31b-it"
+    _DEFAULT_GROQ_CLEANUP_MODEL = "qwen/qwen3-32b"
+
 LIVE_VOICES: tuple[str, ...] = tuple(_LIVE_VOICES)
+LIVE_MODELS: tuple[str, ...] = tuple(_LIVE_MODELS)
+LIVE_MODEL_CATALOG: dict[str, dict[str, Any]] = {k: dict(v) for k, v in _LIVE_MODEL_CATALOG.items()}
+_GEMINI_STT_LIVE_LABEL = _GEMINI_TRANSCRIBE_LIVE_MODEL.removeprefix("models/")
+_GEMINI_STT_BATCH_LABEL = _GEMINI_TRANSCRIBE_BATCH_MODEL.removeprefix("models/")
 
 HUD_STYLES: tuple[tuple[str, str], ...] = (
     ("plasma_pill", "Top Pill"),
@@ -692,26 +734,38 @@ def inspect_provider_roles(
         or _safe_non_secret_model(env.get("GIDEON_STT_BACKEND"), known_secrets=known_secrets).lower()
         or "auto"
     )
-    groq_stt_model = _safe_non_secret_model(env.get("GIDEON_GROQ_STT_MODEL"), known_secrets=known_secrets) or "whisper-large-v3"
+    groq_stt_model = (
+        _safe_non_secret_model(env.get("GIDEON_GROQ_STT_MODEL"), known_secrets=known_secrets)
+        or _DEFAULT_GROQ_STT_MODEL
+    )
+    groq_stt_label = f"{groq_stt_model} (groq)"
     live_stt_env = str(env.get("GIDEON_LIVE_STT_ENABLED", "") or "").strip().lower()
     live_stt_disabled = live_stt_env in {"0", "false", "no", "off"}
 
     stt_manual: Optional[str] = None
     if stt_backend == "live":
-        stt_manual = "gemini-transcribe-live-1"
+        stt_manual = _GEMINI_STT_LIVE_LABEL
+    elif stt_backend == "gemini_batch":
+        stt_manual = _GEMINI_STT_BATCH_LABEL
     elif stt_backend == "groq":
-        stt_manual = f"{groq_stt_model} (groq)"
+        stt_manual = groq_stt_label
     elif stt_backend == "whispercpp":
         stt_manual = "whisper.cpp"
     elif stt_backend and stt_backend != "auto":
         stt_manual = stt_backend
 
     if stt_backend == "live":
-        stt_default = "gemini-transcribe-live-1"
-        stt_fallbacks = [m for m in (f"{groq_stt_model} (groq)" if has_groq else "", "whisper.cpp") if m]
+        stt_default = _GEMINI_STT_LIVE_LABEL
+        stt_fallbacks = [
+            m for m in (_GEMINI_STT_BATCH_LABEL, groq_stt_label if has_groq else "", "whisper.cpp") if m
+        ]
+        stt_provider = "gemini"
+    elif stt_backend == "gemini_batch":
+        stt_default = _GEMINI_STT_BATCH_LABEL
+        stt_fallbacks = []
         stt_provider = "gemini"
     elif stt_backend == "groq":
-        stt_default = f"{groq_stt_model} (groq)"
+        stt_default = groq_stt_label
         stt_fallbacks = ["whisper.cpp"]
         stt_provider = "groq"
     elif stt_backend == "whispercpp":
@@ -719,11 +773,17 @@ def inspect_provider_roles(
         stt_fallbacks = []
         stt_provider = "local"
     elif has_gemini and not live_stt_disabled:
-        stt_default = "gemini-transcribe-live-1"
-        stt_fallbacks = [m for m in (f"{groq_stt_model} (groq)" if has_groq else "", "whisper.cpp") if m]
+        stt_default = _GEMINI_STT_LIVE_LABEL
+        stt_fallbacks = [
+            m for m in (_GEMINI_STT_BATCH_LABEL, groq_stt_label if has_groq else "", "whisper.cpp") if m
+        ]
+        stt_provider = "gemini"
+    elif has_gemini:
+        stt_default = _GEMINI_STT_BATCH_LABEL
+        stt_fallbacks = [m for m in (groq_stt_label if has_groq else "", "whisper.cpp") if m]
         stt_provider = "gemini"
     elif has_groq:
-        stt_default = f"{groq_stt_model} (groq)"
+        stt_default = groq_stt_label
         stt_fallbacks = ["whisper.cpp"]
         stt_provider = "groq"
     else:
@@ -740,7 +800,7 @@ def inspect_provider_roles(
         manual_env=stt_manual,
         default_model=stt_default,
         fallback_chain=stt_fallbacks,
-        options=["auto", "gemini-transcribe-live-1", f"{groq_stt_model} (groq)", "whisper.cpp"],
+        options=["auto", _GEMINI_STT_LIVE_LABEL, _GEMINI_STT_BATCH_LABEL, groq_stt_label, "whisper.cpp"],
         allow_local_without_key=True,
     )
     transcription["backend"] = stt_backend
@@ -756,9 +816,10 @@ def inspect_provider_roles(
         manual_env=live_manual,
         default_model=_DEFAULT_LIVE_MODEL,
         fallback_chain=["classic (fish audio)"] if has_fish else [],
-        options=[_DEFAULT_LIVE_MODEL],
+        options=list(LIVE_MODELS),
         allow_local_without_key=False,
     )
+    live["model_catalog"] = {k: dict(v) for k, v in LIVE_MODEL_CATALOG.items()}
 
     # --- 3. Routing ---
     routing_raw = _safe_non_secret_model(env.get("GIDEON_TIER1_ROUTER"), known_secrets=known_secrets)
@@ -779,9 +840,9 @@ def inspect_provider_roles(
 
     # --- 4. Reasoning ---
     codex_env_model = _safe_non_secret_model(env.get("GIDEON_CODEX_MODEL"), known_secrets=known_secrets)
-    codex_model = codex_env_model or "gpt-6.1-terra"
+    codex_model = codex_env_model or _DEFAULT_CODEX_MODEL
     hydrogen_env_model = _safe_non_secret_model(env.get("GIDEON_HYDROGEN_MODEL"), known_secrets=known_secrets)
-    hydrogen_model = hydrogen_env_model or "gemini-helium"
+    hydrogen_model = hydrogen_env_model or _DEFAULT_HYDROGEN_MODEL
     reasoning_provider_env = (
         _safe_non_secret_model(env.get("GIDEON_REASONING_PROVIDER"), known_secrets=known_secrets).lower()
     )
@@ -789,7 +850,7 @@ def inspect_provider_roles(
     if raw_h_fb:
         h_fallbacks = [m.strip() for m in raw_h_fb.split(",") if m.strip()]
     else:
-        h_fallbacks = ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+        h_fallbacks = list(_DEFAULT_HYDROGEN_FALLBACK_MODELS)
 
     def _dedupe(items: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -853,6 +914,8 @@ def inspect_provider_roles(
     cleanup_mode_env = cleanup_mode_raw if cleanup_mode_raw in {"off", "local", "cloud", "auto"} else "off"
     cleanup_model_env = _safe_non_secret_model(env.get("GIDEON_DICTATION_CLEANUP_MODEL"), known_secrets=known_secrets)
     cleanup_local_url = bool(str(env.get("GIDEON_DICTATION_CLEANUP_LOCAL_URL") or "").strip())
+    gemini_cleanup_label = f"{_DEFAULT_GEMINI_CLEANUP_MODEL} (gemini)"
+    groq_cleanup_label = f"{_DEFAULT_GROQ_CLEANUP_MODEL} (groq)"
     if cleanup_mode_env == "off" and not cleanup_model_env:
         cleanup_default = "off (raw)"
         cleanup_manual = None
@@ -862,13 +925,17 @@ def inspect_provider_roles(
         cleanup_manual = cleanup_model_env or "local"
         cleanup_fb = ["raw (passthrough)"]
     elif cleanup_mode_env == "cloud":
-        cloud_def = "qwen/qwen3-32b (groq)" if has_groq else ("gemini-2.5-flash (gemini)" if has_gemini else "raw (passthrough)")
+        cloud_def = (
+            gemini_cleanup_label
+            if has_gemini
+            else (groq_cleanup_label if has_groq else "raw (passthrough)")
+        )
         cleanup_default = cloud_def
-        cleanup_manual = cleanup_model_env or "cloud"
+        cleanup_manual = cleanup_model_env or None
         cleanup_fb = [
             m for m in (
-                "qwen/qwen3-32b (groq)" if has_groq else "",
-                "gemini-2.5-flash (gemini)" if has_gemini else "",
+                gemini_cleanup_label if has_gemini else "",
+                groq_cleanup_label if has_groq else "",
                 "raw (passthrough)",
             )
             if m and m != cloud_def
@@ -876,17 +943,17 @@ def inspect_provider_roles(
     elif cleanup_mode_env == "auto":
         if cleanup_local_url:
             cleanup_default = "qwen3:1.7b (local)"
-        elif has_groq:
-            cleanup_default = "qwen/qwen3-32b (groq)"
         elif has_gemini:
-            cleanup_default = "gemini-2.5-flash (gemini)"
+            cleanup_default = gemini_cleanup_label
+        elif has_groq:
+            cleanup_default = groq_cleanup_label
         else:
             cleanup_default = "raw (passthrough)"
-        cleanup_manual = cleanup_model_env or "auto"
+        cleanup_manual = cleanup_model_env or None
         cleanup_fb = [
             m for m in (
-                "qwen/qwen3-32b (groq)" if has_groq else "",
-                "gemini-2.5-flash (gemini)" if has_gemini else "",
+                gemini_cleanup_label if has_gemini else "",
+                groq_cleanup_label if has_groq else "",
                 "raw (passthrough)",
             )
             if m and m != cleanup_default
@@ -898,14 +965,14 @@ def inspect_provider_roles(
 
     cleanup_provider = (
         "local" if (cleanup_mode_env == "local" or (cleanup_mode_env == "auto" and cleanup_local_url))
-        else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and has_groq)
-              else ("gemini" if (cleanup_mode_env in {"cloud", "auto"} and has_gemini) else "none"))
+        else ("gemini" if (cleanup_mode_env in {"cloud", "auto"} and has_gemini)
+              else ("groq" if (cleanup_mode_env in {"cloud", "auto"} and has_groq) else "none"))
     )
     cleanup = _resolve_role(
         role="cleanup",
         label="Dictation Cleanup",
         provider=cleanup_provider,
-        cred_vars=("GROQ_API_KEY", "GEMINI_API_KEY", "gemini_keys.txt", "GIDEON_DICTATION_CLEANUP_API_KEY"),
+        cred_vars=("GEMINI_API_KEY", "GEMINI_API_KEYS", "gemini_keys.txt", "GROQ_API_KEY", "GIDEON_DICTATION_CLEANUP_API_KEY"),
         any_present=has_groq or has_gemini or has_cleanup_custom,
         manual_env=cleanup_manual,
         default_model=cleanup_default,
@@ -1612,6 +1679,7 @@ def build_tray_menu_model(
     voice_mode: str = "live",
     live_voice: str = "Jori",
     live_voices: Sequence[str] = LIVE_VOICES,
+    live_model: Optional[str] = None,
     hud_style: str = "plasma_pill",
     cleanup_mode: str = "off",
     gaming_mode: bool = False,
@@ -1751,6 +1819,26 @@ def build_tray_menu_model(
                     "value": {str(c.get("env")): bool(c.get("present")) for c in creds if isinstance(c, Mapping) and c.get("env")},
                 }
             )
+        if role_key == "live":
+            live_role_catalog = (
+                info.get("model_catalog")
+                if isinstance(info.get("model_catalog"), Mapping)
+                else LIVE_MODEL_CATALOG
+            )
+            selected_live_model = str(live_model or active_model or _DEFAULT_LIVE_MODEL).strip()
+            for model_id, spec in live_role_catalog.items():
+                label = str(spec.get("label") or model_id) if isinstance(spec, Mapping) else str(model_id)
+                sub_items.append(
+                    {
+                        "id": f"live_model:{model_id}",
+                        "label": label,
+                        "kind": "radio",
+                        "enabled": True,
+                        "checked": str(model_id) == selected_live_model,
+                        "action": "set_live_model",
+                        "value": str(model_id),
+                    }
+                )
         provider_children.append(
             {
                 "id": f"provider:{role_key}",
@@ -1951,6 +2039,8 @@ __all__ = [
     "DEFAULT_MANAGE_SCRIPT",
     "GamingModeController",
     "HUD_STYLES",
+    "LIVE_MODELS",
+    "LIVE_MODEL_CATALOG",
     "LIVE_VOICES",
     "PROVIDER_ROLES",
     "build_tray_icon_image",

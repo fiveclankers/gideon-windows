@@ -21,10 +21,12 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import struct
 import sys
@@ -32,6 +34,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
+import uuid
 import webbrowser
 
 import answer_view_win
@@ -106,8 +109,18 @@ COMPACT_BOTTOM_PLASMA_H_PX = 18
 COMPACT_BOTTOM_PEAK_DISP_PX = 6.0
 COMPACT_BOTTOM_LOCK_LIFT_S = 0.14
 COMPACT_BOTTOM_FINALIZE_CYCLE_S = 1.2
-COMPACT_BOTTOM_ACK_SETTLE_S = 0.09
-COMPACT_BOTTOM_ACK_FADE_S = 0.16
+COMPACT_BOTTOM_ACK_PASTED_W_PX = 108
+COMPACT_BOTTOM_ACK_COPIED_W_PX = 116
+COMPACT_BOTTOM_ACK_AUDIO_SAVED_W_PX = 138
+COMPACT_BOTTOM_ACK_ERROR_MIN_W_PX = 128
+COMPACT_BOTTOM_ACK_CROSSFADE_S = 0.12
+COMPACT_BOTTOM_ACK_PASTED_HOLD_S = 0.85
+COMPACT_BOTTOM_ACK_COPIED_HOLD_S = 1.40
+COMPACT_BOTTOM_ACK_AUDIO_SAVED_HOLD_S = 1.60
+COMPACT_BOTTOM_ACK_ERROR_HOLD_S = 3.50
+COMPACT_BOTTOM_ACK_SETTLE_S = COMPACT_BOTTOM_ACK_CROSSFADE_S
+COMPACT_BOTTOM_ACK_FADE_S = 0.18
+COMPACT_BOTTOM_WIDTH_OMEGA = 32.0
 
 # Native Dynamic Island expanded answer card (exact Astra spec)
 EXPANDED_WIDTH_PX = 540
@@ -127,8 +140,20 @@ EXPANDED_OPEN_OMEGA_W = 18.0
 EXPANDED_OPEN_OMEGA_H = 21.0
 EXPANDED_CLOSE_OMEGA = 26.0
 EXPANDED_INTERACTIVE_T = 0.15
+EXPANDED_FOOTER_INTERACTIVE_T = 0.85
 EXPANDED_REVEAL_T0 = 0.20
 EXPANDED_REVEAL_T1 = 0.65
+
+# Distinct follow-up popup class name (used by global Escape hook) & editor state machine
+FOLLOWUP_POPUP_CLASS_NAME = "GideonHudFollowupPopup"
+WM_APP_OPEN_FOLLOWUP = 0x8000 + 41
+WM_APP_CHECK_FOCUS = 0x8000 + 42
+WM_APP_FOLLOWUP_RESULT = 0x8000 + 43
+FOLLOWUP_STATE_CLOSED = "CLOSED"
+FOLLOWUP_STATE_OPENING = "OPENING"
+FOLLOWUP_STATE_EDITING = "EDITING"
+FOLLOWUP_STATE_SUBMITTING = "SUBMITTING"
+FOLLOWUP_STATE_CLOSING = "CLOSING"
 
 _READABLE_DICTATION_ERRORS = frozenset({
     "needs attention",
@@ -530,6 +555,177 @@ def _is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def _log_hud_diag(event: str, **fields: Any) -> None:
+    """Append sanitized diagnostic record (NEVER include user draft text)."""
+    record: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "event": str(event or ""),
+    }
+    for key, val in fields.items():
+        if key.lower() in {"draft", "text", "question", "payload", "body"}:
+            continue
+        record[key] = val
+    try:
+        log_dir_env = os.environ.get("GIDEON_LOG_DIR", "").strip()
+        if log_dir_env:
+            log_dir = Path(log_dir_env)
+        else:
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            log_dir = (Path(local_app_data) / "gideon-win" / "logs") if local_app_data else (Path.home() / "AppData" / "Local" / "gideon-win" / "logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "hud_diag.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=True) + "\n")
+    except Exception:
+        pass
+
+
+def configure_win64_signatures(
+    user32: Any = None,
+    kernel32: Any = None,
+    gdi32: Any = None,
+) -> None:
+    """Explicitly declare Win64 pointer-sized ctypes argtypes/restype for HUD Win32 APIs."""
+    if not _is_windows():
+        return
+    if kernel32 is not None:
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
+        if hasattr(kernel32, "PeekNamedPipe"):
+            kernel32.PeekNamedPipe.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.PeekNamedPipe.restype = wintypes.BOOL
+    if user32 is not None:
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        if hasattr(user32, "GetDpiForWindow"):
+            user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = ctypes.c_ssize_t
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.PostQuitMessage.restype = None
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetFocus.argtypes = []
+        user32.GetFocus.restype = wintypes.HWND
+        user32.SetFocus.argtypes = [wintypes.HWND]
+        user32.SetFocus.restype = wintypes.HWND
+        user32.GetCapture.argtypes = []
+        user32.GetCapture.restype = wintypes.HWND
+        user32.SetCapture.argtypes = [wintypes.HWND]
+        user32.SetCapture.restype = wintypes.HWND
+        user32.ReleaseCapture.argtypes = []
+        user32.ReleaseCapture.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+        user32.IsChild.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        user32.SystemParametersInfoW.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        set_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.GetWindowLongW)
+        if hasattr(user32, "SetWindowLongPtrW"):
+            set_long_ptr = user32.SetWindowLongPtrW
+            set_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_long_ptr.restype = ctypes.c_ssize_t
+        if hasattr(user32, "GetWindowLongPtrW"):
+            get_long_ptr = user32.GetWindowLongPtrW
+            get_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_long_ptr.restype = ctypes.c_ssize_t
+        user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+        user32.SetWindowTextW.restype = wintypes.BOOL
+        user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+        user32.LoadCursorW.restype = wintypes.HANDLE
+        user32.SetCursor.argtypes = [wintypes.HANDLE]
+        user32.SetCursor.restype = wintypes.HANDLE
+    if gdi32 is not None:
+        gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
+        gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+        gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+        gdi32.SetTextColor.restype = wintypes.COLORREF
+        gdi32.SetBkColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
+        gdi32.SetBkColor.restype = wintypes.COLORREF
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.CreateFontW.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+            wintypes.LPCWSTR,
+        ]
+        gdi32.CreateFontW.restype = wintypes.HFONT
+
+
+def _get_win32_dlls() -> tuple[Any, Any, Any]:
+    """Return ``(user32, kernel32, gdi32)`` configured with ``use_last_error=True`` and Win64 types."""
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    configure_win64_signatures(u32, k32, g32)
+    return (u32, k32, g32)
+
+
 def is_pid_alive(pid: int) -> bool:
     """Return True if ``pid`` is a running OS process."""
     if pid <= 0:
@@ -541,12 +737,13 @@ def is_pid_alive(pid: int) -> bool:
         except OSError:
             return False
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    configure_win64_signatures(kernel32=kernel32)
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     STILL_ACTIVE = 259
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not handle:
-        err = kernel32.GetLastError()
+        err = ctypes.get_last_error()
         # ERROR_ACCESS_DENIED (5) means the process exists at higher privilege.
         return err == 5
     try:
@@ -563,7 +760,8 @@ def _inline_win32_fullscreen_active() -> bool:
     if not _is_windows():
         return False
     try:
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        configure_win64_signatures(user32=user32)
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
@@ -805,6 +1003,12 @@ class HudRenderModel:
     destination_app: str = ""
     lock_boost: float = 0.0
     settle_t: float = -1.0
+    recording_id: str = ""
+    ack_kind: str = ""
+    ack_label: str = ""
+    ack_mix: float = 0.0
+    ack_contract: float = 0.0
+    bottom_error_fallback: bool = False
     answer_expanded: bool = False
     expand_t: float = 0.0
     expand_w: float = 0.0
@@ -827,10 +1031,11 @@ def _is_readable_dictation_error(model: HudRenderModel) -> bool:
 
 
 def _use_compact_bottom_style(model: HudRenderModel) -> bool:
-    """Return True ONLY in hybrid ``compact_bottom`` mode for non-error dictation states.
+    """Return True in hybrid ``compact_bottom`` mode for dictation states (and bottom error fallback).
 
-    Jori Live, Warm Gideon, Codex, tools, expanded answers, and readable dictation
-    errors ALWAYS remain in the Top Pill.
+    Jori Live, Warm Gideon, Codex, tools, and expanded answers ALWAYS remain in the Top Pill.
+    Readable dictation errors stay in the Top Pill unless ``bottom_error_fallback`` is set
+    because an expanded answer currently occupies the Top Pill.
     """
     if normalize_hud_style(getattr(model, "hud_style", HUD_STYLE_PLASMA)) != HUD_STYLE_COMPACT_BOTTOM:
         return False
@@ -838,7 +1043,7 @@ def _use_compact_bottom_style(model: HudRenderModel) -> bool:
         return False
     if not _is_dictation_model(model):
         return False
-    if _is_readable_dictation_error(model):
+    if _is_readable_dictation_error(model) and not getattr(model, "bottom_error_fallback", False):
         return False
     return True
 
@@ -847,12 +1052,37 @@ def _is_compact_bottom(model: HudRenderModel) -> bool:
     return _use_compact_bottom_style(model)
 
 
-def _minimal_bottom_motion_state(model: HudRenderModel) -> str:
-    """Classify bottom dictation pill motion: ``listening``, ``locked``, ``finalizing``, or ``ack``."""
+def _minimal_bottom_ack_spec(model: HudRenderModel) -> Optional[tuple[str, str, int, float, str]]:
+    """Return ``(ack_kind, label, width_1x, hold_s, accent_hex)`` for bottom dictation outcomes."""
     dm = _effective_dictation_mode(model)
     p_low = (model.primary_text or "").strip().lower()
-    if dm in ("pasted", "copied", "audio saved") or p_low in ("pasted", "copied", "audio saved"):
+    if getattr(model, "bottom_error_fallback", False) and _is_readable_dictation_error(model):
+        if "copy failed" in dm or "copy failed" in p_low:
+            label = "Copy failed"
+        elif "mic stalled" in dm or "mic stalled" in p_low:
+            label = "Mic stalled"
+        elif "audio failed" in dm or "audio failed" in p_low:
+            label = "Audio failed"
+        else:
+            label = "Needs attention"
+        lbl_w = _measure_text_width(label, "primary", COMPACT_BOTTOM_ACK_FONT_PX)
+        err_w = max(COMPACT_BOTTOM_ACK_ERROR_MIN_W_PX, int(math.ceil(lbl_w + 46.0)))
+        return ("error", label, err_w, COMPACT_BOTTOM_ACK_ERROR_HOLD_S, "#FB7185")
+    if dm == "pasted" or p_low == "pasted":
+        return ("pasted", "Pasted", COMPACT_BOTTOM_ACK_PASTED_W_PX, COMPACT_BOTTOM_ACK_PASTED_HOLD_S, "#34D399")
+    if dm == "copied" or p_low == "copied":
+        return ("copied", "Copied", COMPACT_BOTTOM_ACK_COPIED_W_PX, COMPACT_BOTTOM_ACK_COPIED_HOLD_S, "#FBBF24")
+    if dm == "audio saved" or p_low == "audio saved":
+        return ("audio saved", "Audio saved", COMPACT_BOTTOM_ACK_AUDIO_SAVED_W_PX, COMPACT_BOTTOM_ACK_AUDIO_SAVED_HOLD_S, "#FBBF24")
+    return None
+
+
+def _minimal_bottom_motion_state(model: HudRenderModel) -> str:
+    """Classify bottom dictation pill motion: ``listening``, ``locked``, ``finalizing``, or ``ack``."""
+    if _minimal_bottom_ack_spec(model) is not None:
         return "ack"
+    dm = _effective_dictation_mode(model)
+    p_low = (model.primary_text or "").strip().lower()
     if (
         dm in ("stopping", "cleaning up", "recovering", "retrying", "live stalled", "local audio")
         or model.motion_kind == "indeterminate"
@@ -975,13 +1205,20 @@ class HudSpringAnimator:
         self.marquee_overflow_px: float = 0.0
         self._marquee_state: str = "idle"
         self._live_speaking_active: bool = False
-        # Ultra-minimal bottom dictation pill transitions
+        # Ultra-minimal bottom dictation pill transitions & ack morph
         self._prev_listen_locked: bool = False
         self._lock_flash_s: float = -1.0
         self._ack_elapsed_s: float = -1.0
+        self._ack_hold_s: float = 0.0
+        self._ack_key: Optional[tuple[str, str]] = None
+        self._ack_done_key: Optional[tuple[str, str]] = None
+        self._ack_kind: str = ""
+        self._ack_label: str = ""
+        self.ack_mix: float = 0.0
+        self.ack_contract: float = 0.0
         self.lock_boost: float = 0.0
         self.settle_t: float = -1.0
-        # Dynamic Island expanded answer springs
+        # Dynamic Island expanded answer springs (isolated from compact resets!)
         self.expand_w: Optional[float] = None
         self.expand_w_vel: float = 0.0
         self.expand_h: Optional[float] = None
@@ -1015,7 +1252,7 @@ class HudSpringAnimator:
             or self.is_expanding
             or (0.0 <= self.ignite_t < 1.0)
             or (0.0 <= self._lock_flash_s < COMPACT_BOTTOM_LOCK_LIFT_S)
-            or (0.0 <= self._ack_elapsed_s < (COMPACT_BOTTOM_ACK_SETTLE_S + COMPACT_BOTTOM_ACK_FADE_S))
+            or (0.0 <= self._ack_elapsed_s < (self._ack_hold_s + COMPACT_BOTTOM_ACK_FADE_S))
         )
 
     def reset_expand(self) -> None:
@@ -1026,6 +1263,49 @@ class HudSpringAnimator:
         self.expand_t = 0.0
         self.expand_t_vel = 0.0
         self._expand_active = False
+
+    def reset_compact(self) -> None:
+        """Reset compact pill state/opacity/audio/phase while PRESERVING expanded answer springs."""
+        self.current_width = None
+        self.width_vel = 0.0
+        self.target_width = None
+        self.slide_y = -10.0
+        self.slide_vel = 0.0
+        self.opacity = 0.0
+        self.audio_level = 0.0
+        self.audio_slow = 0.0
+        self.ignite_t = -1.0
+        self.kick = 0.0
+        self._prev_state = "idle"
+        self._was_visible = False
+        self._last_active_model = None
+        self.marquee_text = ""
+        self.marquee_elapsed_s = 0.0
+        self.scroll_x = 0.0
+        self.marquee_overflow_px = 0.0
+        self._marquee_state = "idle"
+        self._live_speaking_active = False
+        self._prev_listen_locked = False
+        self._lock_flash_s = -1.0
+        self._ack_elapsed_s = -1.0
+        self._ack_hold_s = 0.0
+        self._ack_key = None
+        self._ack_kind = ""
+        self._ack_label = ""
+        self.ack_mix = 0.0
+        self.ack_contract = 0.0
+        self.lock_boost = 0.0
+        self.settle_t = -1.0
+
+    def reset_all(self) -> None:
+        """Reset both compact pill and expanded answer animation lifecycles."""
+        self.reset_compact()
+        self._ack_done_key = None
+        self.reset_expand()
+
+    def reset(self) -> None:
+        """Full lifecycle reset (compact + expanded). Use ``reset_compact()`` for compact fades."""
+        self.reset_all()
 
     def update_expand(
         self,
@@ -1079,33 +1359,6 @@ class HudSpringAnimator:
             self.expand_t = max(0.0, min(1.0, self.expand_t))
         return (self.expand_w, self.expand_h, self.expand_t)
 
-    def reset(self) -> None:
-        self.current_width = None
-        self.width_vel = 0.0
-        self.target_width = None
-        self.slide_y = -10.0
-        self.slide_vel = 0.0
-        self.opacity = 0.0
-        self.audio_level = 0.0
-        self.audio_slow = 0.0
-        self.ignite_t = -1.0
-        self.kick = 0.0
-        self._prev_state = "idle"
-        self._was_visible = False
-        self._last_active_model = None
-        self.marquee_text = ""
-        self.marquee_elapsed_s = 0.0
-        self.scroll_x = 0.0
-        self.marquee_overflow_px = 0.0
-        self._marquee_state = "idle"
-        self._live_speaking_active = False
-        self._prev_listen_locked = False
-        self._lock_flash_s = -1.0
-        self._ack_elapsed_s = -1.0
-        self.lock_boost = 0.0
-        self.settle_t = -1.0
-        self.reset_expand()
-
     def update(
         self,
         model: HudRenderModel,
@@ -1114,12 +1367,39 @@ class HudSpringAnimator:
         dpi_scale: float = 1.0,
     ) -> HudRenderModel:
         dt = max(0.0, min(0.10, float(dt)))
+        scale = max(0.75, min(2.5, float(dpi_scale)))
 
         if model.suppressed_fullscreen:
-            self.reset()
+            # Preserve expanded answer animation state across transient fullscreen suppression.
+            self.reset_compact()
             return model
 
         want_visible = bool(model.visible and model.opacity > 0.01)
+        model_is_compact_bottom = _use_compact_bottom_style(model)
+        model_ack_spec = _minimal_bottom_ack_spec(model) if (want_visible and model_is_compact_bottom) else None
+        model_ack_key = ((model.recording_id or ""), model_ack_spec[0]) if model_ack_spec is not None else None
+
+        # Suppress re-showing an already-finished (recording_id, ack_kind) from repeated snapshots
+        if model_ack_key is not None and model_ack_key == self._ack_done_key:
+            if not self._was_visible:
+                return replace(
+                    model,
+                    visible=False,
+                    opacity=0.0,
+                    state="idle",
+                    show_bars=False,
+                    show_pulse_dot=False,
+                    poll_interval_s=IDLE_POLL_INTERVAL_S,
+                    ack_kind="",
+                    ack_label="",
+                    ack_mix=0.0,
+                    ack_contract=1.0,
+                )
+            want_visible = False
+        elif want_visible and model_is_compact_bottom and model_ack_spec is None:
+            # New recording / listening / finalizing immediately clears any completed ack guard
+            self._ack_done_key = None
+
         if want_visible:
             self._last_active_model = model
 
@@ -1128,9 +1408,15 @@ class HudSpringAnimator:
         is_dictation = _is_dictation_model(base)
         is_compact_bottom = _use_compact_bottom_style(model)
         if want_visible and not self._was_visible:
-            self.current_width = float(target_pill_w)
-            self.width_vel = 0.0
-            self.target_width = float(target_pill_w)
+            if model_is_compact_bottom and model_ack_spec is not None:
+                # Start ack morphing out from the sleek 92px pill (or target if already wider)
+                self.current_width = float(round(COMPACT_BOTTOM_PILL_W_PX * scale))
+                self.width_vel = 0.0
+                self.target_width = float(target_pill_w)
+            else:
+                self.current_width = float(target_pill_w)
+                self.width_vel = 0.0
+                self.target_width = float(target_pill_w)
             self.slide_y = 0.0 if (model_is_dictation or is_compact_bottom) else -10.0
             self.slide_vel = 0.0
             self.opacity = 0.0
@@ -1139,6 +1425,12 @@ class HudSpringAnimator:
             self._prev_listen_locked = bool(model.listen_locked or model.dictation_mode == "locked")
             self._lock_flash_s = -1.0
             self._ack_elapsed_s = -1.0
+            self._ack_hold_s = 0.0
+            self._ack_key = None
+            self._ack_kind = ""
+            self._ack_label = ""
+            self.ack_mix = 0.0
+            self.ack_contract = 0.0
             self.lock_boost = 0.0
             self.settle_t = -1.0
             self._was_visible = True
@@ -1156,6 +1448,7 @@ class HudSpringAnimator:
             # Ignore 1px live STT jitter while listening/transcribing once width has settled.
             if (
                 base.state in ("listening", "transcribing")
+                and not (model_is_compact_bottom and model_ack_spec is not None)
                 and self.target_width is not None
                 and not self.is_width_morphing
                 and abs(float(target_pill_w) - self.target_width) <= 1.0
@@ -1168,7 +1461,8 @@ class HudSpringAnimator:
             return model
 
         base_is_compact_bottom = _use_compact_bottom_style(base)
-        base_minimal_mode = _minimal_bottom_motion_state(base) if base_is_compact_bottom else ""
+        base_ack_spec = _minimal_bottom_ack_spec(base) if base_is_compact_bottom else None
+        base_minimal_mode = "ack" if base_ack_spec is not None else (_minimal_bottom_motion_state(base) if base_is_compact_bottom else "")
         exiting = (not want_visible) or (model.state == "idle" and model.opacity < 0.999)
         target_slide = 0.0 if (is_dictation or base_is_compact_bottom) else (-8.0 if exiting else 0.0)
         target_opacity = 0.0 if not want_visible else float(model.opacity)
@@ -1180,19 +1474,47 @@ class HudSpringAnimator:
         )
 
         if dt > 0.0:
-            if base_is_compact_bottom and base_minimal_mode == "ack":
-                if self._ack_elapsed_s < 0.0:
+            if base_is_compact_bottom and base_ack_spec is not None:
+                # Key ack deadline by (recording_id, ack_kind) so repeated snapshots NEVER restart it
+                ack_key = ((base.recording_id or ""), base_ack_spec[0])
+                if ack_key != self._ack_key:
+                    self._ack_key = ack_key
                     self._ack_elapsed_s = 0.0
+                    self._ack_hold_s = float(base_ack_spec[3])
+                    self._ack_kind = base_ack_spec[0]
+                    self._ack_label = base_ack_spec[1]
                 else:
                     self._ack_elapsed_s += dt
-                self.settle_t = max(0.0, min(1.0, self._ack_elapsed_s / COMPACT_BOTTOM_ACK_SETTLE_S))
-                if self._ack_elapsed_s >= COMPACT_BOTTOM_ACK_SETTLE_S:
-                    fade_t = (self._ack_elapsed_s - COMPACT_BOTTOM_ACK_SETTLE_S) / COMPACT_BOTTOM_ACK_FADE_S
-                    self.opacity = max(0.0, min(target_opacity, 1.0 - fade_t))
+                self.settle_t = max(0.0, min(1.0, self._ack_elapsed_s / COMPACT_BOTTOM_ACK_CROSSFADE_S))
+                hold_s = self._ack_hold_s
+                if self._ack_elapsed_s < hold_s:
+                    self.ack_contract = 0.0
+                    self.ack_mix = _smoothstep(self.settle_t)
+                    # Hold full ack width and full opacity for exact outcome duration
+                    self.target_width = float(round(base_ack_spec[2] * scale))
+                    if self.opacity < 1.0:
+                        self.opacity = min(1.0, self.opacity + dt / appear_fade_s)
+                    else:
+                        self.opacity = 1.0
                 else:
-                    self.opacity = min(self.opacity + dt / appear_fade_s, target_opacity) if self.opacity < target_opacity else target_opacity
+                    fade_t = (self._ack_elapsed_s - hold_s) / COMPACT_BOTTOM_ACK_FADE_S
+                    fade_clamped = max(0.0, min(1.0, fade_t))
+                    self.ack_contract = fade_clamped
+                    # Fade label slightly ahead of shell while contracting smoothly back to 92px
+                    self.ack_mix = max(0.0, 1.0 - min(1.0, fade_clamped * 1.35))
+                    self.target_width = float(round(COMPACT_BOTTOM_PILL_W_PX * scale))
+                    self.opacity = max(0.0, 1.0 - fade_clamped)
+                    if fade_clamped >= 1.0:
+                        self._ack_done_key = ack_key
+                        want_visible = False
             else:
                 self._ack_elapsed_s = -1.0
+                self._ack_hold_s = 0.0
+                self._ack_key = None
+                self._ack_kind = ""
+                self._ack_label = ""
+                self.ack_mix = 0.0
+                self.ack_contract = 0.0
                 self.settle_t = -1.0
                 if target_opacity > self.opacity:
                     self.opacity = min(target_opacity, self.opacity + dt / appear_fade_s)
@@ -1212,12 +1534,13 @@ class HudSpringAnimator:
                 self.lock_boost = 0.0
 
             if self.current_width is not None and self.target_width is not None:
+                width_omega = COMPACT_BOTTOM_WIDTH_OMEGA if base_is_compact_bottom else 18.0
                 self.current_width, self.width_vel = _step_critically_damped_spring(
                     self.current_width,
                     self.width_vel,
                     self.target_width,
                     dt,
-                    omega=18.0,
+                    omega=width_omega,
                     snap_eps=0.35,
                 )
 
@@ -1309,7 +1632,6 @@ class HudSpringAnimator:
         )
 
         _, _, overflow_px = compute_marquee_metrics(base, float(target_pill_w), dpi_scale=dpi_scale)
-        scale = max(0.75, min(2.5, float(dpi_scale)))
         if not scroll_allowed or overflow_px <= 2.0:
             self.marquee_overflow_px = 0.0
             self.marquee_elapsed_s = 0.0
@@ -1354,8 +1676,9 @@ class HudSpringAnimator:
                 self.scroll_x = min(overflow_px, pan_t * speed)
 
         still_visible = self.opacity > 0.01
-        if not still_visible and not want_visible:
-            self.reset()
+        if not still_visible and (not want_visible or (base_is_compact_bottom and self._ack_done_key is not None)):
+            # CRITICAL: Only reset compact state — NEVER wipe an open expanded answer!
+            self.reset_compact()
             return HudRenderModel(
                 visible=False,
                 opacity=0.0,
@@ -1371,6 +1694,12 @@ class HudSpringAnimator:
                 poll_interval_s=IDLE_POLL_INTERVAL_S,
                 hud_style=model.hud_style,
                 destination_app=model.destination_app,
+                recording_id=model.recording_id,
+                bottom_error_fallback=model.bottom_error_fallback,
+                answer_expanded=model.answer_expanded,
+                expand_t=self.expand_t,
+                expand_w=float(self.expand_w or 0.0),
+                expand_h=float(self.expand_h or 0.0),
             )
 
         pill_w_int = int(round(self.current_width)) if self.current_width is not None else None
@@ -1402,6 +1731,12 @@ class HudSpringAnimator:
             destination_app=base.destination_app,
             lock_boost=self.lock_boost,
             settle_t=self.settle_t,
+            recording_id=base.recording_id,
+            ack_kind=self._ack_kind,
+            ack_label=self._ack_label,
+            ack_mix=self.ack_mix,
+            ack_contract=self.ack_contract,
+            bottom_error_fallback=base.bottom_error_fallback,
             answer_expanded=base.answer_expanded,
             expand_t=self.expand_t,
             expand_w=float(self.expand_w or 0.0),
@@ -1692,6 +2027,9 @@ def compute_target_pill_width(
     scale = max(0.75, min(2.5, float(dpi_scale)))
 
     if _use_compact_bottom_style(model):
+        ack_spec = _minimal_bottom_ack_spec(model)
+        if ack_spec is not None:
+            return int(round(ack_spec[2] * scale))
         return int(round(COMPACT_BOTTOM_PILL_W_PX * scale))
 
     min_pill_w = int(round(136 * scale))
@@ -1749,7 +2087,12 @@ def compute_pill_geometry(
     pad_bottom = int(round(SHADOW_PAD_BOTTOM * scale))
 
     if _use_compact_bottom_style(model):
-        pill_w = int(round(COMPACT_BOTTOM_PILL_W_PX * scale))
+        min_bw = int(round(COMPACT_BOTTOM_PILL_W_PX * scale))
+        max_bw = min(int(round(320 * scale)), max(min_bw, mon_w - int(round(32 * scale))))
+        if model.pill_width_override is not None and int(model.pill_width_override) > 0:
+            pill_w = max(min_bw, min(max_bw, int(model.pill_width_override)))
+        else:
+            pill_w = compute_target_pill_width(model, screen_rect, dpi_scale=dpi_scale)
         pill_h = int(round(COMPACT_BOTTOM_PILL_H_PX * scale))
         win_w = pill_w + 2 * pad_x
         win_h = pill_h + pad_top + pad_bottom
@@ -1967,9 +2310,13 @@ class HudStateController:
         self._answer_accent_hex: str = DOMAIN_ACCENTS["pc_files"]
         self._answer_badge_text: str = "FILES"
         self._answer_revision: int = 0
+        self._answer_doc_revision: int = 0
         self._answer_dismissed_rev: int = -1
+        self._answer_dismissed_doc_rev: int = -1
         self._answer_dismissed_stat: Optional[tuple[int, int]] = None
         self._last_answer_active_flag: bool = False
+        self._ack_started_key: Optional[tuple[str, str]] = None
+        self._ack_started_mono: float = 0.0
         self._lock = threading.Lock()
 
     @property
@@ -1993,11 +2340,26 @@ class HudStateController:
                 self._answer_revision,
             )
 
+    def answer_snapshot(self) -> tuple[bool, Optional[answer_view_win.AnswerDocument], str, str, str, int, int]:
+        """Atomically read ``(open, doc, domain_key, accent_hex, badge_text, bus_rev, doc_rev)``."""
+        with self._lock:
+            return (
+                self._answer_open,
+                self._answer_doc,
+                self._answer_domain_key,
+                self._answer_accent_hex,
+                self._answer_badge_text,
+                self._answer_revision,
+                self._answer_doc_revision,
+            )
+
     def dismiss_answer(self) -> None:
         """Dismiss any expanded answer card and suppress re-opening the same revision/file."""
         with self._lock:
             self._answer_open = False
-            self._answer_dismissed_rev = self._answer_revision
+            self._answer_dismissed_rev = max(self._answer_dismissed_rev, self._answer_revision)
+            if self._answer_doc is not None and self._answer_doc.revision > 0:
+                self._answer_dismissed_doc_rev = max(self._answer_dismissed_doc_rev, int(self._answer_doc.revision))
             resolved_av = answer_view_win.resolve_answer_state_path(self._answer_state_path)
             self._answer_dismissed_stat = _file_stat_sig(resolved_av)
             self._last_answer_active_flag = False
@@ -2007,6 +2369,15 @@ class HudStateController:
         doc = answer_view_win.read_answer_state(path=resolved_av)
         if doc is None:
             return False
+        # Reject stale document downgrade on the same answer_id
+        if (
+            doc.revision > 0
+            and self._answer_doc is not None
+            and doc.answer_id == self._answer_doc.answer_id
+            and self._answer_doc.revision > 0
+            and doc.revision < self._answer_doc.revision
+        ):
+            return False
         sig = _file_stat_sig(resolved_av)
         dom_key, accent_hex, badge_text = resolve_answer_domain_accent(doc, answer_domain=domain_hint)
         self._answer_doc = doc
@@ -2014,6 +2385,7 @@ class HudStateController:
         self._answer_domain_key = dom_key
         self._answer_accent_hex = accent_hex
         self._answer_badge_text = badge_text
+        self._answer_doc_revision = int(doc.revision or 0)
         if revision > self._answer_revision:
             self._answer_revision = revision
         self._last_answer_stat = sig
@@ -2032,9 +2404,29 @@ class HudStateController:
                 return False
             if cur_stat == self._answer_dismissed_stat:
                 return False
-            if self._load_answer_locked(domain_hint="", revision=self._answer_revision):
-                return True
-            return False
+            doc = answer_view_win.read_answer_state(path=resolved_av)
+            if doc is None:
+                return False
+            if self._answer_dismissed_doc_rev > 0 and 0 < int(doc.revision or 0) <= self._answer_dismissed_doc_rev:
+                self._last_answer_stat = cur_stat
+                return False
+            if (
+                doc.revision > 0
+                and self._answer_doc is not None
+                and self._answer_doc.revision > 0
+                and doc.revision < self._answer_doc.revision
+            ):
+                self._last_answer_stat = cur_stat
+                return False
+            dom_key, accent_hex, badge_text = resolve_answer_domain_accent(doc, answer_domain="")
+            self._answer_doc = doc
+            self._answer_open = True
+            self._answer_domain_key = dom_key
+            self._answer_accent_hex = accent_hex
+            self._answer_badge_text = badge_text
+            self._answer_doc_revision = int(doc.revision or 0)
+            self._last_answer_stat = cur_stat
+            return True
 
     @property
     def current_snapshot(self) -> HudSnapshot:
@@ -2065,13 +2457,20 @@ class HudStateController:
         t = self._clock() if now is None else float(now)
         with self._lock:
             prev_snap = self._snapshot
+            # Reject stale snapshots BEFORE mutating ANY answer or HUD state!
+            if snap.ts > 0.0 and prev_snap.ts > 0.0 and (snap.ts + 1e-6) < prev_snap.ts:
+                return
+
             # Handle answer card delivery / dismissal independently from ordinary idle state!
             if snap._answer_active_explicit:
-                if snap.answer_active:
+                if snap.answer_revision < self._answer_revision:
+                    # Stale answer revision (active or inactive): never retract newer or reopen dismissed!
+                    pass
+                elif snap.answer_active:
                     rev_advanced = snap.answer_revision > self._answer_revision
                     fresh_open = (
                         not self._answer_open
-                        and snap.answer_revision != self._answer_dismissed_rev
+                        and snap.answer_revision > self._answer_dismissed_rev
                     )
                     if rev_advanced or fresh_open:
                         if self._load_answer_locked(domain_hint=snap.answer_domain, revision=snap.answer_revision):
@@ -2082,13 +2481,12 @@ class HudStateController:
                         self._answer_accent_hex = ah
                         self._answer_badge_text = bt
                 else:
-                    # Explicit answer_active=False dismisses when daemon had previously opened or explicitly sent False
-                    if self._answer_open and (
-                        self._last_answer_active_flag
-                        or snap.answer_revision >= self._answer_revision
-                    ):
+                    # Explicit answer_active=False dismisses ONLY when revision >= current revision
+                    if self._answer_open and snap.answer_revision >= self._answer_revision:
                         self._answer_open = False
-                        self._answer_dismissed_rev = max(self._answer_revision, snap.answer_revision)
+                        self._answer_dismissed_rev = max(self._answer_dismissed_rev, self._answer_revision, snap.answer_revision)
+                        if self._answer_doc is not None and self._answer_doc.revision > 0:
+                            self._answer_dismissed_doc_rev = max(self._answer_dismissed_doc_rev, int(self._answer_doc.revision))
                         resolved_av = answer_view_win.resolve_answer_state_path(self._answer_state_path)
                         self._answer_dismissed_stat = _file_stat_sig(resolved_av)
                         self._last_answer_active_flag = False
@@ -2096,8 +2494,6 @@ class HudStateController:
                 if self._load_answer_locked(domain_hint=snap.answer_domain, revision=snap.answer_revision):
                     self._last_answer_active_flag = True
 
-            if snap.ts > 0.0 and prev_snap.ts > 0.0 and (snap.ts + 1e-6) < prev_snap.ts:
-                return
             if should_preserve_recording_ownership(
                 current_recording_active=bool(prev_snap.recording_active),
                 current_recording_id=prev_snap.recording_id,
@@ -2110,10 +2506,18 @@ class HudStateController:
                 return
             prev_state = prev_snap.state
             self._snapshot = snap
+            inc_dict_mode = _resolve_dictation_mode(snap.state, snap.detail, snap.engine)
             if snap.state != "idle":
                 self._display_snapshot = snap
                 self._has_shown_active = True
                 self._idle_since = None
+                if inc_dict_mode in ("pasted", "copied", "audio saved"):
+                    ack_key = (snap.recording_id or "", inc_dict_mode)
+                    if ack_key != self._ack_started_key:
+                        self._ack_started_key = ack_key
+                        self._ack_started_mono = t
+                elif inc_dict_mode in ("held", "locked", "stopping", "cleaning up"):
+                    self._ack_started_key = None
                 new_primary, _ = self._format_display_text(snap)
                 if new_primary != self._last_display_primary:
                     is_live_continuation = (
@@ -2143,8 +2547,12 @@ class HudStateController:
                     self._anim_origin = t
             else:
                 if prev_state != "idle" and self._has_shown_active:
-                    if snap.engine == "dictation" and snap.detail.lower() in {"pasted", "copied"}:
+                    if snap.engine == "dictation" and snap.detail.lower() in {"pasted", "copied", "audio saved"}:
                         self._display_snapshot = snap
+                        ack_key = (snap.recording_id or "", snap.detail.lower())
+                        if ack_key != self._ack_started_key:
+                            self._ack_started_key = ack_key
+                            self._ack_started_mono = t
                     self._idle_since = t
 
     def _is_snapshot_stale(self, snap: HudSnapshot, now_mono: Optional[float] = None) -> bool:
@@ -2349,16 +2757,26 @@ class HudStateController:
                 elapsed_idle = max(0.0, t - self._idle_since)
                 effective_hold_s = self.idle_hold_s
                 effective_fade_s = self.fade_s
-                if display_dict_mode == "pasted":
+                effective_hud_style_hint = (
+                    normalize_hud_style(display_snap.hud_style)
+                    if display_snap.hud_style
+                    else self.hud_style
+                )
+                if display_dict_mode in ("pasted", "copied", "audio saved"):
+                    base_ack_hold = {
+                        "pasted": COMPACT_BOTTOM_ACK_PASTED_HOLD_S if effective_hud_style_hint == HUD_STYLE_COMPACT_BOTTOM else DICTATION_PASTED_HOLD_S,
+                        "copied": COMPACT_BOTTOM_ACK_COPIED_HOLD_S if effective_hud_style_hint == HUD_STYLE_COMPACT_BOTTOM else DICTATION_COPIED_HOLD_S,
+                        "audio saved": COMPACT_BOTTOM_ACK_AUDIO_SAVED_HOLD_S,
+                    }[display_dict_mode]
                     if not self._explicit_idle_hold:
-                        effective_hold_s = DICTATION_PASTED_HOLD_S
+                        if effective_hud_style_hint == HUD_STYLE_COMPACT_BOTTOM and self._ack_started_key == (display_snap.recording_id or "", display_dict_mode):
+                            # Single deadline owner: subtract time already shown during daemon's hold (no double hold!)
+                            already_shown = max(0.0, self._idle_since - self._ack_started_mono)
+                            effective_hold_s = max(0.0, base_ack_hold - already_shown)
+                        else:
+                            effective_hold_s = base_ack_hold
                     if not self._explicit_fade:
-                        effective_fade_s = DICTATION_FADE_S
-                elif display_dict_mode == "copied":
-                    if not self._explicit_idle_hold:
-                        effective_hold_s = DICTATION_COPIED_HOLD_S
-                    if not self._explicit_fade:
-                        effective_fade_s = DICTATION_FADE_S
+                        effective_fade_s = COMPACT_BOTTOM_ACK_FADE_S if effective_hud_style_hint == HUD_STYLE_COMPACT_BOTTOM else DICTATION_FADE_S
                 elif not self._explicit_idle_hold:
                     disp_primary, disp_secondary = self._format_display_text(display_snap)
                     has_semantic_hold = bool(
@@ -2524,6 +2942,7 @@ class HudStateController:
                 motion_kind=motion_kind if visible else "",
                 hud_style=effective_hud_style,
                 destination_app=effective_dest_app,
+                recording_id=display_snap.recording_id,
             )
 
 
@@ -2579,9 +2998,10 @@ class PipeUiListener(threading.Thread):
     def run(self) -> None:
         if not _is_windows():
             return
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         GENERIC_READ = 0x80000000
         OPEN_EXISTING = 3
+        ERROR_BROKEN_PIPE = 109
         INVALID_HANDLE = ctypes.c_void_p(-1).value
 
         kernel32.CreateFileW.argtypes = [
@@ -2602,6 +3022,17 @@ class PipeUiListener(threading.Thread):
             ctypes.c_void_p,
         ]
         kernel32.ReadFile.restype = wintypes.BOOL
+        kernel32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.PeekNamedPipe.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
 
         while not self.stop_event.is_set():
             handle = kernel32.CreateFileW(
@@ -2619,10 +3050,20 @@ class PipeUiListener(threading.Thread):
 
             buf = ctypes.create_string_buffer(4096)
             read_bytes = wintypes.DWORD(0)
+            avail = wintypes.DWORD(0)
             pending = b""
             try:
                 while not self.stop_event.is_set():
-                    ok = kernel32.ReadFile(handle, buf, 4096, ctypes.byref(read_bytes), None)
+                    peek_ok = kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+                    if not peek_ok:
+                        if ctypes.get_last_error() == ERROR_BROKEN_PIPE:
+                            break
+                        break
+                    if avail.value <= 0:
+                        self.stop_event.wait(0.05)
+                        continue
+                    to_read = min(4096, int(avail.value))
+                    ok = kernel32.ReadFile(handle, buf, to_read, ctypes.byref(read_bytes), None)
                     if not ok or read_bytes.value == 0:
                         break
                     pending += buf.raw[: read_bytes.value]
@@ -3425,17 +3866,105 @@ def _compute_minimal_bottom_strands(
     return (strands, brightness, glow_scale)
 
 
+def _draw_compact_ack_icon_pil(
+    draw: Any,
+    ack_kind: str,
+    cx: float,
+    cy: float,
+    size: float,
+    rgb: tuple[int, int, int],
+    alpha: int,
+    *,
+    stroke_w: int = 2,
+) -> None:
+    """Draw crisp 12px vector icon for bottom dictation ack outcomes (check/clipboard/save/alert)."""
+    a = max(0, min(255, int(alpha)))
+    if a <= 2:
+        return
+    col = (rgb[0], rgb[1], rgb[2], a)
+    hs = size * 0.5
+    sw = max(1, int(stroke_w))
+    if ack_kind == "pasted":
+        pts = [
+            (cx - hs * 0.72, cy + hs * 0.04),
+            (cx - hs * 0.18, cy + hs * 0.58),
+            (cx + hs * 0.76, cy - hs * 0.50),
+        ]
+        draw.line(pts, fill=col, width=sw, joint="curve")
+    elif ack_kind == "copied":
+        # Crisp clipboard outline + top clip bar
+        r = max(1, int(round(size * 0.14)))
+        draw.rounded_rectangle(
+            (cx - hs * 0.68, cy - hs * 0.56, cx + hs * 0.68, cy + hs * 0.82),
+            radius=r,
+            outline=col,
+            width=sw,
+        )
+        draw.rounded_rectangle(
+            (cx - hs * 0.34, cy - hs * 0.84, cx + hs * 0.34, cy - hs * 0.36),
+            radius=max(1, r // 2),
+            fill=(0, 0, 0, a),
+            outline=col,
+            width=sw,
+        )
+    elif ack_kind == "audio saved":
+        # Crisp tray + downward arrow save icon
+        draw.line((cx, cy - hs * 0.78, cx, cy + hs * 0.22), fill=col, width=sw)
+        draw.line(
+            [(cx - hs * 0.38, cy - hs * 0.12), (cx, cy + hs * 0.26), (cx + hs * 0.38, cy - hs * 0.12)],
+            fill=col,
+            width=sw,
+            joint="curve",
+        )
+        draw.line(
+            [
+                (cx - hs * 0.74, cy + hs * 0.26),
+                (cx - hs * 0.74, cy + hs * 0.70),
+                (cx + hs * 0.74, cy + hs * 0.70),
+                (cx + hs * 0.74, cy + hs * 0.26),
+            ],
+            fill=col,
+            width=sw,
+            joint="curve",
+        )
+    else:
+        # Alert triangle + exclamation dot
+        pts = [
+            (cx, cy - hs * 0.78),
+            (cx + hs * 0.80, cy + hs * 0.68),
+            (cx - hs * 0.80, cy + hs * 0.68),
+            (cx, cy - hs * 0.78),
+        ]
+        draw.line(pts, fill=col, width=sw, joint="curve")
+        draw.line((cx, cy - hs * 0.26, cx, cy + hs * 0.18), fill=col, width=sw)
+        dot_r = max(1.0, size * 0.085)
+        draw.ellipse((cx - dot_r, cy + hs * 0.38 - dot_r, cx + dot_r, cy + hs * 0.38 + dot_r), fill=col)
+
+
+def _scale_image_alpha(img: Any, factor: float) -> Any:
+    f = max(0.0, min(1.0, float(factor)))
+    if f >= 0.999:
+        return img
+    if f <= 0.001:
+        return Image.new("RGBA", img.size, (0, 0, 0, 0))
+    r_ch, g_ch, b_ch, a_ch = img.split()
+    a_ch = a_ch.point(lambda v: int(round(v * f)))
+    return Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+
+
 def _render_compact_bottom_image(
     model: HudRenderModel,
     width: int,
     height: int,
     dpi_scale: Optional[float] = None,
 ) -> Any:
-    """Render the ultra-minimal dictation-only bottom pill (92x28 body, 120x56 canvas @ 1x).
+    """Render the minimal bottom dictation pill (92x28 plasma; 108/116/138x28 ack morph @ 1x).
 
     Pure jet-black surface identical to the top pill, frosted 1px rim, soft Gaussian drop
-    shadow, centered radial ``#9B72CF`` glow, and centered 66x18 multi-strand Plasma Thread.
-    ZERO text, ZERO icons, ZERO chips, ZERO progress bars.
+    shadow, centered radial glow, and centered 66x18 multi-strand Plasma Thread that
+    crossfades smoothly into a 12px vector icon + 6px gap + SF Pro Semibold 11.5px white
+    outcome label (``Pasted``, ``Copied``, ``Audio saved``, or bottom error fallback).
+    Listening, locked, and finalizing remain 100% text-free and icon-free.
     """
     if dpi_scale is not None:
         scale = max(0.75, min(2.5, float(dpi_scale)))
@@ -3461,6 +3990,21 @@ def _render_compact_bottom_image(
     cx = (px0 + px1) * 0.5
     cy = (py0 + py1) * 0.5
 
+    ack_spec = _minimal_bottom_ack_spec(model)
+    if ack_spec is not None:
+        raw_mix = float(getattr(model, "ack_mix", 0.0) or 0.0)
+        raw_contract = float(getattr(model, "ack_contract", 0.0) or 0.0)
+        st = float(getattr(model, "settle_t", -1.0))
+        if raw_mix > 0.001 or raw_contract > 0.001:
+            ack_mix = max(0.0, min(1.0, raw_mix))
+        elif st >= 0.0:
+            ack_mix = _smoothstep(max(0.0, min(1.0, st)))
+        else:
+            ack_mix = 1.0
+    else:
+        ack_mix = 0.0
+    plasma_mix = max(0.0, min(1.0, 1.0 - ack_mix))
+
     ar, ag, ab = hex_to_rgb(DICTATION_ACCENT_HEX)
     hot_r = int(round(ar + (255 - ar) * 0.62))
     hot_g = int(round(ag + (255 - ag) * 0.62))
@@ -3484,94 +4028,126 @@ def _render_compact_bottom_image(
     pill_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     ImageDraw.Draw(pill_layer).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=(0, 0, 0, 245))
 
-    # 3. Centered 66x18 multi-strand Plasma Thread + brightness envelope
-    plasma_w2 = COMPACT_BOTTOM_PLASMA_W_PX * scale * ss
-    plasma_h2 = COMPACT_BOTTOM_PLASMA_H_PX * scale * ss
-    plasma_left = cx - plasma_w2 * 0.5
-    strands, brightness, glow_scale = _compute_minimal_bottom_strands(
-        model, plasma_left, cy, plasma_w2, plasma_h2, scale=scale * ss, num_pts=38
-    )
-
-    # 4. Localized soft radial #9B72CF glow clipped to pill_mask (outer_a=36, inner_a=28)
-    glow_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    g_draw = ImageDraw.Draw(glow_raw)
-    rx_outer = int(round(36.0 * scale * ss))
-    ry_outer = int(round(16.0 * scale * ss))
-    rx_inner = int(round(20.0 * scale * ss))
-    ry_inner = int(round(9.0 * scale * ss))
-    outer_a = max(0, min(255, int(round(36.0 * glow_scale))))
-    inner_a = max(0, min(255, int(round(28.0 * glow_scale))))
-    g_draw.ellipse(
-        (cx - rx_outer, cy - ry_outer, cx + rx_outer, cy + ry_outer),
-        fill=(ar, ag, ab, outer_a),
-    )
-    g_draw.ellipse(
-        (cx - rx_inner, cy - ry_inner, cx + rx_inner, cy + ry_inner),
-        fill=(ar, ag, ab, inner_a),
-    )
-    glow_blurred = glow_raw.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.5 * scale)))
-    glow_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    glow_clipped.paste(glow_blurred, (0, 0), pill_mask)
-    pill_layer = Image.alpha_composite(pill_layer, glow_clipped)
-
-    # 5. Multi-strand Plasma Thread clipped safely inside pill
+    # 3. Plasma thread (crossfades cleanly to zero during ack morph)
     motion_mode = _minimal_bottom_motion_state(model)
-    plasma_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    p_glow = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    pg_draw = ImageDraw.Draw(p_glow)
-    p_body = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    pb_draw = ImageDraw.Draw(p_body)
-    p_hot = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    ph_draw = ImageDraw.Draw(p_hot)
-
-    glow_w = max(2, int(round(4.0 * scale * ss)))
-    b_scale = max(0.25, min(1.45, brightness))
-    pulse_layer = None
-    if motion_mode == "finalizing":
-        # Single clean horizontal thread + velvety Gaussian-blurred traveling light bloom
-        pts_flat = [(plasma_left, cy), (plasma_left + plasma_w2, cy)]
-        pg_draw.line(pts_flat, fill=(ar, ag, ab, max(0, min(255, int(round(36 * b_scale))))), width=glow_w)
-        pb_draw.line(pts_flat, fill=(ar, ag, ab, max(0, min(255, int(round(190 * b_scale))))), width=max(1, int(round(1.4 * scale * ss))))
-        ph_draw.line(pts_flat, fill=(hot_r, hot_g, hot_b, max(0, min(255, int(round(95 * b_scale))))), width=max(1, int(round(0.75 * scale * ss))))
-
-        travel_u = 0.18 + 0.64 * (0.5 + 0.5 * math.sin((2.0 * math.pi * float(model.phase)) / COMPACT_BOTTOM_FINALIZE_CYCLE_S))
-        pulse_cx = plasma_left + travel_u * plasma_w2
-        pulse_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-        pr_draw = ImageDraw.Draw(pulse_raw)
-        pulse_rx = max(6.0, 14.0 * scale * ss)
-        pulse_ry = max(2.5, 3.6 * scale * ss)
-        pr_draw.ellipse(
-            (pulse_cx - pulse_rx, cy - pulse_ry, pulse_cx + pulse_rx, cy + pulse_ry),
-            fill=(hot_r, hot_g, hot_b, 210),
+    if plasma_mix > 0.01:
+        plasma_w2 = min(pw2 - 12.0 * scale * ss, COMPACT_BOTTOM_PLASMA_W_PX * scale * ss)
+        plasma_w2 = max(24.0 * scale * ss, plasma_w2)
+        plasma_h2 = COMPACT_BOTTOM_PLASMA_H_PX * scale * ss
+        plasma_left = cx - plasma_w2 * 0.5
+        strands, brightness, glow_scale = _compute_minimal_bottom_strands(
+            model, plasma_left, cy, plasma_w2, plasma_h2, scale=scale * ss, num_pts=38
         )
-        pr_draw.ellipse(
-            (pulse_cx - pulse_rx * 0.45, cy - pulse_ry * 0.50, pulse_cx + pulse_rx * 0.45, cy + pulse_ry * 0.50),
-            fill=(255, 255, 255, 230),
+
+        # Localized soft radial #9B72CF glow clipped to pill_mask
+        glow_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        g_draw = ImageDraw.Draw(glow_raw)
+        rx_outer = int(round(36.0 * scale * ss))
+        ry_outer = int(round(16.0 * scale * ss))
+        rx_inner = int(round(20.0 * scale * ss))
+        ry_inner = int(round(9.0 * scale * ss))
+        outer_a = max(0, min(255, int(round(36.0 * glow_scale * plasma_mix))))
+        inner_a = max(0, min(255, int(round(28.0 * glow_scale * plasma_mix))))
+        g_draw.ellipse((cx - rx_outer, cy - ry_outer, cx + rx_outer, cy + ry_outer), fill=(ar, ag, ab, outer_a))
+        g_draw.ellipse((cx - rx_inner, cy - ry_inner, cx + rx_inner, cy + ry_inner), fill=(ar, ag, ab, inner_a))
+        glow_blurred = glow_raw.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.5 * scale)))
+        glow_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        glow_clipped.paste(glow_blurred, (0, 0), pill_mask)
+        pill_layer = Image.alpha_composite(pill_layer, glow_clipped)
+
+        plasma_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        p_glow = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        pg_draw = ImageDraw.Draw(p_glow)
+        p_body = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        pb_draw = ImageDraw.Draw(p_body)
+        p_hot = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        ph_draw = ImageDraw.Draw(p_hot)
+
+        glow_w = max(2, int(round(4.0 * scale * ss)))
+        b_scale = max(0.25, min(1.45, brightness))
+        pulse_layer = None
+        if motion_mode == "finalizing":
+            pts_flat = [(plasma_left, cy), (plasma_left + plasma_w2, cy)]
+            pg_draw.line(pts_flat, fill=(ar, ag, ab, max(0, min(255, int(round(36 * b_scale))))), width=glow_w)
+            pb_draw.line(pts_flat, fill=(ar, ag, ab, max(0, min(255, int(round(190 * b_scale))))), width=max(1, int(round(1.4 * scale * ss))))
+            ph_draw.line(pts_flat, fill=(hot_r, hot_g, hot_b, max(0, min(255, int(round(95 * b_scale))))), width=max(1, int(round(0.75 * scale * ss))))
+
+            travel_u = 0.18 + 0.64 * (0.5 + 0.5 * math.sin((2.0 * math.pi * float(model.phase)) / COMPACT_BOTTOM_FINALIZE_CYCLE_S))
+            pulse_cx = plasma_left + travel_u * plasma_w2
+            pulse_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+            pr_draw = ImageDraw.Draw(pulse_raw)
+            pulse_rx = max(6.0, 14.0 * scale * ss)
+            pulse_ry = max(2.5, 3.6 * scale * ss)
+            pr_draw.ellipse((pulse_cx - pulse_rx, cy - pulse_ry, pulse_cx + pulse_rx, cy + pulse_ry), fill=(hot_r, hot_g, hot_b, 210))
+            pr_draw.ellipse((pulse_cx - pulse_rx * 0.45, cy - pulse_ry * 0.50, pulse_cx + pulse_rx * 0.45, cy + pulse_ry * 0.50), fill=(255, 255, 255, 230))
+            pulse_layer = pulse_raw.filter(ImageFilter.GaussianBlur(radius=max(2.0, 4.2 * scale)))
+        else:
+            for strand in (0, 1):
+                pts = strands[strand]
+                ga = max(0, min(255, int(round((38 if strand == 0 else 24) * b_scale))))
+                ba = max(0, min(255, int(round((242 if strand == 0 else 158) * b_scale))))
+                bw = max(1, int(round((1.65 if strand == 0 else 1.1) * scale * ss)))
+                pg_draw.line(pts, fill=(ar, ag, ab, ga), width=glow_w, joint="curve")
+                pb_draw.line(pts, fill=(ar, ag, ab, ba), width=bw, joint="curve")
+                if strand == 0:
+                    ha = max(0, min(255, int(round(135 * b_scale))))
+                    hw = max(1, int(round(0.8 * scale * ss)))
+                    ph_draw.line(pts, fill=(hot_r, hot_g, hot_b, ha), width=hw, joint="curve")
+
+        plasma_layer.alpha_composite(p_glow)
+        plasma_layer.alpha_composite(p_body)
+        plasma_layer.alpha_composite(p_hot)
+        if pulse_layer is not None:
+            plasma_layer.alpha_composite(pulse_layer)
+        if plasma_mix < 0.999:
+            plasma_layer = _scale_image_alpha(plasma_layer, plasma_mix)
+        plasma_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        plasma_clipped.paste(plasma_layer, (0, 0), pill_mask)
+        pill_layer = Image.alpha_composite(pill_layer, plasma_clipped)
+
+    # 4. Crisp outcome ack icon (12px) + 6px gap + SF Pro Semibold 11.5px white label
+    if ack_spec is not None and ack_mix > 0.01:
+        ack_kind, ack_label, _ack_w, _ack_hold, ack_hex = ack_spec
+        kr, kg, kb = hex_to_rgb(ack_hex)
+
+        # Subtle tinted glow anchored inside the pill
+        ag_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        ag_draw = ImageDraw.Draw(ag_raw)
+        rx_a = int(round(34.0 * scale * ss))
+        ry_a = int(round(14.0 * scale * ss))
+        ag_draw.ellipse((cx - rx_a, cy - ry_a, cx + rx_a, cy + ry_a), fill=(kr, kg, kb, int(round(26.0 * ack_mix))))
+        ag_blur = ag_raw.filter(ImageFilter.GaussianBlur(radius=max(3.0, 9.0 * scale)))
+        ag_clip = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        ag_clip.paste(ag_blur, (0, 0), pill_mask)
+        pill_layer = Image.alpha_composite(pill_layer, ag_clip)
+
+        ack_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        ak_draw = ImageDraw.Draw(ack_layer)
+        font_ack = _load_pil_font("primary", max(8, int(round(COMPACT_BOTTOM_ACK_FONT_PX * scale * ss))))
+        icon_sz = 12.0 * scale * ss
+        gap_px = 6.0 * scale * ss
+        txt_w = float(font_ack.getlength(ack_label)) if hasattr(font_ack, "getlength") else len(ack_label) * 6.2 * scale * ss
+        group_w = icon_sz + gap_px + txt_w
+        gx0 = cx - group_w * 0.5
+        icon_cx = gx0 + icon_sz * 0.5
+        lbl_x = gx0 + icon_sz + gap_px
+        alpha_i = max(0, min(255, int(round(255.0 * ack_mix))))
+        _draw_compact_ack_icon_pil(
+            ak_draw,
+            ack_kind,
+            icon_cx,
+            cy,
+            icon_sz,
+            (kr, kg, kb),
+            alpha_i,
+            stroke_w=max(2, int(round(1.65 * scale * ss))),
         )
-        pulse_layer = pulse_raw.filter(ImageFilter.GaussianBlur(radius=max(2.0, 4.2 * scale)))
-    else:
-        for strand in (0, 1):
-            pts = strands[strand]
-            ga = max(0, min(255, int(round((38 if strand == 0 else 24) * b_scale))))
-            ba = max(0, min(255, int(round((242 if strand == 0 else 158) * b_scale))))
-            bw = max(1, int(round((1.65 if strand == 0 else 1.1) * scale * ss)))
-            pg_draw.line(pts, fill=(ar, ag, ab, ga), width=glow_w, joint="curve")
-            pb_draw.line(pts, fill=(ar, ag, ab, ba), width=bw, joint="curve")
-            if strand == 0:
-                ha = max(0, min(255, int(round(135 * b_scale))))
-                hw = max(1, int(round(0.8 * scale * ss)))
-                ph_draw.line(pts, fill=(hot_r, hot_g, hot_b, ha), width=hw, joint="curve")
+        ak_draw.text((lbl_x, cy), ack_label, font=font_ack, fill=(255, 255, 255, alpha_i), anchor="lm")
+        ack_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
+        ack_clipped.paste(ack_layer, (0, 0), pill_mask)
+        pill_layer = Image.alpha_composite(pill_layer, ack_clipped)
 
-    plasma_layer.alpha_composite(p_glow)
-    plasma_layer.alpha_composite(p_body)
-    plasma_layer.alpha_composite(p_hot)
-    if pulse_layer is not None:
-        plasma_layer.alpha_composite(pulse_layer)
-    plasma_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    plasma_clipped.paste(plasma_layer, (0, 0), pill_mask)
-    pill_layer = Image.alpha_composite(pill_layer, plasma_clipped)
-
-    # 6. Crisp 1px frosted white rim matching top pill
+    # 5. Crisp 1px frosted white rim matching top pill
     rim_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
     ImageDraw.Draw(rim_layer).rounded_rectangle(
         (px0 + 1, py0 + 1, px1 - 1, py1 - 1),
@@ -3585,10 +4161,7 @@ def _render_compact_bottom_image(
     resampling = getattr(Image, "Resampling", Image).LANCZOS
     out = canvas.resize((w, h), resample=resampling)
     if model.opacity < 0.999:
-        alpha_scale = max(0.0, min(1.0, float(model.opacity)))
-        r_ch, g_ch, b_ch, a_ch = out.split()
-        a_ch = a_ch.point(lambda v: int(round(v * alpha_scale)))
-        out = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+        out = _scale_image_alpha(out, float(model.opacity))
     return out
 
 
@@ -3597,11 +4170,19 @@ def render_minimal_bottom_dictation_frame(
     *,
     dpi_scale: float = 1.0,
 ) -> Any:
-    """Exported pure render helper for the 92x28 (120x56 canvas @ 1x) minimal dictation pill."""
+    """Exported pure render helper for the minimal bottom dictation pill (92/108/116/138x28 @ 1x)."""
     if not _PILLOW_AVAILABLE:
         raise RuntimeError("Pillow is required for render_minimal_bottom_dictation_frame")
     scale = max(0.75, min(2.5, float(dpi_scale)))
-    cw = int(round(COMPACT_BOTTOM_CANVAS_W_PX * scale))
+    if model.pill_width_override is not None and int(model.pill_width_override) > 0:
+        pill_w = max(int(round(COMPACT_BOTTOM_PILL_W_PX * scale)), int(model.pill_width_override))
+    else:
+        pill_w = compute_target_pill_width(
+            replace(model, hud_style=HUD_STYLE_COMPACT_BOTTOM),
+            (0, 0, 1920, 1080),
+            dpi_scale=scale,
+        )
+    cw = pill_w + 2 * int(round(SHADOW_PAD_X * scale))
     ch = int(round(COMPACT_BOTTOM_CANVAS_H_PX * scale))
     return _render_compact_bottom_image(model, cw, ch, dpi_scale=scale)
 
@@ -3771,12 +4352,123 @@ class _ExpandedBodyLayout:
     content_h_1x: float
 
 
+_EXPANDED_LAYOUT_CACHE: OrderedDict[tuple[Any, ...], _ExpandedBodyLayout] = OrderedDict()
+_EXPANDED_BODY_CANVAS_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_EXPANDED_SHELL_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, Any, Any]] = OrderedDict()
+_EXPANDED_FEATHER_MASK_CACHE: OrderedDict[tuple[int, int, int], Any] = OrderedDict()
+_EXPANDED_RIGHT_MASK_CACHE: OrderedDict[tuple[int, int, int], Any] = OrderedDict()
+_EXPANDED_LAYOUT_CACHE_MAX = 16
+_EXPANDED_BODY_CANVAS_CACHE_MAX = 8
+_EXPANDED_SHELL_CACHE_MAX = 12
+_EXPANDED_MASK_CACHE_MAX = 24
+
+
+def _expanded_doc_sig(doc: answer_view_win.AnswerDocument) -> str:
+    """Compact content digest so mutated documents with the same answer_id never serve stale cache."""
+    h = hashlib.blake2b(digest_size=12)
+    parts = [
+        doc.answer_id,
+        str(int(doc.revision or 0)),
+        doc.title,
+        doc.question,
+        doc.short_answer,
+        doc.prose,
+        doc.note,
+        doc.provider,
+        doc.domain,
+        doc.status,
+    ]
+    for it in doc.items:
+        parts.append(f"I:{it.index}|{it.name}|{it.size}|{it.detail}")
+    for eq in doc.equations:
+        parts.append(f"E:{eq.latex}|{eq.label}|{eq.display}")
+    if isinstance(doc.attachment, dict) and doc.attachment:
+        parts.append("A:" + json.dumps(doc.attachment, sort_keys=True, ensure_ascii=False))
+    h.update("\x1f".join(parts).encode("utf-8", errors="replace"))
+    return h.hexdigest()
+
+
+def _expanded_cache_get(cache: OrderedDict, key: Any) -> Any:
+    val = cache.get(key)
+    if val is not None:
+        cache.move_to_end(key)
+    return val
+
+
+def _expanded_cache_put(cache: OrderedDict, key: Any, val: Any, limit: int) -> None:
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _get_bottom_feather_mask(width: int, height: int, feather_h: int) -> Any:
+    """Cached Pillow grayscale vertical gradient mask (replaces nested Python pixel loop!)."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    fh = max(1, min(h, int(feather_h)))
+    key = (w, h, fh)
+    cached = _expanded_cache_get(_EXPANDED_FEATHER_MASK_CACHE, key)
+    if cached is not None:
+        return cached
+    # Build 1xH vertical gradient once and stretch horizontally with NEAREST (fast C path)
+    col = bytearray(h)
+    solid_rows = h - fh
+    for fy in range(solid_rows):
+        col[fy] = 255
+    denom = float(max(1, fh - 1))
+    for i in range(fh):
+        fy = solid_rows + i
+        t_f = max(0.0, min(1.0, float(h - 1 - fy) / denom))
+        s_f = t_f * t_f * (3.0 - 2.0 * t_f)
+        col[fy] = max(0, min(255, int(round(255.0 * s_f))))
+    strip = Image.frombytes("L", (1, h), bytes(col))
+    mask = strip.resize((w, h), resample=getattr(Image, "Resampling", Image).NEAREST)
+    _expanded_cache_put(_EXPANDED_FEATHER_MASK_CACHE, key, mask, _EXPANDED_MASK_CACHE_MAX)
+    return mask
+
+
+def _get_right_feather_mask(width: int, height: int, feather_w: int) -> Any:
+    """Cached Pillow grayscale horizontal right-edge gradient mask for narrow expand frames."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    fw = max(1, min(w, int(feather_w)))
+    key = (w, h, fw)
+    cached = _expanded_cache_get(_EXPANDED_RIGHT_MASK_CACHE, key)
+    if cached is not None:
+        return cached
+    row = bytearray(w)
+    solid_cols = w - fw
+    for fx in range(solid_cols):
+        row[fx] = 255
+    denom = float(max(1, fw - 1))
+    for i in range(fw):
+        fx = solid_cols + i
+        t_f = max(0.0, min(1.0, float(w - 1 - fx) / denom))
+        s_f = t_f * t_f * (3.0 - 2.0 * t_f)
+        row[fx] = max(0, min(255, int(round(255.0 * s_f))))
+    strip = Image.frombytes("L", (w, 1), bytes(row))
+    mask = strip.resize((w, h), resample=getattr(Image, "Resampling", Image).NEAREST)
+    _expanded_cache_put(_EXPANDED_RIGHT_MASK_CACHE, key, mask, _EXPANDED_MASK_CACHE_MAX)
+    return mask
+
+
 def _build_expanded_body_layout(
     doc: answer_view_win.AnswerDocument,
     inner_w_1x: float,
     scale: float,
+    *,
+    doc_sig: Optional[str] = None,
 ) -> _ExpandedBodyLayout:
-    """Lay out expanded card body ONCE at final logical width (never scaling text!)."""
+    """Lay out expanded card body ONCE at final logical width (cached by doc/rev/width/scale/sig)."""
+    sig = doc_sig if doc_sig is not None else _expanded_doc_sig(doc)
+    w_key = int(round(inner_w_1x))
+    s_key = round(float(scale), 3)
+    cache_key = (doc.answer_id, int(doc.revision or 0), w_key, s_key, sig)
+    cached = _expanded_cache_get(_EXPANDED_LAYOUT_CACHE, cache_key)
+    if cached is not None:
+        return cached
+
     ss = 2
     u = scale * ss
     inner_w2 = max(40.0, inner_w_1x * u)
@@ -3855,8 +4547,9 @@ def _build_expanded_body_layout(
             if not rendered:
                 continue
             max_eq_w = max(40.0, inner_w2 - 2.0 * eq_pad_x)
-            if eq.label:
-                lbl_w = float(f_meta.getlength(eq.label)) if hasattr(f_meta, "getlength") else len(eq.label) * 6.5 * u
+            eq_label_bounded = _ellipsize_to_width(str(eq.label or ""), f_meta, inner_w2 * 0.32) if eq.label else ""
+            if eq_label_bounded:
+                lbl_w = float(f_meta.getlength(eq_label_bounded)) if hasattr(f_meta, "getlength") else len(eq_label_bounded) * 6.5 * u
                 max_eq_w = max(40.0, max_eq_w - lbl_w - 12.0 * u)
             eq_lines = _wrap_text_lines(rendered, f_eq, max_eq_w)
             box_h = max(36.0 * u, len(eq_lines) * eq_lh + 2.0 * eq_pad_y)
@@ -3868,7 +4561,7 @@ def _build_expanded_body_layout(
                 "lh": eq_lh,
                 "pad_x": eq_pad_x,
                 "pad_y": eq_pad_y,
-                "label": eq.label,
+                "label": eq_label_bounded,
                 "font": f_eq,
                 "font_label": f_meta,
             })
@@ -3899,7 +4592,171 @@ def _build_expanded_body_layout(
         y += len(m_lines) * lh
 
     y += float(EXPANDED_BODY_PAD_BOTTOM_PX) * u
-    return _ExpandedBodyLayout(blocks=blocks, content_h_1x=y / u)
+    layout_obj = _ExpandedBodyLayout(blocks=blocks, content_h_1x=y / u)
+    _expanded_cache_put(_EXPANDED_LAYOUT_CACHE, cache_key, layout_obj, _EXPANDED_LAYOUT_CACHE_MAX)
+    return layout_obj
+
+
+def _get_expanded_body_canvas(
+    doc: answer_view_win.AnswerDocument,
+    layout: _ExpandedBodyLayout,
+    inner_w_1x: float,
+    scale: float,
+    accent_hex: str,
+    doc_sig: str,
+) -> Any:
+    """Return cached full rasterized body RGBA canvas at 2x supersampling."""
+    w_key = int(round(inner_w_1x))
+    s_key = round(float(scale), 3)
+    cache_key = (doc.answer_id, int(doc.revision or 0), w_key, s_key, accent_hex, doc_sig)
+    cached = _expanded_cache_get(_EXPANDED_BODY_CANVAS_CACHE, cache_key)
+    if cached is not None:
+        return cached
+
+    ss = 2
+    u = scale * ss
+    ar, ag, ab = hex_to_rgb(accent_hex)
+    full_body_w2 = max(40, int(round(inner_w_1x * u)))
+    full_body_h2 = max(16, int(math.ceil(layout.content_h_1x * u)))
+    body_canvas = Image.new("RGBA", (full_body_w2, full_body_h2), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(body_canvas)
+
+    for blk in layout.blocks:
+        kind = blk["kind"]
+        by = float(blk["y"])
+        if kind == "question":
+            for li, line in enumerate(blk["lines"]):
+                bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(161, 161, 170, 255), anchor="la")
+        elif kind == "item_row":
+            rh = float(blk["h"])
+            rcy = by + rh * 0.5
+            idx_txt = str(blk["index"])
+            bd.text((0, rcy), idx_txt, font=blk["font_meta"], fill=(ar, ag, ab, 240), anchor="lm")
+            raw_meta = str(blk["meta"] or "")
+            meta_txt = _ellipsize_to_width(raw_meta, blk["font_meta"], full_body_w2 * 0.42) if raw_meta else ""
+            name_right = float(full_body_w2)
+            if meta_txt:
+                bd.text((full_body_w2, rcy), meta_txt, font=blk["font_meta"], fill=(161, 161, 170, 255), anchor="rm")
+                mw = float(blk["font_meta"].getlength(meta_txt)) if hasattr(blk["font_meta"], "getlength") else len(meta_txt) * 6.5 * u
+                name_right = float(full_body_w2) - mw - 12.0 * u
+            name_x = 22.0 * u
+            fitted_name = _ellipsize_to_width(str(blk["name"] or ""), blk["font_name"], max(20.0, name_right - name_x))
+            if fitted_name:
+                bd.text((name_x, rcy), fitted_name, font=blk["font_name"], fill=(244, 246, 250, 255), anchor="lm")
+            if blk["separator"]:
+                sy_sep = int(round(by + rh - 1.0))
+                bd.line((0, sy_sep, full_body_w2, sy_sep), fill=(255, 255, 255, 14), width=max(1, int(round(1.0 * scale))))
+        elif kind == "short_answer":
+            for li, line in enumerate(blk["lines"]):
+                bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(244, 246, 250, 255), anchor="la")
+        elif kind == "prose":
+            for li, line in enumerate(blk["lines"]):
+                bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(232, 232, 235, 255), anchor="la")
+        elif kind == "equation":
+            bh = float(blk["h"])
+            bd.rounded_rectangle(
+                (0, by, full_body_w2, by + bh),
+                radius=max(4, int(round(10.0 * u))),
+                fill=(255, 255, 255, 12),
+            )
+            eq_px = float(blk["pad_x"])
+            eq_py = by + float(blk["pad_y"])
+            for li, line in enumerate(blk["lines"]):
+                bd.text((eq_px, eq_py + li * blk["lh"]), line, font=blk["font"], fill=(248, 250, 252, 255), anchor="la")
+            if blk["label"]:
+                fitted_eq_lbl = _ellipsize_to_width(str(blk["label"]), blk["font_label"], full_body_w2 * 0.32)
+                if fitted_eq_lbl:
+                    bd.text((full_body_w2 - eq_px, by + bh * 0.5), fitted_eq_lbl, font=blk["font_label"], fill=(161, 161, 170, 230), anchor="rm")
+        elif kind == "meta":
+            for li, line in enumerate(blk["lines"]):
+                bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(161, 161, 170, 255), anchor="la")
+
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    full_body_w1 = max(20, int(round(inner_w_1x * scale)))
+    full_body_h1 = max(8, int(math.ceil(layout.content_h_1x * scale)))
+    body_1x = body_canvas.resize((full_body_w1, full_body_h1), resample=resampling)
+    _expanded_cache_put(_EXPANDED_BODY_CANVAS_CACHE, cache_key, body_1x, _EXPANDED_BODY_CANVAS_CACHE_MAX)
+    return body_1x
+
+
+def _get_expanded_shell_1x(
+    canvas_w: int,
+    canvas_h: int,
+    px0: int,
+    py0: int,
+    px1: int,
+    py1: int,
+    radius_1x: int,
+    accent_hex: str,
+    scale: float,
+) -> tuple[Any, Any, Any]:
+    """Return cached 1x ``(shell_bg_rgba, pill_mask_L, rim_rgba)`` using half-res shadow & patch glow."""
+    key = (canvas_w, canvas_h, px0, py0, px1, py1, radius_1x, accent_hex, round(scale, 3))
+    cached = _expanded_cache_get(_EXPANDED_SHELL_CACHE, key)
+    if cached is not None:
+        return cached
+
+    resampling = getattr(Image, "Resampling", Image)
+    # 1. Soft Gaussian drop shadow rendered at half resolution (fast & smooth!)
+    sw = max(16, canvas_w // 2)
+    sh = max(16, canvas_h // 2)
+    shadow_half = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    dy = 2.0 * scale
+    ImageDraw.Draw(shadow_half).rounded_rectangle(
+        (px0 * 0.5, (py0 + dy) * 0.5, px1 * 0.5, (py1 + dy) * 0.5),
+        radius=max(2, int(round(radius_1x * 0.5))),
+        fill=(0, 0, 0, 118),
+    )
+    shadow_half = shadow_half.filter(ImageFilter.GaussianBlur(radius=max(1.0, 1.4 * scale)))
+    shell_bg = shadow_half.resize((canvas_w, canvas_h), resample=resampling.BILINEAR)
+
+    # 2. Pure jet-black body (#000000 @ 245) + pill mask
+    pill_mask = Image.new("L", (canvas_w, canvas_h), 0)
+    ImageDraw.Draw(pill_mask).rounded_rectangle((px0, py0, px1, py1), radius=radius_1x, fill=255)
+    body_black = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    ImageDraw.Draw(body_black).rounded_rectangle((px0, py0, px1, py1), radius=radius_1x, fill=(0, 0, 0, 245))
+
+    # 3. Localized ambient glow blurred inside a tiny patch (NOT full canvas!)
+    ar, ag, ab = hex_to_rgb(accent_hex)
+    ind_cx = px0 + int(round((14.0 + PLASMA_WIDTH_PX * 0.5) * scale))
+    ind_cy = py0 + int(round(21.0 * scale))
+    blur_r = max(2.0, 5.75 * scale)
+    patch_hw = int(math.ceil(36.0 * scale + blur_r * 3.0))
+    patch_hh = int(math.ceil(20.0 * scale + blur_r * 3.0))
+    gp_x0 = max(0, ind_cx - patch_hw)
+    gp_y0 = max(0, ind_cy - patch_hh)
+    gp_x1 = min(canvas_w, ind_cx + patch_hw)
+    gp_y1 = min(canvas_h, ind_cy + patch_hh)
+    if gp_x1 > gp_x0 and gp_y1 > gp_y0:
+        glow_patch = Image.new("RGBA", (gp_x1 - gp_x0, gp_y1 - gp_y0), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow_patch)
+        lcx = ind_cx - gp_x0
+        lcy = ind_cy - gp_y0
+        rx1 = int(round(36.0 * scale))
+        ry1 = int(round(20.0 * scale))
+        rx2 = int(round(18.0 * scale))
+        ry2 = int(round(10.0 * scale))
+        gd.ellipse((lcx - rx1, lcy - ry1, lcx + rx1, lcy + ry1), fill=(ar, ag, ab, 60))
+        gd.ellipse((lcx - rx2, lcy - ry2, lcx + rx2, lcy + ry2), fill=(ar, ag, ab, 48))
+        glow_patch = glow_patch.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        mask_crop = pill_mask.crop((gp_x0, gp_y0, gp_x1, gp_y1))
+        clipped_patch = Image.new("RGBA", glow_patch.size, (0, 0, 0, 0))
+        clipped_patch.paste(glow_patch, (0, 0), mask_crop)
+        body_black.alpha_composite(clipped_patch, dest=(gp_x0, gp_y0))
+
+    shell_bg = Image.alpha_composite(shell_bg, body_black)
+
+    # 4. Crisp 1px frosted white rim
+    rim_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    ImageDraw.Draw(rim_layer).rounded_rectangle(
+        (px0, py0, px1, py1),
+        radius=radius_1x,
+        outline=(255, 255, 255, 36),
+        width=1,
+    )
+    out = (shell_bg, pill_mask, rim_layer)
+    _expanded_cache_put(_EXPANDED_SHELL_CACHE, key, out, _EXPANDED_SHELL_CACHE_MAX)
+    return out
 
 
 def compute_expanded_card_size(
@@ -3910,27 +4767,35 @@ def compute_expanded_card_size(
     height: Optional[int] = None,
     dpi_scale: float = 1.0,
 ) -> tuple[int, int, float]:
-    """Return ``(pill_w_px, pill_h_px, max_scroll_px)`` in device pixels for expanded card."""
+    """Return ``(pill_w_px, pill_h_px, max_scroll_px)`` in device pixels clamped to work area."""
     scale = max(0.75, min(2.5, float(dpi_scale)))
     left, top, right, bottom = screen_rect
-    work_w_1x = max(240.0, float(right - left) / scale)
-    work_h_1x = max(240.0, float(bottom - top) / scale)
-    max_w_1x = max(240.0, work_w_1x - 32.0)
-    max_h_1x = min(float(EXPANDED_MAX_HEIGHT_PX), max(float(EXPANDED_MIN_HEIGHT_PX), float(int(work_h_1x * EXPANDED_MAX_WORK_H_FRAC))))
+    work_w_1x = max(168.0, float(right - left) / scale)
+    work_h_1x = max(120.0, float(bottom - top) / scale)
+    max_w_1x = max(136.0, work_w_1x - 32.0)
+    usable_h_1x = max(float(PILL_HEIGHT_PX), work_h_1x - 24.0)
+    max_h_1x = min(
+        float(EXPANDED_MAX_HEIGHT_PX),
+        usable_h_1x,
+        max(min(float(EXPANDED_MIN_HEIGHT_PX), usable_h_1x), float(int(work_h_1x * EXPANDED_MAX_WORK_H_FRAC))),
+    )
 
     target_w_1x = float(EXPANDED_WIDTH_PX) if width is None else float(width)
-    pill_w_1x = max(240.0, min(max_w_1x, target_w_1x))
-    inner_w_1x = max(80.0, pill_w_1x - 2.0 * EXPANDED_BODY_PAD_X_PX)
+    min_w_1x = min(240.0, max_w_1x)
+    pill_w_1x = max(min_w_1x, min(max_w_1x, target_w_1x))
+    inner_w_1x = max(64.0, pill_w_1x - 2.0 * EXPANDED_BODY_PAD_X_PX)
 
     doc = _normalize_answer_doc(doc_or_dict)
-    layout = _build_expanded_body_layout(doc, inner_w_1x, scale)
+    doc_sig = _expanded_doc_sig(doc)
+    layout = _build_expanded_body_layout(doc, inner_w_1x, scale, doc_sig=doc_sig)
     chrome_h_1x = float(EXPANDED_HEADER_H_PX + EXPANDED_FOOTER_H_PX)
     natural_h_1x = chrome_h_1x + layout.content_h_1x
 
     if height is not None:
         pill_h_1x = max(float(PILL_HEIGHT_PX), min(max_h_1x, float(height)))
     else:
-        pill_h_1x = max(float(EXPANDED_MIN_HEIGHT_PX), min(max_h_1x, natural_h_1x))
+        min_h_1x = min(float(EXPANDED_MIN_HEIGHT_PX), max_h_1x)
+        pill_h_1x = max(min_h_1x, min(max_h_1x, natural_h_1x))
 
     body_vp_1x = max(0.0, pill_h_1x - chrome_h_1x)
     max_scroll_1x = max(0.0, layout.content_h_1x - body_vp_1x)
@@ -3991,11 +4856,14 @@ def _render_expanded_answer_impl(
     pressed_id: str = "",
     show_followup: bool = True,
     show_stop: bool = False,
+    followup_status: str = "",
+    followup_status_error: bool = False,
     copied_flash: float = 0.0,
     audio_level: float = 0.35,
     phase: float = 1.2,
     dpi_scale: float = 1.0,
     screen_rect: tuple[int, int, int, int] = (0, 0, 1920, 1080),
+    final_size_hint: Optional[tuple[int, int, float]] = None,
 ) -> tuple[Any, dict[str, tuple[int, int, int, int]], float]:
     """Internal expanded renderer returning ``(rgba_image, hitboxes, max_scroll_px)``."""
     scale = max(0.75, min(2.5, float(dpi_scale)))
@@ -4003,14 +4871,18 @@ def _render_expanded_answer_impl(
     u = scale * ss
     t_exp = max(0.0, min(1.0, float(expand_t)))
     doc = _normalize_answer_doc(doc_or_dict)
+    doc_sig = _expanded_doc_sig(doc)
 
-    final_pw, final_ph, _ = compute_expanded_card_size(
-        doc,
-        screen_rect=screen_rect,
-        width=width,
-        height=height,
-        dpi_scale=scale,
-    )
+    if final_size_hint is not None:
+        final_pw, final_ph, _ = final_size_hint
+    else:
+        final_pw, final_ph, _ = compute_expanded_card_size(
+            doc,
+            screen_rect=screen_rect,
+            width=width,
+            height=height,
+            dpi_scale=scale,
+        )
     final_pw_1x = final_pw / scale
     final_ph_1x = final_ph / scale
     compact_w_1x = min(final_pw_1x, 420.0)
@@ -4033,76 +4905,36 @@ def _render_expanded_answer_impl(
     pad_bottom = int(round(SHADOW_PAD_BOTTOM * scale))
     canvas_w = cur_pw + 2 * pad_x
     canvas_h = cur_ph + pad_top + pad_bottom
-    w2, h2 = canvas_w * ss, canvas_h * ss
+    resampling_lanczos = getattr(Image, "Resampling", Image).LANCZOS
 
-    px0 = int(round(pad_x * ss))
-    py0 = int(round(pad_top * ss))
-    px1 = int(round((pad_x + cur_pw) * ss))
-    py1 = int(round((pad_top + cur_ph) * ss))
-    pw2 = max(16, px1 - px0)
-    ph2 = max(16, py1 - py0)
+    px0 = pad_x
+    py0 = pad_top
+    px1 = pad_x + cur_pw
+    py1 = pad_top + cur_ph
+    pw1 = max(8, cur_pw)
+    ph1 = max(8, cur_ph)
 
-    radius_1x = EXPANDED_RADIUS_START_PX + (EXPANDED_RADIUS_END_PX - EXPANDED_RADIUS_START_PX) * t_exp
-    radius = max(4, min(ph2 // 2, int(round(radius_1x * u))))
-
+    radius_1x = max(2, min(ph1 // 2, int(round((EXPANDED_RADIUS_START_PX + (EXPANDED_RADIUS_END_PX - EXPANDED_RADIUS_START_PX) * t_exp) * scale))))
     ar, ag, ab = hex_to_rgb(accent_hex)
-    header_h2 = float(EXPANDED_HEADER_H_PX) * u
-    footer_h2 = float(EXPANDED_FOOTER_H_PX) * u
+    header_h1 = float(EXPANDED_HEADER_H_PX) * scale
+    footer_h1 = float(EXPANDED_FOOTER_H_PX) * scale
     reveal_alpha = _smoothstep((t_exp - EXPANDED_REVEAL_T0) / (EXPANDED_REVEAL_T1 - EXPANDED_REVEAL_T0))
 
-    # 1. Soft Gaussian drop shadow (EXACT top pill params)
-    canvas = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    shadow = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    dy = int(round(2.0 * u))
-    ImageDraw.Draw(shadow).rounded_rectangle(
-        (px0, py0 + dy, px1, py1 + dy),
-        radius=radius,
-        fill=(0, 0, 0, 118),
+    # 1. Cached 1x shell (half-res soft shadow + jet-black body + tiny-patch ambient glow + 1px frosted rim)
+    shell_bg, pill_mask, rim_layer = _get_expanded_shell_1x(
+        canvas_w, canvas_h, px0, py0, px1, py1, radius_1x, accent_hex, scale
     )
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2.0, 5.5 * scale)))
-    canvas = Image.alpha_composite(canvas, shadow)
-
-    # 2. Pure jet-black body (#000000 @ 245) identical to top pill
-    pill_mask = Image.new("L", (w2, h2), 0)
-    ImageDraw.Draw(pill_mask).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=255)
-    pill_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    ImageDraw.Draw(pill_layer).rounded_rectangle((px0, py0, px1, py1), radius=radius, fill=(0, 0, 0, 245))
-
-    # 3. Localized ambient glow anchored at y = 21px from top edge (NEVER vertically centered!)
-    ind_cx = px0 + int(round((14.0 + PLASMA_WIDTH_PX * 0.5) * u))
-    ind_cy = py0 + int(round(21.0 * u))
-    glow_raw = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    g_draw = ImageDraw.Draw(glow_raw)
-    g_draw.ellipse(
-        (ind_cx - int(round(36.0 * u)), ind_cy - int(round(20.0 * u)), ind_cx + int(round(36.0 * u)), ind_cy + int(round(20.0 * u))),
-        fill=(ar, ag, ab, 60),
-    )
-    g_draw.ellipse(
-        (ind_cx - int(round(18.0 * u)), ind_cy - int(round(10.0 * u)), ind_cx + int(round(18.0 * u)), ind_cy + int(round(10.0 * u))),
-        fill=(ar, ag, ab, 48),
-    )
-    glow_blurred = glow_raw.filter(ImageFilter.GaussianBlur(radius=max(3.0, 11.5 * scale)))
-    glow_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    glow_clipped.paste(glow_blurred, (0, 0), pill_mask)
-    pill_layer = Image.alpha_composite(pill_layer, glow_clipped)
-
-    fg_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    fg_draw = ImageDraw.Draw(fg_layer)
+    canvas = shell_bg.copy()
+    fg_1x = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     hitboxes: dict[str, tuple[int, int, int, int]] = {}
 
-    def _reg_hitbox(key: str, bx0: float, by0: float, bx1: float, by1: float) -> None:
-        hitboxes[key] = (
-            int(round(bx0 / ss)),
-            int(round(by0 / ss)),
-            int(round(bx1 / ss)),
-            int(round(by1 / ss)),
-        )
-
-    def _draw_icon_button(
+    def _draw_strip_icon_button(
+        strip_draw: Any,
+        strip_y0_1x: int,
         btn_id: str,
         icon_name: str,
-        cx_btn: float,
-        cy_btn: float,
+        cx_btn_2x: float,
+        cy_btn_2x: float,
         *,
         icon_rgb: tuple[int, int, int] = (232, 232, 236),
         hover_rgb: tuple[int, int, int] = (255, 255, 255),
@@ -4110,32 +4942,40 @@ def _render_expanded_answer_impl(
         press_a: int = 36,
     ) -> tuple[float, float, float, float]:
         btn_sz = 30.0 * u
-        bx0 = cx_btn - btn_sz * 0.5
-        by0 = cy_btn - btn_sz * 0.5
-        bx1 = cx_btn + btn_sz * 0.5
-        by1 = cy_btn + btn_sz * 0.5
+        bx0 = cx_btn_2x - btn_sz * 0.5
+        by0 = cy_btn_2x - btn_sz * 0.5
+        bx1 = cx_btn_2x + btn_sz * 0.5
+        by1 = cy_btn_2x + btn_sz * 0.5
         if pressed_id == btn_id:
-            fg_draw.rounded_rectangle((bx0, by0, bx1, by1), radius=int(round(8.0 * u)), fill=(*hover_rgb, press_a))
+            strip_draw.rounded_rectangle((bx0, by0, bx1, by1), radius=int(round(8.0 * u)), fill=(*hover_rgb, press_a))
         elif hover_id == btn_id:
-            fg_draw.rounded_rectangle((bx0, by0, bx1, by1), radius=int(round(8.0 * u)), fill=(*hover_rgb, hover_a))
+            strip_draw.rounded_rectangle((bx0, by0, bx1, by1), radius=int(round(8.0 * u)), fill=(*hover_rgb, hover_a))
         alpha_i = 255 if (btn_id == "dismiss") else int(round(255 * max(0.0, footer_alpha)))
         icon_px = 14.0 if btn_id == "dismiss" else 15.5
         if alpha_i > 4:
             _draw_vector_icon_pil(
-                fg_draw,
+                strip_draw,
                 icon_name,
-                cx_btn,
-                cy_btn,
+                cx_btn_2x,
+                cy_btn_2x,
                 icon_px * u,
                 (*icon_rgb, alpha_i),
                 stroke_w=max(2, int(round(1.65 * u))),
             )
-        _reg_hitbox(btn_id, bx0, by0, bx1, by1)
+        hitboxes[btn_id] = (
+            px0 + int(round(bx0 / ss)),
+            strip_y0_1x + int(round(by0 / ss)),
+            px0 + int(round(bx1 / ss)),
+            strip_y0_1x + int(round(by1 / ss)),
+        )
         return (bx0, by0, bx1, by1)
 
-    # 4. Header (42px anchored at top)
-    hdr_cy = float(py0) + 21.0 * u
-    # Plasma Thread (56x24 anchored at y=21px) — domain/state consistent
+    # 2. Header strip (rendered crisp at 2x ONLY over the small 42px strip, then downsampled!)
+    hdr_strip_h1 = max(1, min(ph1, int(math.ceil(header_h1))))
+    hdr_strip_2x = Image.new("RGBA", (pw1 * ss, hdr_strip_h1 * ss), (0, 0, 0, 0))
+    hdr_draw = ImageDraw.Draw(hdr_strip_2x)
+    hdr_cy_2x = 21.0 * u
+
     is_steady_domain = str(getattr(doc, "domain", "") or "").strip().lower() == "codex" or float(audio_level) <= 0.05
     plasma_model = HudRenderModel(
         visible=True,
@@ -4158,190 +4998,137 @@ def _render_expanded_answer_impl(
     patch_w = max(28, int(round(PLASMA_WIDTH_PX * scale)))
     patch_h = max(14, int(round(PLASMA_HEIGHT_PX * scale)))
     patch_1x = render_plasma_patch(plasma_model, patch_w, patch_h, scale=scale)
-    patch_2x = patch_1x.resize((patch_w * ss, patch_h * ss), resample=getattr(Image, "Resampling", Image).BILINEAR)
-    px_plasma = px0 + int(round(14.0 * u))
-    py_plasma = int(round(hdr_cy - (patch_h * ss) * 0.5))
-    fg_layer.alpha_composite(patch_2x, dest=(px_plasma, py_plasma))
 
-    # Right header controls: dismiss X (30x30) + 21px domain-tinted pill badge
-    dismiss_cx = float(px1) - 12.0 * u - 15.0 * u
-    d_bx0, _, _, _ = _draw_icon_button("dismiss", "dismiss", dismiss_cx, hdr_cy, icon_rgb=(212, 212, 218))
+    dismiss_cx = float(pw1 * ss) - 12.0 * u - 15.0 * u
+    d_bx0, _, _, _ = _draw_strip_icon_button(hdr_draw, py0, "dismiss", "dismiss", dismiss_cx, hdr_cy_2x, icon_rgb=(212, 212, 218))
     hdr_right = d_bx0 - 6.0 * u
 
     badge_str = str(badge_text or "").strip().upper()
-    if badge_str:
+    title_left = (14.0 + PLASMA_WIDTH_PX + 10.0) * u
+    if badge_str and (hdr_right - title_left) > 56.0 * u:
         b_font = _load_pil_font("badge", max(8, int(round(BADGE_FONT_SIZE_PX * u))))
         b_tw = float(b_font.getlength(badge_str)) if hasattr(b_font, "getlength") else len(badge_str) * 6.5 * u
         bw = max(44.0 * u, b_tw + 16.0 * u)
         bh = 21.0 * u
-        bx1 = hdr_right
-        bx0 = bx1 - bw
-        by0 = hdr_cy - bh * 0.5
-        by1 = hdr_cy + bh * 0.5
-        fg_draw.rounded_rectangle(
-            (bx0, by0, bx1, by1),
-            radius=max(4, int(round(bh * 0.5))),
-            fill=(ar, ag, ab, 44),
-            outline=(ar, ag, ab, 112),
-            width=2,
-        )
-        fg_draw.text(
-            ((bx0 + bx1) * 0.5, hdr_cy),
-            badge_str,
-            font=b_font,
-            fill=(min(255, ar + 60), min(255, ag + 60), min(255, ab + 60), 255),
-            anchor="mm",
-        )
-        hdr_right = bx0 - 10.0 * u
+        if (hdr_right - bw) > (title_left + 12.0 * u):
+            bx1 = hdr_right
+            bx0 = bx1 - bw
+            by0 = hdr_cy_2x - bh * 0.5
+            by1 = hdr_cy_2x + bh * 0.5
+            hdr_draw.rounded_rectangle(
+                (bx0, by0, bx1, by1),
+                radius=max(4, int(round(bh * 0.5))),
+                fill=(ar, ag, ab, 44),
+                outline=(ar, ag, ab, 112),
+                width=2,
+            )
+            hdr_draw.text(
+                ((bx0 + bx1) * 0.5, hdr_cy_2x),
+                badge_str,
+                font=b_font,
+                fill=(min(255, ar + 60), min(255, ag + 60), min(255, ab + 60), 255),
+                anchor="mm",
+            )
+            hdr_right = bx0 - 10.0 * u
 
-    # Middle title (SF Pro Semibold 15.5px #FFFFFF, ellipsized cleanly)
-    title_left = float(px0) + (14.0 + PLASMA_WIDTH_PX + 10.0) * u
-    title_font = _load_pil_font("primary", max(10, int(round(PRIMARY_FONT_SIZE_PX * u))))
-    title_avail = max(16.0, hdr_right - title_left)
-    title_txt = _ellipsize_to_width(doc.title or "Answer", title_font, title_avail)
-    if title_txt:
-        fg_draw.text((title_left, hdr_cy), title_txt, font=title_font, fill=(255, 255, 255, 255), anchor="lm")
+    title_avail = hdr_right - title_left
+    if title_avail > 16.0 * u:
+        title_font = _load_pil_font("primary", max(10, int(round(PRIMARY_FONT_SIZE_PX * u))))
+        title_txt = _ellipsize_to_width(doc.title or "Answer", title_font, title_avail)
+        if title_txt:
+            hdr_draw.text((title_left, hdr_cy_2x), title_txt, font=title_font, fill=(255, 255, 255, 255), anchor="lm")
 
-    # 5. Body (laid out ONCE at final width, revealed through vertical clip mask + opacity fade)
-    final_inner_w_1x = max(80.0, final_pw_1x - 2.0 * EXPANDED_BODY_PAD_X_PX)
-    layout = _build_expanded_body_layout(doc, final_inner_w_1x, scale)
+    hdr_1x = hdr_strip_2x.resize((pw1, hdr_strip_h1), resample=resampling_lanczos)
+    fg_1x.alpha_composite(hdr_1x, dest=(px0, py0))
+    px_plasma = px0 + int(round(14.0 * scale))
+    py_plasma = py0 + int(round(21.0 * scale - patch_h * 0.5))
+    fg_1x.alpha_composite(patch_1x, dest=(px_plasma, py_plasma))
+
+    # 3. Body (cropped directly from cached 1x supersampled body canvas + cached feather masks!)
+    final_inner_w_1x = max(64.0, final_pw_1x - 2.0 * EXPANDED_BODY_PAD_X_PX)
+    layout = _build_expanded_body_layout(doc, final_inner_w_1x, scale, doc_sig=doc_sig)
     final_body_vp_1x = max(0.0, final_ph_1x - EXPANDED_HEADER_H_PX - EXPANDED_FOOTER_H_PX)
     max_scroll_px = max(0.0, layout.content_h_1x - final_body_vp_1x) * scale
     clamped_scroll_px = max(0.0, min(max_scroll_px, float(scroll_y)))
 
-    show_footer = footer_alpha > 0.02 and ph2 >= (header_h2 + footer_h2 + 12.0 * u)
-    body_top2 = float(py0) + header_h2
-    body_bot2 = float(py1) - (footer_h2 if show_footer else (12.0 * u))
-    body_vp_h2 = max(0, int(round(body_bot2 - body_top2)))
+    reserved_footer_h1 = (12.0 * scale) + (footer_h1 - 12.0 * scale) * footer_alpha
+    show_footer = footer_alpha > 0.02 and ph1 >= (header_h1 + reserved_footer_h1 + 8.0 * scale)
+    body_top1 = float(py0) + header_h1
+    body_bot1 = float(py1) - reserved_footer_h1
+    body_vp_h1 = max(0, int(round(body_bot1 - body_top1)))
+    fg_draw_1x = ImageDraw.Draw(fg_1x)
 
-    if reveal_alpha > 0.01 and body_vp_h2 > 4:
-        # Top subtle 1px divider rgba(255,255,255,22)
+    if reveal_alpha > 0.01 and body_vp_h1 > 2:
         div_a = int(round(22 * reveal_alpha))
-        fg_draw.line((px0 + int(round(1.0 * u)), int(round(body_top2)), px1 - int(round(1.0 * u)), int(round(body_top2))), fill=(255, 255, 255, div_a), width=max(1, int(round(1.0 * scale))))
+        fg_draw_1x.line((px0 + 1, int(round(body_top1)), px1 - 1, int(round(body_top1))), fill=(255, 255, 255, div_a), width=1)
 
-        # Render full body onto final-width transparent canvas (never scaling text!)
-        full_body_w2 = max(40, int(round(final_inner_w_1x * u)))
-        full_body_h2 = max(body_vp_h2, int(math.ceil(layout.content_h_1x * u)))
-        body_canvas = Image.new("RGBA", (full_body_w2, full_body_h2), (0, 0, 0, 0))
-        bd = ImageDraw.Draw(body_canvas)
+        body_canvas_1x = _get_expanded_body_canvas(doc, layout, final_inner_w_1x, scale, accent_hex, doc_sig)
+        scroll_y1 = int(round(clamped_scroll_px))
+        max_crop_y0 = max(0, body_canvas_1x.height - body_vp_h1)
+        crop_y0 = max(0, min(max_crop_y0, scroll_y1))
+        crop_y1 = min(body_canvas_1x.height, crop_y0 + body_vp_h1)
+        body_vis = body_canvas_1x.crop((0, crop_y0, body_canvas_1x.width, crop_y1))
 
-        for blk in layout.blocks:
-            kind = blk["kind"]
-            by = float(blk["y"])
-            if kind == "question":
-                for li, line in enumerate(blk["lines"]):
-                    bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(161, 161, 170, 255), anchor="la")
-            elif kind == "item_row":
-                rh = float(blk["h"])
-                rcy = by + rh * 0.5
-                idx_txt = str(blk["index"])
-                bd.text((0, rcy), idx_txt, font=blk["font_meta"], fill=(ar, ag, ab, 240), anchor="lm")
-                meta_txt = str(blk["meta"] or "")
-                name_right = float(full_body_w2)
-                if meta_txt:
-                    bd.text((full_body_w2, rcy), meta_txt, font=blk["font_meta"], fill=(161, 161, 170, 255), anchor="rm")
-                    mw = float(blk["font_meta"].getlength(meta_txt)) if hasattr(blk["font_meta"], "getlength") else len(meta_txt) * 6.5 * u
-                    name_right = float(full_body_w2) - mw - 12.0 * u
-                name_x = 22.0 * u
-                fitted_name = _ellipsize_to_width(str(blk["name"] or ""), blk["font_name"], max(20.0, name_right - name_x))
-                if fitted_name:
-                    bd.text((name_x, rcy), fitted_name, font=blk["font_name"], fill=(244, 246, 250, 255), anchor="lm")
-                if blk["separator"]:
-                    sy_sep = int(round(by + rh - 1.0))
-                    bd.line((0, sy_sep, full_body_w2, sy_sep), fill=(255, 255, 255, 14), width=max(1, int(round(1.0 * scale))))
-            elif kind == "short_answer":
-                for li, line in enumerate(blk["lines"]):
-                    bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(244, 246, 250, 255), anchor="la")
-            elif kind == "prose":
-                for li, line in enumerate(blk["lines"]):
-                    bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(232, 232, 235, 255), anchor="la")
-            elif kind == "equation":
-                bh = float(blk["h"])
-                bd.rounded_rectangle(
-                    (0, by, full_body_w2, by + bh),
-                    radius=max(4, int(round(10.0 * u))),
-                    fill=(255, 255, 255, 12),
-                )
-                eq_px = float(blk["pad_x"])
-                eq_py = by + float(blk["pad_y"])
-                for li, line in enumerate(blk["lines"]):
-                    bd.text((eq_px, eq_py + li * blk["lh"]), line, font=blk["font"], fill=(248, 250, 252, 255), anchor="la")
-                if blk["label"]:
-                    bd.text((full_body_w2 - eq_px, by + bh * 0.5), str(blk["label"]), font=blk["font_label"], fill=(161, 161, 170, 230), anchor="rm")
-            elif kind == "meta":
-                for li, line in enumerate(blk["lines"]):
-                    bd.text((0, by + li * blk["lh"]), line, font=blk["font"], fill=(161, 161, 170, 255), anchor="la")
+        cur_inner_w1 = max(1, pw1 - int(round(2.0 * EXPANDED_BODY_PAD_X_PX * scale)))
+        needs_right_feather = body_vis.width > cur_inner_w1
+        if needs_right_feather:
+            body_vis = body_vis.crop((0, 0, cur_inner_w1, body_vis.height))
 
-        # Crop vertically by scroll_y and visible viewport height (clipping, never scaling!)
-        scroll_y2 = int(round(clamped_scroll_px * ss))
-        max_crop_y0 = max(0, body_canvas.height - body_vp_h2)
-        crop_y0 = max(0, min(max_crop_y0, scroll_y2))
-        crop_y1 = min(body_canvas.height, crop_y0 + body_vp_h2)
-        body_vis = body_canvas.crop((0, crop_y0, body_canvas.width, crop_y1))
-
-        # Horizontal center-crop ONLY if current width is narrower than final width during animation
-        cur_inner_w2 = max(1, pw2 - int(round(2.0 * EXPANDED_BODY_PAD_X_PX * u)))
-        if body_vis.width > cur_inner_w2:
-            body_vis = body_vis.crop((0, 0, cur_inner_w2, body_vis.height))
-
-        if reveal_alpha < 0.999:
+        if reveal_alpha < 0.999 or (t_exp < 0.96 and body_vis.height > 6) or (needs_right_feather and body_vis.width > 6):
             r_c, g_c, b_c, a_c = body_vis.split()
-            a_c = a_c.point(lambda v: int(round(v * reveal_alpha)))
+            if reveal_alpha < 0.999:
+                a_c = a_c.point(lambda v: int(round(v * reveal_alpha)))
+            if t_exp < 0.96 and body_vis.height > 6:
+                feather_h = min(body_vis.height, max(2, int(round(26.0 * scale))))
+                a_c = ImageChops.multiply(a_c, _get_bottom_feather_mask(body_vis.width, body_vis.height, feather_h))
+            if needs_right_feather and body_vis.width > 6:
+                feather_w = min(body_vis.width, max(2, int(round(22.0 * scale))))
+                a_c = ImageChops.multiply(a_c, _get_right_feather_mask(body_vis.width, body_vis.height, feather_w))
             body_vis = Image.merge("RGBA", (r_c, g_c, b_c, a_c))
 
-        # Smooth bottom edge feather during mid-expansion so rows reveal progressively instead of hard-slicing
-        if t_exp < 0.96 and body_vis.height > 12:
-            feather_h = min(body_vis.height, int(round(26.0 * u)))
-            r_c, g_c, b_c, a_c = body_vis.split()
-            a_px = a_c.load()
-            for fy in range(body_vis.height - feather_h, body_vis.height):
-                t_f = max(0.0, min(1.0, float(body_vis.height - 1 - fy) / float(max(1, feather_h - 1))))
-                s_f = t_f * t_f * (3.0 - 2.0 * t_f)
-                for fx in range(body_vis.width):
-                    v = a_px[fx, fy]
-                    if v:
-                        a_px[fx, fy] = int(round(v * s_f))
-            body_vis = Image.merge("RGBA", (r_c, g_c, b_c, a_c))
-
-        fg_layer.alpha_composite(
+        fg_1x.alpha_composite(
             body_vis,
-            dest=(px0 + int(round(EXPANDED_BODY_PAD_X_PX * u)), int(round(body_top2))),
+            dest=(px0 + int(round(EXPANDED_BODY_PAD_X_PX * scale)), int(round(body_top1))),
         )
 
-        # Scrollbar thumb (3px rounded, rgba(255,255,255,70)) ONLY when scroll_fade > 0
+        # Scrollbar thumb (3px rounded, strictly clamped inside track!)
         sf = max(0.0, min(1.0, float(scroll_fade)))
-        if sf > 0.01 and max_scroll_px > 1.0 and body_vp_h2 > 20:
-            total_content_h2 = max(1.0, layout.content_h_1x * u)
-            track_pad = 6.0 * u
-            track_h = max(16.0, float(body_vp_h2) - 2.0 * track_pad)
-            thumb_h = max(20.0 * u, track_h * (float(body_vp_h2) / total_content_h2))
+        if sf > 0.01 and max_scroll_px > 1.0 and body_vp_h1 > 10:
+            total_content_h1 = max(1.0, layout.content_h_1x * scale)
+            track_pad = 6.0 * scale
+            track_h = max(4.0, float(body_vp_h1) - 2.0 * track_pad)
+            thumb_h = min(track_h, max(min(track_h, 20.0 * scale), track_h * (float(body_vp_h1) / total_content_h1)))
             scroll_frac = clamped_scroll_px / max_scroll_px
-            thumb_y0 = body_top2 + track_pad + (track_h - thumb_h) * scroll_frac
-            thumb_w = max(2.0, 3.0 * u)
-            tx1 = float(px1) - 6.0 * u
+            thumb_y0 = body_top1 + track_pad + max(0.0, track_h - thumb_h) * scroll_frac
+            thumb_w = max(2.0, 3.0 * scale)
+            tx1 = float(px1) - 6.0 * scale
             tx0 = tx1 - thumb_w
             thumb_a = int(round(70 * sf * reveal_alpha))
-            fg_draw.rounded_rectangle(
+            fg_draw_1x.rounded_rectangle(
                 (tx0, thumb_y0, tx1, thumb_y0 + thumb_h),
                 radius=max(1, int(round(thumb_w * 0.5))),
                 fill=(255, 255, 255, thumb_a),
             )
 
-    # 6. Footer (42px, subtle 1px top divider rgba(255,255,255,18))
+    # 4. Footer strip (rendered crisp at 2x ONLY over the small reserved footer strip!)
     if show_footer:
-        fy0 = float(py1) - footer_h2
-        fcy = fy0 + footer_h2 * 0.5
+        ftr_strip_h1 = max(1, min(ph1, int(math.ceil(reserved_footer_h1))))
+        fy0_1x = py1 - ftr_strip_h1
+        ftr_strip_2x = Image.new("RGBA", (pw1 * ss, ftr_strip_h1 * ss), (0, 0, 0, 0))
+        ftr_draw = ImageDraw.Draw(ftr_strip_2x)
+        fcy_2x = max(ftr_strip_h1 * ss, footer_h1 * ss) * 0.5
         fdiv_a = int(round(18 * footer_alpha))
-        fg_draw.line((px0 + int(round(1.0 * u)), int(round(fy0)), px1 - int(round(1.0 * u)), int(round(fy0))), fill=(255, 255, 255, fdiv_a), width=max(1, int(round(1.0 * scale))))
+        ftr_draw.line((int(round(1.0 * u)), 0, pw1 * ss - int(round(1.0 * u)), 0), fill=(255, 255, 255, fdiv_a), width=max(1, int(round(1.0 * scale))))
 
-        # Right icon buttons (30x30 hit targets)
-        right_btn_cx = float(px1) - 12.0 * u - 15.0 * u
+        right_btn_cx = float(pw1 * ss) - 12.0 * u - 15.0 * u
         if show_stop:
-            s_bx0, _, _, _ = _draw_icon_button(
+            s_bx0, _, _, _ = _draw_strip_icon_button(
+                ftr_draw,
+                fy0_1x,
                 "stop",
                 "stop",
                 right_btn_cx,
-                fcy,
+                fcy_2x,
                 icon_rgb=(251, 113, 133),
                 hover_rgb=(251, 113, 133),
                 hover_a=28,
@@ -4349,22 +5136,24 @@ def _render_expanded_answer_impl(
             )
             right_btn_cx = s_bx0 - 4.0 * u - 15.0 * u
 
-        o_bx0, _, _, _ = _draw_icon_button("open", "open", right_btn_cx, fcy)
+        o_bx0, _, _, _ = _draw_strip_icon_button(ftr_draw, fy0_1x, "open", "open", right_btn_cx, fcy_2x)
         right_btn_cx = o_bx0 - 4.0 * u - 15.0 * u
 
         copied_on = float(copied_flash) > 0.01
-        c_bx0, _, _, _ = _draw_icon_button(
+        c_bx0, _, _, _ = _draw_strip_icon_button(
+            ftr_draw,
+            fy0_1x,
             "copy",
             "check" if copied_on else "copy",
             right_btn_cx,
-            fcy,
+            fcy_2x,
             icon_rgb=(52, 211, 153) if copied_on else (232, 232, 236),
         )
         left_of_btns = c_bx0 - 16.0 * u
         if copied_on:
             cf_font = _load_pil_font("medium", max(9, int(round(11.5 * u))))
-            fg_draw.text(
-                (left_of_btns, fcy),
+            ftr_draw.text(
+                (left_of_btns, fcy_2x),
                 "Copied",
                 font=cf_font,
                 fill=(52, 211, 153, int(round(255 * footer_alpha))),
@@ -4372,20 +5161,19 @@ def _render_expanded_answer_impl(
             )
             left_of_btns -= 52.0 * u
 
-        # Left "Ask follow-up..." interactive pill chip — fills available footer width cleanly
-        if show_followup and left_of_btns > (px0 + 96.0 * u):
-            chip_x0 = float(px0) + 14.0 * u
+        if show_followup and left_of_btns > (96.0 * u):
+            chip_x0 = 14.0 * u
             chip_x1 = left_of_btns
             chip_h = 26.0 * u
-            chip_y0 = fcy - chip_h * 0.5
-            chip_y1 = fcy + chip_h * 0.5
+            chip_y0 = fcy_2x - chip_h * 0.5
+            chip_y1 = fcy_2x + chip_h * 0.5
             if pressed_id == "followup":
                 cfill_a, crim_a = 36, 54
             elif hover_id == "followup":
                 cfill_a, crim_a = 22, 42
             else:
                 cfill_a, crim_a = 12, 28
-            fg_draw.rounded_rectangle(
+            ftr_draw.rounded_rectangle(
                 (chip_x0, chip_y0, chip_x1, chip_y1),
                 radius=max(4, int(round(chip_h * 0.5))),
                 fill=(255, 255, 255, int(round(cfill_a * footer_alpha))),
@@ -4393,35 +5181,36 @@ def _render_expanded_answer_impl(
                 width=2,
             )
             fu_font = _load_pil_font("medium", max(9, int(round(12.5 * u))))
-            fu_txt = _ellipsize_to_width("Ask follow-up...", fu_font, max(20.0, (chip_x1 - chip_x0) - 20.0 * u))
+            chip_label = str(followup_status or "").strip() or "Ask follow-up..."
+            if followup_status:
+                chip_rgb = (251, 113, 133) if followup_status_error else (212, 212, 218)
+            else:
+                chip_rgb = (161, 161, 170)
+            fu_txt = _ellipsize_to_width(chip_label, fu_font, max(20.0, (chip_x1 - chip_x0) - 20.0 * u))
             if fu_txt:
-                fg_draw.text(
-                    (chip_x0 + 12.0 * u, fcy),
+                ftr_draw.text(
+                    (chip_x0 + 12.0 * u, fcy_2x),
                     fu_txt,
                     font=fu_font,
-                    fill=(161, 161, 170, int(round(255 * footer_alpha))),
+                    fill=(*chip_rgb, int(round(255 * footer_alpha))),
                     anchor="lm",
                 )
-            _reg_hitbox("followup", chip_x0, chip_y0, chip_x1, chip_y1)
+            hitboxes["followup"] = (
+                px0 + int(round(chip_x0 / ss)),
+                fy0_1x + int(round(chip_y0 / ss)),
+                px0 + int(round(chip_x1 / ss)),
+                fy0_1x + int(round(chip_y1 / ss)),
+            )
 
-    # 7. Clip fg inside rounded pill mask + crisp 1px frosted white rim
-    fg_clipped = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    fg_clipped.paste(fg_layer, (0, 0), pill_mask)
-    pill_layer = Image.alpha_composite(pill_layer, fg_clipped)
+        ftr_1x = ftr_strip_2x.resize((pw1, ftr_strip_h1), resample=resampling_lanczos)
+        fg_1x.alpha_composite(ftr_1x, dest=(px0, fy0_1x))
 
-    rim_layer = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-    ImageDraw.Draw(rim_layer).rounded_rectangle(
-        (px0 + 1, py0 + 1, px1 - 1, py1 - 1),
-        radius=max(2, radius - 1),
-        outline=(255, 255, 255, 36),
-        width=2,
-    )
-    pill_layer = Image.alpha_composite(pill_layer, rim_layer)
-    canvas = Image.alpha_composite(canvas, pill_layer)
-
-    resampling = getattr(Image, "Resampling", Image).LANCZOS
-    out = canvas.resize((canvas_w, canvas_h), resample=resampling)
-    return (out, hitboxes, max_scroll_px)
+    # 5. Clip fg to rounded pill mask + crisp frosted white rim (NO full-card 2x resize!)
+    fg_clipped = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    fg_clipped.paste(fg_1x, (0, 0), pill_mask)
+    canvas = Image.alpha_composite(canvas, fg_clipped)
+    canvas = Image.alpha_composite(canvas, rim_layer)
+    return (canvas, hitboxes, max_scroll_px)
 
 
 def render_expanded_answer_frame(
@@ -4561,6 +5350,7 @@ class _DibLayeredBase:
         self._hbmp: Any = None
         self._old_bmp: Any = None
         self._bits_ptr = ctypes.c_void_p(0)
+        self.last_present_ok: bool = False
 
     def _configure_layered_signatures(self) -> None:
         u32 = self.user32
@@ -4628,8 +5418,12 @@ class _DibLayeredBase:
             ]
 
         screen_dc = self.user32.GetDC(None)
+        if not screen_dc:
+            raise OSError("GetDC(None) failed for HUD DIB creation")
         try:
-            self._mem_dc = self.gdi32.CreateCompatibleDC(screen_dc)
+            mem_dc = self.gdi32.CreateCompatibleDC(screen_dc)
+            if not mem_dc:
+                raise OSError("CreateCompatibleDC failed for HUD DIB")
             bmi = BITMAPINFOHEADER()
             bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
             bmi.biWidth = cap_w
@@ -4638,11 +5432,21 @@ class _DibLayeredBase:
             bmi.biBitCount = 32
             bmi.biCompression = 0  # BI_RGB
             bits = ctypes.c_void_p(0)
-            self._hbmp = self.gdi32.CreateDIBSection(
+            hbmp = self.gdi32.CreateDIBSection(
                 screen_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
             )
+            if not hbmp or not bits.value:
+                self.gdi32.DeleteDC(mem_dc)
+                raise OSError("CreateDIBSection failed for HUD DIB")
+            old_bmp = self.gdi32.SelectObject(mem_dc, hbmp)
+            if not old_bmp:
+                self.gdi32.DeleteObject(hbmp)
+                self.gdi32.DeleteDC(mem_dc)
+                raise OSError("SelectObject failed for HUD DIB")
+            self._mem_dc = mem_dc
+            self._hbmp = hbmp
             self._bits_ptr = bits
-            self._old_bmp = self.gdi32.SelectObject(self._mem_dc, self._hbmp)
+            self._old_bmp = old_bmp
             self._dib_w = w
             self._dib_h = h
             self._dib_cap_w = cap_w
@@ -4653,16 +5457,21 @@ class _DibLayeredBase:
 
     def _blit_bgra_to_dib(self, premul_bgra: bytes, width: int, height: int) -> None:
         """Copy tightly-packed ``width*height*4`` BGRA bytes honoring actual DIB row stride."""
-        if not self._bits_ptr:
-            return
+        if not self._bits_ptr or not self._bits_ptr.value:
+            raise RuntimeError("HUD DIB bits pointer is null")
         src_stride = width * 4
+        expected_len = src_stride * height
+        if len(premul_bgra) != expected_len:
+            raise ValueError(f"BGRA buffer length {len(premul_bgra)} != expected {expected_len}")
         dst_stride = self._dib_stride or src_stride
+        if height > self._dib_cap_h or src_stride > dst_stride:
+            raise RuntimeError("HUD DIB capacity insufficient for blit")
         if dst_stride == src_stride:
-            ctypes.memmove(self._bits_ptr, premul_bgra, len(premul_bgra))
+            ctypes.memmove(self._bits_ptr, premul_bgra, expected_len)
             return
         base_addr = int(self._bits_ptr.value or 0)
         if not base_addr:
-            return
+            raise RuntimeError("HUD DIB base address is null")
         mv = memoryview(premul_bgra)
         for row in range(height):
             s0 = row * src_stride
@@ -4722,8 +5531,11 @@ class _DibLayeredBase:
         pt_src = POINT(0, 0)
         blend = BLENDFUNCTION(0, 0, max(0, min(255, int(master_alpha))), 1)
         screen_dc = self.user32.GetDC(None)
+        if not screen_dc:
+            self.last_present_ok = False
+            return premul_bgra
         try:
-            self.user32.UpdateLayeredWindow(
+            ok = bool(self.user32.UpdateLayeredWindow(
                 hwnd,
                 screen_dc,
                 ctypes.byref(pt_dst),
@@ -4733,7 +5545,10 @@ class _DibLayeredBase:
                 0,
                 ctypes.byref(blend),
                 2,  # ULW_ALPHA
-            )
+            ))
+            self.last_present_ok = ok
+            if not ok:
+                _log_hud_diag("ulw_failed", kind="image", err=ctypes.get_last_error(), w=w, h=h)
         finally:
             self.user32.ReleaseDC(None, screen_dc)
         return premul_bgra
@@ -4774,8 +5589,11 @@ class _DibLayeredBase:
         ULW_ALPHA = 2
 
         screen_dc = self.user32.GetDC(None)
+        if not screen_dc:
+            self.last_present_ok = False
+            return
         try:
-            self.user32.UpdateLayeredWindow(
+            ok = bool(self.user32.UpdateLayeredWindow(
                 hwnd,
                 screen_dc,
                 ctypes.byref(pt_dst),
@@ -4785,7 +5603,10 @@ class _DibLayeredBase:
                 0,
                 ctypes.byref(blend),
                 ULW_ALPHA,
-            )
+            ))
+            self.last_present_ok = ok
+            if not ok:
+                _log_hud_diag("ulw_failed", kind="compact", err=ctypes.get_last_error(), w=geom.width, h=geom.height)
         finally:
             self.user32.ReleaseDC(None, screen_dc)
 
@@ -5393,13 +6214,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
         width: int,
         height: int,
     ) -> None:
-        """Render the ultra-minimal dictation-only bottom pill via GDI+.
-
-        Exact Astra spec: 92x28 pill body (14px radius) in 120x56 canvas @ 1x,
-        pure jet-black (0,0,0,245), 1px frosted white rim (255,255,255,36),
-        soft drop shadow, centered radial #9B72CF glow, and centered 66x18
-        multi-strand #9B72CF Plasma Thread. ZERO text, icons, chips, or bars.
-        """
+        """Render minimal bottom dictation pill via GDI+ (92px plasma; 108/116/138px ack morph)."""
         gp = self.gdiplus
         scale = max(0.75, min(2.5, float(height) / float(COMPACT_BOTTOM_CANVAS_H_PX)))
         pill_x = SHADOW_PAD_X * scale
@@ -5409,6 +6224,22 @@ class _GdiPlusRenderer(_DibLayeredBase):
         radius = min(pill_h * 0.5, COMPACT_BOTTOM_PILL_RADIUS_PX * scale)
         cx = pill_x + pill_w * 0.5
         cy = pill_y + pill_h * 0.5
+
+        ack_spec = _minimal_bottom_ack_spec(model)
+        if ack_spec is not None:
+            raw_mix = float(getattr(model, "ack_mix", 0.0) or 0.0)
+            raw_contract = float(getattr(model, "ack_contract", 0.0) or 0.0)
+            st = float(getattr(model, "settle_t", -1.0))
+            if raw_mix > 0.001 or raw_contract > 0.001:
+                ack_mix = max(0.0, min(1.0, raw_mix))
+            elif st >= 0.0:
+                ack_mix = _smoothstep(max(0.0, min(1.0, st)))
+            else:
+                ack_mix = 1.0
+        else:
+            ack_mix = 0.0
+        plasma_mix = max(0.0, min(1.0, 1.0 - ack_mix))
+
         ar, ag, ab = hex_to_rgb(DICTATION_ACCENT_HEX)
         hot_r = int(round(ar + (255 - ar) * 0.62))
         hot_g = int(round(ag + (255 - ag) * 0.62))
@@ -5429,7 +6260,7 @@ class _GdiPlusRenderer(_DibLayeredBase):
             gp.GdipDeleteBrush(sb)
             gp.GdipDeletePath(sp)
 
-        # 2. Pure jet-black body (#000000 @ 245) + radial glow + plasma + 1px frosted rim
+        # 2. Pure jet-black body (#000000 @ 245) + plasma / ack crossfade + 1px frosted rim
         pill_path = self._create_round_rect_path(pill_x, pill_y, pill_w, pill_h, radius)
         try:
             bg_brush = ctypes.c_void_p(0)
@@ -5437,25 +6268,8 @@ class _GdiPlusRenderer(_DibLayeredBase):
             gp.GdipFillPath(graphics, bg_brush, pill_path)
             gp.GdipDeleteBrush(bg_brush)
 
-            plasma_w = COMPACT_BOTTOM_PLASMA_W_PX * scale
-            plasma_h = COMPACT_BOTTOM_PLASMA_H_PX * scale
-            plasma_left = cx - plasma_w * 0.5
-            strands, brightness, glow_scale = _compute_minimal_bottom_strands(
-                model, plasma_left, cy, plasma_w, plasma_h, scale=scale, num_pts=38
-            )
-
-            # Clip glow & plasma inside pill body
             gp.GdipSetClipRect(graphics, pill_x, pill_y, pill_w, pill_h, 0)
             try:
-                for rx, ry, base_a in ((36.0 * scale, 16.0 * scale, 36.0), (20.0 * scale, 9.0 * scale, 28.0)):
-                    ga = max(0, min(255, int(round(base_a * glow_scale * 0.65))))
-                    gb = ctypes.c_void_p(0)
-                    gp.GdipCreateSolidFill(_argb(ga, ar, ag, ab), ctypes.byref(gb))
-                    gp.GdipFillEllipse(graphics, gb, cx - rx, cy - ry, rx * 2.0, ry * 2.0)
-                    gp.GdipDeleteBrush(gb)
-
-                b_scale = max(0.25, min(1.45, brightness))
-
                 def _stroke_pts(pts: list[tuple[float, float]], argb_val: int, w_px: float) -> None:
                     spath = ctypes.c_void_p(0)
                     gp.GdipCreatePath(0, ctypes.byref(spath))
@@ -5473,15 +6287,116 @@ class _GdiPlusRenderer(_DibLayeredBase):
                     gp.GdipDeletePen(pen)
                     gp.GdipDeletePath(spath)
 
-                for strand in (0, 1):
-                    pts = strands[strand]
-                    ga = max(0, min(255, int(round((38 if strand == 0 else 24) * b_scale))))
-                    ba = max(0, min(255, int(round((242 if strand == 0 else 158) * b_scale))))
-                    _stroke_pts(pts, _argb(ga, ar, ag, ab), 4.0 * scale)
-                    _stroke_pts(pts, _argb(ba, ar, ag, ab), (1.65 if strand == 0 else 1.1) * scale)
-                    if strand == 0:
-                        ha = max(0, min(255, int(round(135 * b_scale))))
-                        _stroke_pts(pts, _argb(ha, hot_r, hot_g, hot_b), 0.8 * scale)
+                if plasma_mix > 0.01:
+                    plasma_w = min(pill_w - 12.0 * scale, COMPACT_BOTTOM_PLASMA_W_PX * scale)
+                    plasma_w = max(24.0 * scale, plasma_w)
+                    plasma_h = COMPACT_BOTTOM_PLASMA_H_PX * scale
+                    plasma_left = cx - plasma_w * 0.5
+                    strands, brightness, glow_scale = _compute_minimal_bottom_strands(
+                        model, plasma_left, cy, plasma_w, plasma_h, scale=scale, num_pts=38
+                    )
+                    for rx, ry, base_a in ((36.0 * scale, 16.0 * scale, 36.0), (20.0 * scale, 9.0 * scale, 28.0)):
+                        ga = max(0, min(255, int(round(base_a * glow_scale * 0.65 * plasma_mix))))
+                        gb = ctypes.c_void_p(0)
+                        gp.GdipCreateSolidFill(_argb(ga, ar, ag, ab), ctypes.byref(gb))
+                        gp.GdipFillEllipse(graphics, gb, cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+                        gp.GdipDeleteBrush(gb)
+
+                    b_scale = max(0.25, min(1.45, brightness)) * plasma_mix
+                    for strand in (0, 1):
+                        pts = strands[strand]
+                        ga = max(0, min(255, int(round((38 if strand == 0 else 24) * b_scale))))
+                        ba = max(0, min(255, int(round((242 if strand == 0 else 158) * b_scale))))
+                        _stroke_pts(pts, _argb(ga, ar, ag, ab), 4.0 * scale)
+                        _stroke_pts(pts, _argb(ba, ar, ag, ab), (1.65 if strand == 0 else 1.1) * scale)
+                        if strand == 0:
+                            ha = max(0, min(255, int(round(135 * b_scale))))
+                            _stroke_pts(pts, _argb(ha, hot_r, hot_g, hot_b), 0.8 * scale)
+
+                if ack_spec is not None and ack_mix > 0.01:
+                    ack_kind, ack_label, _ack_w, _ack_hold, ack_hex = ack_spec
+                    kr, kg, kb = hex_to_rgb(ack_hex)
+                    ga = max(0, min(255, int(round(22.0 * ack_mix))))
+                    gb = ctypes.c_void_p(0)
+                    gp.GdipCreateSolidFill(_argb(ga, kr, kg, kb), ctypes.byref(gb))
+                    gp.GdipFillEllipse(graphics, gb, cx - 32.0 * scale, cy - 12.0 * scale, 64.0 * scale, 24.0 * scale)
+                    gp.GdipDeleteBrush(gb)
+
+                    icon_sz = 12.0 * scale
+                    gap_px = 6.0 * scale
+                    txt_w = _measure_text_width(ack_label, "primary", COMPACT_BOTTOM_ACK_FONT_PX * scale)
+                    group_w = icon_sz + gap_px + txt_w
+                    gx0 = cx - group_w * 0.5
+                    icx = gx0 + icon_sz * 0.5
+                    hs = icon_sz * 0.5
+                    alpha_i = max(0, min(255, int(round(255.0 * ack_mix))))
+                    icon_argb = _argb(alpha_i, kr, kg, kb)
+                    stroke_w = max(1.2, 1.65 * scale)
+                    if ack_kind == "pasted":
+                        _stroke_pts(
+                            [(icx - hs * 0.72, cy + hs * 0.04), (icx - hs * 0.18, cy + hs * 0.58), (icx + hs * 0.76, cy - hs * 0.50)],
+                            icon_argb,
+                            stroke_w,
+                        )
+                    elif ack_kind == "copied":
+                        _stroke_pts(
+                            [
+                                (icx - hs * 0.65, cy - hs * 0.55),
+                                (icx + hs * 0.65, cy - hs * 0.55),
+                                (icx + hs * 0.65, cy + hs * 0.78),
+                                (icx - hs * 0.65, cy + hs * 0.78),
+                                (icx - hs * 0.65, cy - hs * 0.55),
+                            ],
+                            icon_argb,
+                            stroke_w,
+                        )
+                        _stroke_pts(
+                            [(icx - hs * 0.30, cy - hs * 0.78), (icx + hs * 0.30, cy - hs * 0.78)],
+                            icon_argb,
+                            stroke_w,
+                        )
+                    elif ack_kind == "audio saved":
+                        _stroke_pts([(icx, cy - hs * 0.75), (icx, cy + hs * 0.22)], icon_argb, stroke_w)
+                        _stroke_pts([(icx - hs * 0.38, cy - hs * 0.12), (icx, cy + hs * 0.26), (icx + hs * 0.38, cy - hs * 0.12)], icon_argb, stroke_w)
+                        _stroke_pts(
+                            [(icx - hs * 0.72, cy + hs * 0.26), (icx - hs * 0.72, cy + hs * 0.70), (icx + hs * 0.72, cy + hs * 0.70), (icx + hs * 0.72, cy + hs * 0.26)],
+                            icon_argb,
+                            stroke_w,
+                        )
+                    else:
+                        _stroke_pts(
+                            [(icx, cy - hs * 0.76), (icx + hs * 0.78, cy + hs * 0.66), (icx - hs * 0.78, cy + hs * 0.66), (icx, cy - hs * 0.76)],
+                            icon_argb,
+                            stroke_w,
+                        )
+                        _stroke_pts([(icx, cy - hs * 0.24), (icx, cy + hs * 0.16)], icon_argb, stroke_w)
+
+                    font = ctypes.c_void_p(0)
+                    gp.GdipCreateFont(self._font_family, COMPACT_BOTTOM_ACK_FONT_PX * scale, 1, 2, ctypes.byref(font))
+                    txt_brush = ctypes.c_void_p(0)
+                    gp.GdipCreateSolidFill(_argb(alpha_i, 255, 255, 255), ctypes.byref(txt_brush))
+
+                    class RECTF(ctypes.Structure):
+                        _fields_ = [
+                            ("x", ctypes.c_float),
+                            ("y", ctypes.c_float),
+                            ("w", ctypes.c_float),
+                            ("h", ctypes.c_float),
+                        ]
+
+                    lbl_x = gx0 + icon_sz + gap_px
+                    layout_rc = RECTF(lbl_x, pill_y, max(20.0, pill_x + pill_w - lbl_x), pill_h)
+                    gp.GdipDrawString(
+                        graphics,
+                        ack_label,
+                        -1,
+                        font,
+                        ctypes.byref(layout_rc),
+                        self._str_fmt_left_nowrap,
+                        txt_brush,
+                    )
+                    gp.GdipDeleteBrush(txt_brush)
+                    gp.GdipDeleteFont(font)
             finally:
                 gp.GdipResetClip(graphics)
 
@@ -5761,12 +6676,13 @@ def _get_primary_monitor_rect(user32: Any) -> tuple[int, int, int, int]:
     return (0, 0, w, h)
 
 
-def _get_primary_monitor_work_rect(user32: Any) -> tuple[int, int, int, int]:
-    """Return active monitor work-area rect ``(left, top, right, bottom)`` excluding taskbar."""
+def _get_monitor_rects_for_hwnd(user32: Any, hwnd: Any = None) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Return ``(monitor_rect, work_rect)`` for the monitor containing ``hwnd`` (or foreground)."""
     try:
-        hwnd = user32.GetForegroundWindow()
+        configure_win64_signatures(user32=user32)
+        target_hwnd = hwnd or user32.GetForegroundWindow()
         MONITOR_DEFAULTTONEAREST = 2
-        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) if hwnd else user32.MonitorFromWindow(None, MONITOR_DEFAULTTONEAREST)
+        hmon = user32.MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST) if target_hwnd else user32.MonitorFromWindow(None, MONITOR_DEFAULTTONEAREST)
         if hmon:
             class MONITORINFO(ctypes.Structure):
                 _fields_ = [
@@ -5779,20 +6695,31 @@ def _get_primary_monitor_work_rect(user32: Any) -> tuple[int, int, int, int]:
             mi = MONITORINFO()
             mi.cbSize = ctypes.sizeof(MONITORINFO)
             if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                mr = mi.rcMonitor
                 wr = mi.rcWork
-                if (wr.right - wr.left) >= 320 and (wr.bottom - wr.top) >= 240:
-                    return (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
+                mon_rect = (int(mr.left), int(mr.top), int(mr.right), int(mr.bottom))
+                work_rect = (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
+                if (work_rect[2] - work_rect[0]) >= 200 and (work_rect[3] - work_rect[1]) >= 160:
+                    return (mon_rect, work_rect)
     except Exception:
         pass
+    prim = _get_primary_monitor_rect(user32)
     try:
         SPI_GETWORKAREA = 0x0030
         rc = wintypes.RECT()
         if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rc), 0):
-            if (rc.right - rc.left) >= 320 and (rc.bottom - rc.top) >= 240:
-                return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            wr = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            if (wr[2] - wr[0]) >= 200 and (wr[3] - wr[1]) >= 160:
+                return (prim, wr)
     except Exception:
         pass
-    return _get_primary_monitor_rect(user32)
+    return (prim, prim)
+
+
+def _get_primary_monitor_work_rect(user32: Any, hwnd: Any = None) -> tuple[int, int, int, int]:
+    """Return active monitor work-area rect ``(left, top, right, bottom)`` excluding taskbar."""
+    _mon, work = _get_monitor_rects_for_hwnd(user32, hwnd=hwnd)
+    return work
 
 
 def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[Any, ...]:
@@ -5815,9 +6742,11 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
         motion in ("reasoning", "scan", "transfer_in", "transfer_out", "music", "indeterminate")
         or (motion == "retry" and not is_dict_flat)
     )
+    ack_mix_val = float(getattr(model, "ack_mix", 0.0) or 0.0)
+    ack_contract_val = float(getattr(model, "ack_contract", 0.0) or 0.0)
     compact_animates = is_compact and (
         minimal_mode == "finalizing"
-        or (minimal_mode == "ack" and float(getattr(model, "settle_t", -1.0)) >= 0.0)
+        or (minimal_mode == "ack" and (0.0 < ack_mix_val < 1.0 or ack_contract_val > 0.001))
         or (minimal_mode == "locked" and float(getattr(model, "lock_boost", 0.0)) > 0.005)
         or (minimal_mode in ("listening", "locked") and float(model.audio_level) >= 0.005)
     )
@@ -5847,6 +6776,11 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
         normalize_hud_style(getattr(model, "hud_style", HUD_STYLE_PLASMA)),
         model.destination_app,
         minimal_mode,
+        str(getattr(model, "ack_kind", "") or ""),
+        str(getattr(model, "ack_label", "") or ""),
+        round(ack_mix_val, 3) if is_compact else 0.0,
+        round(ack_contract_val, 3) if is_compact else 0.0,
+        bool(getattr(model, "bottom_error_fallback", False)),
         round(float(getattr(model, "lock_boost", 0.0)), 3) if is_compact else 0.0,
         round(float(getattr(model, "settle_t", -1.0)), 3) if is_compact else -1.0,
         model.accent_hex,
@@ -5856,7 +6790,6 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
         model.show_pulse_dot,
         scroll_key,
         int(round(model.marquee_overflow_px)) if scroll_allowed else 0,
-        # Force frame key to vary only when pixels actually animate.
         (round(model.phase, 3), round(model.audio_level, 3), round(model.kick, 3), round(model.ignite_t, 3))
         if plasma_animates
         else None,
@@ -5864,11 +6797,11 @@ def _hud_visual_signature(geom: PillGeometry, model: HudRenderModel) -> tuple[An
 
 
 def _copy_text_to_clipboard_win32(hwnd: int, text: str) -> bool:
-    """Copy UTF-16 text to the Windows clipboard without external dependencies."""
+    """Copy UTF-16 text to the Windows clipboard, allocating BEFORE ``EmptyClipboard``."""
     if not _is_windows():
         return False
-    u32 = ctypes.windll.user32
-    k32 = ctypes.windll.kernel32
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
 
@@ -5890,35 +6823,39 @@ def _copy_text_to_clipboard_win32(hwnd: int, text: str) -> bool:
     u32.CloseClipboard.restype = wintypes.BOOL
 
     raw = (str(text or "") + "\0").encode("utf-16-le")
-    if not u32.OpenClipboard(hwnd or None):
+    hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+    if not hmem:
         return False
-    hmem = None
+    ptr = k32.GlobalLock(hmem)
+    if not ptr:
+        k32.GlobalFree(hmem)
+        return False
     try:
-        u32.EmptyClipboard()
-        hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
-        if not hmem:
+        ctypes.memmove(ptr, raw, len(raw))
+    except Exception:
+        k32.GlobalUnlock(hmem)
+        k32.GlobalFree(hmem)
+        return False
+    k32.GlobalUnlock(hmem)
+
+    if not u32.OpenClipboard(hwnd or None):
+        k32.GlobalFree(hmem)
+        return False
+    try:
+        if not u32.EmptyClipboard():
             return False
-        ptr = k32.GlobalLock(hmem)
-        if not ptr:
-            k32.GlobalFree(hmem)
-            return False
-        try:
-            ctypes.memmove(ptr, raw, len(raw))
-        finally:
-            k32.GlobalUnlock(hmem)
         if not u32.SetClipboardData(CF_UNICODETEXT, hmem):
-            k32.GlobalFree(hmem)
             return False
-        hmem = None  # Clipboard owns memory after SetClipboardData succeeds
+        hmem = None
         return True
     except Exception:
+        return False
+    finally:
         if hmem:
             try:
                 k32.GlobalFree(hmem)
             except Exception:
                 pass
-        return False
-    finally:
         u32.CloseClipboard()
 
 
@@ -5936,13 +6873,144 @@ def _open_answer_html_in_browser(doc: answer_view_win.AnswerDocument) -> None:
         pass
 
 
-def _send_daemon_cmd_bg(payload: dict[str, Any]) -> None:
-    """Fire-and-forget daemon pipe command on a background thread (never blocks Win32 pump)."""
+def _extract_active_crop_id(doc: Optional[answer_view_win.AnswerDocument]) -> str:
+    """Return non-empty ``crop_id`` ONLY when ``doc`` has an active, non-expired circle attachment."""
+    if doc is None or not answer_view_win._has_active_circle_attachment(doc):
+        return ""
+    att = doc.attachment
+    if not isinstance(att, dict):
+        return ""
+    return str(att.get("crop_id") or "").strip()
+
+
+def _sanitize_followup_error(raw_err: Any) -> str:
+    msg = " ".join(str(raw_err or "Send failed").split()).strip()
+    if not msg:
+        return "Send failed"
+    return msg[:48]
+
+
+class FollowupEditorState:
+    """Explicit follow-up editor state machine binding submissions to ``(answer_id, revision, crop_id)``."""
+
+    def __init__(self) -> None:
+        self.state: str = FOLLOWUP_STATE_CLOSED
+        self.answer_id: str = ""
+        self.revision: int = 0
+        self.bus_revision: int = 0
+        self.crop_id: str = ""
+        self.draft_text: str = ""
+        self.status_text: str = ""
+        self.status_is_error: bool = False
+        self.request_id: str = ""
+        self.submit_gen: int = 0
+
+    def begin_open(
+        self,
+        doc: Optional[answer_view_win.AnswerDocument],
+        *,
+        bus_revision: int = 0,
+    ) -> bool:
+        if doc is None:
+            return False
+        new_id = str(doc.answer_id or "")
+        new_rev = int(doc.revision or 0)
+        if new_id != self.answer_id or new_rev != self.revision:
+            self.draft_text = ""
+            self.status_text = ""
+            self.status_is_error = False
+            self.submit_gen += 1
+        self.answer_id = new_id
+        self.revision = new_rev
+        self.bus_revision = int(bus_revision or 0)
+        self.crop_id = _extract_active_crop_id(doc)
+        self.state = FOLLOWUP_STATE_OPENING
+        return True
+
+    def mark_editing(self) -> None:
+        if self.state in (FOLLOWUP_STATE_OPENING, FOLLOWUP_STATE_SUBMITTING):
+            self.state = FOLLOWUP_STATE_EDITING
+
+    def build_submission_payload(self, raw_text: str) -> Optional[tuple[int, dict[str, Any]]]:
+        """Validate & bind draft to captured ``(answer_id, revision, crop_id)``; preserve draft."""
+        q = str(raw_text or "").strip()
+        if not q:
+            return None
+        self.draft_text = q
+        self.submit_gen += 1
+        self.request_id = f"fu_{uuid.uuid4().hex[:10]}"
+        self.state = FOLLOWUP_STATE_SUBMITTING
+        self.status_text = "Sending..."
+        self.status_is_error = False
+        payload: dict[str, Any] = {
+            "cmd": "answer_followup",
+            "question": q,
+            "text": q,
+            "answer_id": self.answer_id,
+            "revision": self.revision,
+            "request_id": self.request_id,
+        }
+        if self.crop_id:
+            payload["crop_id"] = self.crop_id
+        return (self.submit_gen, payload)
+
+    def apply_result(self, submit_gen: int, resp: Any) -> str:
+        """Apply daemon response: return ``'accepted'``, ``'error'``, or ``'stale'``."""
+        if int(submit_gen) != self.submit_gen:
+            return "stale"
+        if isinstance(resp, dict) and bool(resp.get("ok")):
+            self.draft_text = ""
+            self.status_text = ""
+            self.status_is_error = False
+            self.request_id = ""
+            self.state = FOLLOWUP_STATE_CLOSING
+            return "accepted"
+        err_raw = resp.get("error") or resp.get("status") if isinstance(resp, dict) else "Invalid response"
+        self.status_text = _sanitize_followup_error(err_raw)
+        self.status_is_error = True
+        self.state = FOLLOWUP_STATE_EDITING
+        return "error"
+
+    def begin_close(self) -> None:
+        if self.state != FOLLOWUP_STATE_CLOSED:
+            self.state = FOLLOWUP_STATE_CLOSING
+
+    def mark_closed(self) -> None:
+        self.state = FOLLOWUP_STATE_CLOSED
+
+    def invalidate_for_new_answer(self) -> None:
+        self.submit_gen += 1
+        self.answer_id = ""
+        self.revision = 0
+        self.bus_revision = 0
+        self.crop_id = ""
+        self.draft_text = ""
+        self.status_text = ""
+        self.status_is_error = False
+        self.request_id = ""
+        self.state = FOLLOWUP_STATE_CLOSED
+
+
+def _send_daemon_cmd_bg(
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = 15.0,
+    on_result: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> None:
+    """Send daemon pipe command on a background thread (never blocks Win32 pump)."""
     def _runner() -> None:
         try:
-            answer_view_win.send_daemon_cmd(payload, timeout_s=15.0)
-        except Exception:
-            pass
+            resp = answer_view_win.send_daemon_cmd(payload, timeout_s=timeout_s)
+            if not isinstance(resp, dict):
+                resp = {"ok": False, "status": "error", "error": "Invalid daemon response"}
+        except Exception as exc:
+            resp = {"ok": False, "status": "error", "error": str(exc) or type(exc).__name__}
+            _log_hud_diag("daemon_cmd_failed", cmd=str(payload.get("cmd") or ""), err=type(exc).__name__)
+        if on_result is not None:
+            try:
+                on_result(resp)
+            except Exception:
+                pass
 
     threading.Thread(target=_runner, name="gideon-hud-cmd", daemon=True).start()
 
@@ -6014,23 +7082,20 @@ def run_hud_loop(
     if not _is_windows():
         raise RuntimeError("hud_win.py requires Windows")
 
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    kernel32 = ctypes.windll.kernel32
+    user32, kernel32, gdi32 = _get_win32_dlls()
     try:
         # Task Scheduler launches scheduled logon tasks at Below Normal (priority 7),
         # starving the HUD under load. Normalize to NORMAL_PRIORITY_CLASS (0x20).
-        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        _k32.GetCurrentProcess.argtypes = []
-        _k32.GetCurrentProcess.restype = wintypes.HANDLE
-        _k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
-        _k32.GetPriorityClass.restype = wintypes.DWORD
-        _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        _k32.SetPriorityClass.restype = wintypes.BOOL
-        _hproc = _k32.GetCurrentProcess()
-        _prio = int(_k32.GetPriorityClass(_hproc) or 0)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+        kernel32.GetPriorityClass.restype = wintypes.DWORD
+        kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetPriorityClass.restype = wintypes.BOOL
+        _hproc = kernel32.GetCurrentProcess()
+        _prio = int(kernel32.GetPriorityClass(_hproc) or 0)
         if _prio in {0, 0x00000040, 0x00004000}:  # IDLE or BELOW_NORMAL
-            _k32.SetPriorityClass(_hproc, 0x00000020)
+            kernel32.SetPriorityClass(_hproc, 0x00000020)
     except Exception:
         pass
     try:
@@ -6117,13 +7182,13 @@ def run_hud_loop(
     WM_CTLCOLOREDIT = 0x0133
     WM_KEYDOWN = 0x0100
     WM_KILLFOCUS = 0x0008
+    WM_CANCELMODE = 0x001F
+    WM_CAPTURECHANGED = 0x0215
+    ERROR_CLASS_ALREADY_EXISTS = 1410
     VK_RETURN = 0x0D
     VK_ESCAPE = 0x1B
 
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.DefWindowProcW.restype = ctypes.c_ssize_t
-    user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.CallWindowProcW.restype = ctypes.c_ssize_t
+    configure_win64_signatures(user32, kernel32, gdi32)
     user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
     user32.RegisterClassExW.restype = wintypes.ATOM
     user32.CreateWindowExW.argtypes = [
@@ -6132,76 +7197,26 @@ def run_hud_loop(
         wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
     ]
     user32.CreateWindowExW.restype = wintypes.HWND
-    user32.SetWindowPos.argtypes = [
-        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, wintypes.UINT,
-    ]
-    user32.SetWindowPos.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-    user32.FindWindowW.restype = wintypes.HWND
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = ctypes.c_long
     set_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
     get_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-    set_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-    set_long_ptr.restype = ctypes.c_ssize_t
-    get_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
-    get_long_ptr.restype = ctypes.c_ssize_t
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.SetFocus.argtypes = [wintypes.HWND]
-    user32.SetFocus.restype = wintypes.HWND
-    user32.SetCapture.argtypes = [wintypes.HWND]
-    user32.SetCapture.restype = wintypes.HWND
-    user32.ReleaseCapture.argtypes = []
-    user32.ReleaseCapture.restype = wintypes.BOOL
     user32.TrackMouseEvent.argtypes = [ctypes.POINTER(TRACKMOUSEEVENT)]
     user32.TrackMouseEvent.restype = wintypes.BOOL
-    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-    user32.LoadCursorW.restype = wintypes.HANDLE
-    user32.SetCursor.argtypes = [wintypes.HANDLE]
-    user32.SetCursor.restype = wintypes.HANDLE
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.SendMessageW.restype = ctypes.c_ssize_t
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
-    user32.SetWindowTextW.restype = wintypes.BOOL
-    gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
-    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
-    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
-    gdi32.SetTextColor.restype = wintypes.COLORREF
-    gdi32.SetBkColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
-    gdi32.SetBkColor.restype = wintypes.COLORREF
-    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-    gdi32.DeleteObject.restype = wintypes.BOOL
-    gdi32.CreateFontW.argtypes = [
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-        wintypes.LPCWSTR,
-    ]
-    gdi32.CreateFontW.restype = wintypes.HFONT
 
     cur_arrow = user32.LoadCursorW(None, ctypes.c_void_p(IDC_ARROW))
     cur_hand = user32.LoadCursorW(None, ctypes.c_void_p(IDC_HAND))
     dark_brush = gdi32.CreateSolidBrush(0x00120E0D)  # #0D0E12 BGR COLORREF
     edit_font: Any = None
+    edit_font_dpi: float = 0.0
     followup_popup_hwnd: Any = None
     followup_edit_hwnd: Any = None
     orig_edit_wndproc: int = 0
     edit_subclass_cb_ref: list[Any] = []
+    followup_state = FollowupEditorState()
+    followup_results_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
 
     # Shared interactive state for expanded top pill
     top_interactive = [False]
+    cur_expand_t = [0.0]
     last_top_geom: list[Optional[PillGeometry]] = [None]
     last_top_radius: list[float] = [21.0]
     expanded_hitboxes: list[dict[str, tuple[int, int, int, int]]] = [{}]
@@ -6215,11 +7230,149 @@ def run_hud_loop(
     copied_flash_until = [0.0]
     last_dpi = [1.0]
     last_answer_id = [""]
+    last_answer_doc_rev = [0]
     hwnd_ref: list[Any] = [None]
+    expand_return_w: list[Optional[float]] = [None]
+    anchor_locked = [False]
+    anchor_mon_rect: list[tuple[int, int, int, int]] = [(0, 0, 1920, 1080)]
+    anchor_work_rect: list[tuple[int, int, int, int]] = [(0, 0, 1920, 1080)]
+    anchor_dpi = [1.0]
+    last_active_exp_doc: list[Optional[answer_view_win.AnswerDocument]] = [None]
+
+    def _is_valid_hwnd(h: Any) -> bool:
+        try:
+            return bool(h) and bool(user32.IsWindow(h))
+        except Exception:
+            return False
+
+    def _diag_state(op: str, err: int = 0, **extra: Any) -> None:
+        try:
+            fg_h = int(user32.GetForegroundWindow() or 0)
+            foc_h = int(user32.GetFocus() or 0)
+            cap_h = int(user32.GetCapture() or 0)
+        except Exception:
+            fg_h = foc_h = cap_h = 0
+        _log_hud_diag(
+            op,
+            winerror=int(err),
+            editor_state=followup_state.state,
+            popup_valid=_is_valid_hwnd(followup_popup_hwnd),
+            edit_valid=_is_valid_hwnd(followup_edit_hwnd),
+            capture_hwnd=cap_h,
+            fg_hwnd=fg_h,
+            focus_hwnd=foc_h,
+            expand_t=round(cur_expand_t[0], 3),
+            **extra,
+        )
+
+    def _read_edit_text_raw() -> str:
+        if not _is_valid_hwnd(followup_edit_hwnd):
+            return ""
+        try:
+            length = int(user32.GetWindowTextLengthW(followup_edit_hwnd) or 0)
+            if length <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(length + 2)
+            user32.GetWindowTextW(followup_edit_hwnd, buf, length + 2)
+            return buf.value
+        except Exception as exc:
+            _diag_state("edit_read_failed", ctypes.get_last_error(), exc=type(exc).__name__)
+            return ""
+
+    def _destroy_followup_controls() -> None:
+        nonlocal followup_popup_hwnd, followup_edit_hwnd, orig_edit_wndproc, edit_font, edit_font_dpi
+        if orig_edit_wndproc and _is_valid_hwnd(followup_edit_hwnd):
+            try:
+                set_long_ptr(followup_edit_hwnd, GWLP_WNDPROC, orig_edit_wndproc)
+            except Exception as exc:
+                _diag_state("restore_wndproc_failed", ctypes.get_last_error(), exc=type(exc).__name__)
+        orig_edit_wndproc = 0
+        if _is_valid_hwnd(followup_edit_hwnd):
+            try:
+                user32.DestroyWindow(followup_edit_hwnd)
+            except Exception:
+                pass
+        followup_edit_hwnd = None
+        if _is_valid_hwnd(followup_popup_hwnd):
+            try:
+                user32.DestroyWindow(followup_popup_hwnd)
+            except Exception:
+                pass
+        followup_popup_hwnd = None
+        edit_subclass_cb_ref.clear()
+        if edit_font:
+            try:
+                gdi32.DeleteObject(edit_font)
+            except Exception:
+                pass
+            edit_font = None
+            edit_font_dpi = 0.0
+
+    def _ensure_edit_font_for_dpi(dpi_val: float) -> None:
+        nonlocal edit_font, edit_font_dpi
+        if not _is_valid_hwnd(followup_edit_hwnd):
+            return
+        if edit_font and abs(dpi_val - edit_font_dpi) <= 0.01:
+            return
+        font_h = -max(12, int(round(14.0 * dpi_val)))
+        new_font = gdi32.CreateFontW(
+            font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "SF Pro Text"
+        )
+        if not new_font:
+            _diag_state("create_font_failed", ctypes.get_last_error())
+            return
+        old_font = edit_font
+        edit_font = new_font
+        edit_font_dpi = dpi_val
+        user32.SendMessageW(followup_edit_hwnd, WM_SETFONT, edit_font, 1)
+        if old_font:
+            gdi32.DeleteObject(old_font)
+
+    def _compute_followup_screen_rect(box: tuple[int, int, int, int]) -> Optional[tuple[int, int, int, int]]:
+        bx0, by0, bx1, by1 = box
+        sw = max(120, int(bx1 - bx0))
+        sh = max(24, int(by1 - by0))
+        if _is_valid_hwnd(hwnd_ref[0]):
+            pt = wintypes.POINT(int(bx0), int(by0))
+            if user32.ClientToScreen(hwnd_ref[0], ctypes.byref(pt)):
+                return (int(pt.x), int(pt.y), sw, sh)
+        g = last_top_geom[0]
+        if g is None:
+            return None
+        return (int(g.x + bx0), int(g.y + by0), sw, sh)
+
+    def _reposition_followup_popup() -> None:
+        if followup_state.state not in (FOLLOWUP_STATE_OPENING, FOLLOWUP_STATE_EDITING, FOLLOWUP_STATE_SUBMITTING):
+            return
+        if not (_is_valid_hwnd(followup_popup_hwnd) and _is_valid_hwnd(followup_edit_hwnd)):
+            return
+        box = expanded_hitboxes[0].get("followup")
+        if box is None:
+            return
+        rect = _compute_followup_screen_rect(box)
+        if rect is None:
+            return
+        sx, sy, sw, sh = rect
+        user32.SetWindowPos(
+            followup_popup_hwnd,
+            wintypes.HWND(-1),
+            sx, sy, sw, sh,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        user32.SetWindowPos(
+            followup_edit_hwnd,
+            None,
+            6, 2, max(80, sw - 12), max(18, sh - 4),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        _ensure_edit_font_for_dpi(last_dpi[0])
 
     def _hit_test_buttons(lx: int, ly: int) -> str:
         hb = expanded_hitboxes[0]
+        footer_ready = cur_expand_t[0] >= EXPANDED_FOOTER_INTERACTIVE_T
         for btn_id in ("dismiss", "stop", "open", "copy", "followup"):
+            if btn_id != "dismiss" and not footer_ready:
+                continue
             box = hb.get(btn_id)
             if box is None:
                 continue
@@ -6228,37 +7381,57 @@ def run_hud_loop(
                 return btn_id
         return ""
 
-    def _hide_followup_popup() -> None:
-        if followup_popup_hwnd:
+    def _hide_followup_popup(*, preserve_draft: bool = True) -> None:
+        if followup_state.state == FOLLOWUP_STATE_CLOSED and not (followup_popup_hwnd and user32.IsWindowVisible(followup_popup_hwnd)):
+            return
+        if preserve_draft and _is_valid_hwnd(followup_edit_hwnd) and followup_state.state != FOLLOWUP_STATE_CLOSING:
+            followup_state.draft_text = _read_edit_text_raw()
+        followup_state.begin_close()
+        if _is_valid_hwnd(followup_popup_hwnd):
             try:
                 user32.ShowWindow(followup_popup_hwnd, SW_HIDE)
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_state("hide_popup_failed", ctypes.get_last_error(), exc=type(exc).__name__)
+        followup_state.mark_closed()
+
+    def _drain_followup_results() -> None:
+        while True:
+            try:
+                gen, resp = followup_results_q.get_nowait()
+            except queue.Empty:
+                break
+            outcome = followup_state.apply_result(gen, resp)
+            if outcome == "accepted":
+                if _is_valid_hwnd(followup_edit_hwnd):
+                    user32.SetWindowTextW(followup_edit_hwnd, "")
+                _hide_followup_popup(preserve_draft=False)
+                wake_event.set()
+            elif outcome == "error":
+                _diag_state("followup_submit_error")
+                wake_event.set()
 
     def _submit_followup_text() -> None:
-        if not followup_edit_hwnd:
+        if not _is_valid_hwnd(followup_edit_hwnd):
+            _diag_state("submit_invalid_edit")
             return
-        try:
-            length = int(user32.GetWindowTextLengthW(followup_edit_hwnd) or 0)
-            if length > 0:
-                buf = ctypes.create_unicode_buffer(length + 2)
-                user32.GetWindowTextW(followup_edit_hwnd, buf, length + 2)
-                txt = buf.value.strip()
-            else:
-                txt = ""
-            user32.SetWindowTextW(followup_edit_hwnd, "")
-        except Exception:
-            txt = ""
-        _hide_followup_popup()
-        if not txt:
+        if followup_state.state == FOLLOWUP_STATE_SUBMITTING:
             return
-        doc = controller.answer_doc
-        is_circle = bool(doc is not None and answer_view_win._has_active_circle_attachment(doc))
-        cmd = "circle_followup" if is_circle else "answer_followup"
-        payload: dict[str, Any] = {"cmd": cmd, "text": txt, "question": txt}
-        if doc is not None and doc.answer_id:
-            payload["answer_id"] = doc.answer_id
-        _send_daemon_cmd_bg(payload)
+        txt = _read_edit_text_raw()
+        submission = followup_state.build_submission_payload(txt)
+        if submission is None:
+            _hide_followup_popup(preserve_draft=False)
+            wake_event.set()
+            return
+        gen, payload = submission
+        wake_event.set()
+
+        def _on_res(resp: dict[str, Any]) -> None:
+            followup_results_q.put((gen, resp))
+            if _is_valid_hwnd(hwnd_ref[0]):
+                user32.PostMessageW(hwnd_ref[0], WM_APP_FOLLOWUP_RESULT, 0, 0)
+            wake_event.set()
+
+        _send_daemon_cmd_bg(payload, timeout_s=120.0, on_result=_on_res)
 
     def _set_click_through(target_hwnd: Any, click_through: bool) -> None:
         try:
@@ -6268,6 +7441,7 @@ def run_hud_loop(
             else:
                 new_ex = cur_ex & ~WS_EX_TRANSPARENT
             if new_ex != cur_ex:
+                ctypes.set_last_error(0)
                 set_long_ptr(target_hwnd, GWL_EXSTYLE, new_ex)
                 user32.SetWindowPos(
                     target_hwnd,
@@ -6278,17 +7452,20 @@ def run_hud_loop(
                     0,
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_state("set_click_through_failed", ctypes.get_last_error(), exc=type(exc).__name__)
 
     def _activate_button(btn_id: str) -> None:
         doc = controller.answer_doc
         if btn_id == "dismiss":
-            _hide_followup_popup()
+            _hide_followup_popup(preserve_draft=False)
+            followup_state.invalidate_for_new_answer()
             controller.dismiss_answer()
             hover_id[0] = ""
             pressed_id[0] = ""
-            if hwnd_ref[0]:
+            if _is_valid_hwnd(hwnd_ref[0]):
+                if int(user32.GetCapture() or 0) == int(hwnd_ref[0]):
+                    user32.ReleaseCapture()
                 _set_click_through(hwnd_ref[0], True)
             top_interactive[0] = False
             _send_daemon_cmd_bg({"cmd": "answer_dismiss"})
@@ -6304,9 +7481,15 @@ def run_hud_loop(
                 daemon=True,
             ).start()
         elif btn_id == "stop":
-            _send_daemon_cmd_bg({"cmd": "circle_stop"})
+            _send_daemon_cmd_bg({"cmd": "answer_stop"})
         elif btn_id == "followup":
-            _show_followup_popup()
+            if cur_expand_t[0] < EXPANDED_FOOTER_INTERACTIVE_T:
+                return
+            if _is_valid_hwnd(hwnd_ref[0]):
+                if int(user32.GetCapture() or 0) == int(hwnd_ref[0]):
+                    user32.ReleaseCapture()
+                if not user32.PostMessageW(hwnd_ref[0], WM_APP_OPEN_FOLLOWUP, 0, 0):
+                    _diag_state("post_open_followup_failed", ctypes.get_last_error())
 
     def _edit_subclass_proc(hwnd_e: Any, msg_e: int, wp_e: Any, lp_e: Any) -> int:
         try:
@@ -6316,13 +7499,18 @@ def run_hud_loop(
                     _submit_followup_text()
                     return 0
                 if vk == VK_ESCAPE:
-                    _hide_followup_popup()
+                    _hide_followup_popup(preserve_draft=True)
+                    wake_event.set()
                     return 0
             elif msg_e == WM_KILLFOCUS:
-                _hide_followup_popup()
-        except Exception:
-            pass
-        return int(user32.CallWindowProcW(ctypes.c_void_p(orig_edit_wndproc), hwnd_e, msg_e, wp_e, lp_e))
+                if followup_state.state not in (FOLLOWUP_STATE_OPENING, FOLLOWUP_STATE_CLOSING, FOLLOWUP_STATE_SUBMITTING):
+                    if _is_valid_hwnd(hwnd_ref[0]):
+                        user32.PostMessageW(hwnd_ref[0], WM_APP_CHECK_FOCUS, 0, 0)
+        except Exception as exc:
+            _diag_state("edit_subclass_exc", ctypes.get_last_error(), exc=type(exc).__name__)
+        if orig_edit_wndproc:
+            return int(user32.CallWindowProcW(ctypes.c_void_p(orig_edit_wndproc), hwnd_e, msg_e, wp_e, lp_e))
+        return int(user32.DefWindowProcW(hwnd_e, msg_e, wp_e, lp_e))
 
     def _popup_wnd_proc(hwnd_p: Any, msg_p: int, wp_p: Any, lp_p: Any) -> int:
         try:
@@ -6334,75 +7522,130 @@ def run_hud_loop(
             if msg_p == 0x0014:  # WM_ERASEBKGND
                 return 1
             if msg_p == WM_KEYDOWN and (int(wp_p) & 0xFFFF) == VK_ESCAPE:
-                _hide_followup_popup()
+                _hide_followup_popup(preserve_draft=True)
+                wake_event.set()
                 return 0
-        except Exception:
-            pass
+            if msg_p == WM_KILLFOCUS:
+                if followup_state.state not in (FOLLOWUP_STATE_OPENING, FOLLOWUP_STATE_CLOSING, FOLLOWUP_STATE_SUBMITTING):
+                    if _is_valid_hwnd(hwnd_ref[0]):
+                        user32.PostMessageW(hwnd_ref[0], WM_APP_CHECK_FOCUS, 0, 0)
+        except Exception as exc:
+            _diag_state("popup_wndproc_exc", ctypes.get_last_error(), exc=type(exc).__name__)
         return int(user32.DefWindowProcW(hwnd_p, msg_p, wp_p, lp_p))
 
     def _show_followup_popup() -> None:
-        nonlocal followup_popup_hwnd, followup_edit_hwnd, orig_edit_wndproc, edit_font
-        box = expanded_hitboxes[0].get("followup")
-        g = last_top_geom[0]
-        if box is None or g is None or not hwnd_ref[0]:
+        nonlocal followup_popup_hwnd, followup_edit_hwnd, orig_edit_wndproc, edit_font, edit_font_dpi
+        if cur_expand_t[0] < EXPANDED_FOOTER_INTERACTIVE_T:
             return
-        bx0, by0, bx1, by1 = box
-        sx = int(g.x + bx0)
-        sy = int(g.y + by0)
-        sw = max(120, int(bx1 - bx0))
-        sh = max(24, int(by1 - by0))
-        try:
-            if not followup_popup_hwnd:
-                followup_popup_hwnd = user32.CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                    popup_cls_name,
-                    "",
-                    WS_POPUP,
-                    sx, sy, sw, sh,
-                    hwnd_ref[0],
-                    None,
-                    hinst,
-                    None,
-                )
-                followup_edit_hwnd = user32.CreateWindowExW(
-                    0,
-                    "EDIT",
-                    "",
-                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                    6, 2, max(80, sw - 12), max(18, sh - 4),
-                    followup_popup_hwnd,
-                    None,
-                    hinst,
-                    None,
-                )
-                font_h = -max(12, int(round(14.0 * last_dpi[0])))
-                edit_font = gdi32.CreateFontW(
-                    font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "SF Pro Text"
-                )
-                if edit_font:
-                    user32.SendMessageW(followup_edit_hwnd, WM_SETFONT, edit_font, 1)
-                orig_edit_wndproc = int(get_long_ptr(followup_edit_hwnd, GWLP_WNDPROC) or 0)
-                cb = WNDPROC(_edit_subclass_proc)
-                edit_subclass_cb_ref.append(cb)
-                set_long_ptr(followup_edit_hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value or 0)
-            else:
-                user32.SetWindowPos(
-                    followup_popup_hwnd,
-                    wintypes.HWND(-1),
-                    sx, sy, sw, sh,
-                    SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
-                )
-                user32.SetWindowPos(
-                    followup_edit_hwnd,
-                    None,
-                    6, 2, max(80, sw - 12), max(18, sh - 4),
-                    SWP_NOZORDER,
-                )
-            user32.ShowWindow(followup_popup_hwnd, SW_SHOW)
-            user32.SetForegroundWindow(followup_popup_hwnd)
-            user32.SetFocus(followup_edit_hwnd)
-        except Exception:
-            pass
+        ans_open_now, doc, _dk, _ah, _bt, bus_rev, _doc_rev = controller.answer_snapshot()
+        if not ans_open_now or doc is None:
+            return
+        box = expanded_hitboxes[0].get("followup")
+        if box is None or not _is_valid_hwnd(hwnd_ref[0]):
+            return
+        rect = _compute_followup_screen_rect(box)
+        if rect is None:
+            return
+        sx, sy, sw, sh = rect
+        followup_state.begin_open(doc, bus_revision=bus_rev)
+
+        if (followup_popup_hwnd or followup_edit_hwnd) and not (
+            _is_valid_hwnd(followup_popup_hwnd) and _is_valid_hwnd(followup_edit_hwnd)
+        ):
+            _diag_state("followup_recreate_invalid_hwnd")
+            _destroy_followup_controls()
+
+        if not followup_popup_hwnd:
+            local_popup = None
+            local_edit = None
+            local_font = None
+            ctypes.set_last_error(0)
+            local_popup = user32.CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                popup_cls_name,
+                "",
+                WS_POPUP,
+                sx, sy, sw, sh,
+                hwnd_ref[0],
+                None,
+                hinst,
+                None,
+            )
+            if not local_popup:
+                _diag_state("create_popup_failed", ctypes.get_last_error())
+                followup_state.mark_closed()
+                return
+            ctypes.set_last_error(0)
+            local_edit = user32.CreateWindowExW(
+                0,
+                "EDIT",
+                "",
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                6, 2, max(80, sw - 12), max(18, sh - 4),
+                local_popup,
+                None,
+                hinst,
+                None,
+            )
+            if not local_edit:
+                err = ctypes.get_last_error()
+                user32.DestroyWindow(local_popup)
+                _diag_state("create_edit_failed", err)
+                followup_state.mark_closed()
+                return
+            font_h = -max(12, int(round(14.0 * last_dpi[0])))
+            local_font = gdi32.CreateFontW(
+                font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "SF Pro Text"
+            )
+            if local_font:
+                user32.SendMessageW(local_edit, WM_SETFONT, local_font, 1)
+            cb = WNDPROC(_edit_subclass_proc)
+            cb_addr = int(ctypes.cast(cb, ctypes.c_void_p).value or 0)
+            ctypes.set_last_error(0)
+            prev_proc = int(set_long_ptr(local_edit, GWLP_WNDPROC, cb_addr) or 0)
+            sub_err = ctypes.get_last_error()
+            if prev_proc == 0 and sub_err != 0:
+                user32.DestroyWindow(local_edit)
+                user32.DestroyWindow(local_popup)
+                if local_font:
+                    gdi32.DeleteObject(local_font)
+                _diag_state("subclass_edit_failed", sub_err)
+                followup_state.mark_closed()
+                return
+            edit_subclass_cb_ref.clear()
+            edit_subclass_cb_ref.append(cb)
+            orig_edit_wndproc = prev_proc
+            edit_font = local_font
+            edit_font_dpi = last_dpi[0]
+            followup_popup_hwnd = local_popup
+            followup_edit_hwnd = local_edit
+        else:
+            user32.SetWindowPos(
+                followup_popup_hwnd,
+                wintypes.HWND(-1),
+                sx, sy, sw, sh,
+                SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            )
+            user32.SetWindowPos(
+                followup_edit_hwnd,
+                None,
+                6, 2, max(80, sw - 12), max(18, sh - 4),
+                SWP_NOZORDER,
+            )
+            _ensure_edit_font_for_dpi(last_dpi[0])
+
+        if followup_state.draft_text and not _read_edit_text_raw():
+            user32.SetWindowTextW(followup_edit_hwnd, followup_state.draft_text)
+
+        user32.ShowWindow(followup_popup_hwnd, SW_SHOW)
+        fg_ok = bool(user32.SetForegroundWindow(followup_popup_hwnd))
+        user32.SetFocus(followup_edit_hwnd)
+        fg_now = int(user32.GetForegroundWindow() or 0)
+        foc_now = int(user32.GetFocus() or 0)
+        if not fg_ok or fg_now != int(followup_popup_hwnd) or foc_now not in (int(followup_popup_hwnd), int(followup_edit_hwnd)):
+            _diag_state("followup_focus_refused", ctypes.get_last_error(), fg_ok=fg_ok)
+        followup_state.mark_editing()
+        wake_event.set()
 
     def _top_wnd_proc(hwnd_t: Any, msg_t: int, wparam: Any, lparam: Any) -> int:
         try:
@@ -6464,6 +7707,39 @@ def run_hud_loop(
                         _activate_button(act)
                     wake_event.set()
                 return 0
+            if msg_t == WM_CAPTURECHANGED:
+                if pressed_id[0]:
+                    pressed_id[0] = ""
+                    wake_event.set()
+                return 0
+            if msg_t == WM_CANCELMODE:
+                if pressed_id[0]:
+                    pressed_id[0] = ""
+                if int(user32.GetCapture() or 0) == int(hwnd_t):
+                    user32.ReleaseCapture()
+                wake_event.set()
+                return 0
+            if msg_t == WM_APP_OPEN_FOLLOWUP:
+                _show_followup_popup()
+                return 0
+            if msg_t == WM_APP_CHECK_FOCUS:
+                if followup_state.state == FOLLOWUP_STATE_EDITING and _is_valid_hwnd(followup_popup_hwnd):
+                    fg_now = int(user32.GetForegroundWindow() or 0)
+                    foc_now = int(user32.GetFocus() or 0)
+                    p_int = int(followup_popup_hwnd)
+                    e_int = int(followup_edit_hwnd or 0)
+                    in_popup = (
+                        fg_now in (p_int, e_int)
+                        or foc_now in (p_int, e_int)
+                        or (foc_now and bool(user32.IsChild(followup_popup_hwnd, foc_now)))
+                    )
+                    if not in_popup:
+                        _hide_followup_popup(preserve_draft=True)
+                        wake_event.set()
+                return 0
+            if msg_t == WM_APP_FOLLOWUP_RESULT:
+                _drain_followup_results()
+                return 0
             if msg_t == 0x020A:  # WM_MOUSEWHEEL
                 if top_interactive[0] and max_scroll_y[0] > 0.5:
                     delta = ctypes.c_short((int(wparam) >> 16) & 0xFFFF).value / 120.0
@@ -6473,11 +7749,11 @@ def run_hud_loop(
                     wake_event.set()
                 return 0
             if msg_t == WM_KEYDOWN and (int(wparam) & 0xFFFF) == VK_ESCAPE:
-                if followup_popup_hwnd and user32.IsWindowVisible(followup_popup_hwnd):
-                    _hide_followup_popup()
+                if _is_valid_hwnd(followup_popup_hwnd) and user32.IsWindowVisible(followup_popup_hwnd):
+                    _hide_followup_popup(preserve_draft=True)
                 elif controller.answer_open:
                     _activate_button("dismiss")
-                    wake_event.set()
+                wake_event.set()
                 return 0
             if msg_t == 0x0014:  # WM_ERASEBKGND
                 return 1
@@ -6487,8 +7763,8 @@ def run_hud_loop(
             if msg_t == 0x0002:  # WM_DESTROY
                 user32.PostQuitMessage(0)
                 return 0
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_state("top_wndproc_exc", ctypes.get_last_error(), exc=type(exc).__name__, msg=int(msg_t))
         return int(user32.DefWindowProcW(hwnd_t, msg_t, wparam, lparam))
 
     def _bottom_wnd_proc(hwnd_b: Any, msg_b: int, wparam: Any, lparam: Any) -> int:
@@ -6509,7 +7785,8 @@ def run_hud_loop(
     hinst = kernel32.GetModuleHandleW(None)
     cls_name = f"GideonHudPill_{os.getpid()}"
     bottom_cls_name = f"GideonHudBottomPill_{os.getpid()}"
-    popup_cls_name = f"GideonHudFollowup_{os.getpid()}"
+    popup_cls_name = FOLLOWUP_POPUP_CLASS_NAME
+    registered_classes: list[str] = []
 
     for c_name, cb_proc in (
         (cls_name, top_wnd_proc_cb),
@@ -6521,8 +7798,13 @@ def run_hud_loop(
         wc.lpfnWndProc = cb_proc
         wc.hInstance = hinst
         wc.lpszClassName = c_name
+        ctypes.set_last_error(0)
         if not user32.RegisterClassExW(ctypes.byref(wc)):
-            raise OSError(f"RegisterClassExW failed for {c_name}")
+            err = ctypes.get_last_error()
+            if err != ERROR_CLASS_ALREADY_EXISTS:
+                raise OSError(f"RegisterClassExW failed for {c_name} (WinError {err})")
+        else:
+            registered_classes.append(c_name)
 
     base_ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
     hwnd = user32.CreateWindowExW(
@@ -6629,15 +7911,40 @@ def run_hud_loop(
                 scroll_fade[0] = max(0.0, scroll_fade[0] - dt / 0.35)
 
             raw_model = controller.step()
-            dpi = float(user32.GetDpiForWindow(hwnd) or 96) / 96.0 if hasattr(user32, "GetDpiForWindow") else 1.0
-            last_dpi[0] = dpi
-            top_rect = _get_primary_monitor_rect(user32)
-            work_rect = _get_primary_monitor_work_rect(user32)
+            _drain_followup_results()
+            ans_open, ans_doc_live, _dom_key, ans_accent, ans_badge, _ans_bus_rev, ans_doc_rev = controller.answer_snapshot()
+            if ans_doc_live is not None:
+                last_active_exp_doc[0] = ans_doc_live
+            ans_doc = ans_doc_live if (ans_open or top_animator.expand_t > 0.002) else (last_active_exp_doc[0] if top_animator.is_expanding else None)
 
-            # Hybrid split: non-error dictation in compact_bottom mode renders ONLY on bottom_hwnd
-            route_to_bottom = _use_compact_bottom_style(raw_model)
+            lifecycle_active = bool(raw_model.visible or ans_open or top_animator.is_expanding or top_zorder.is_shown)
+            if not anchor_locked[0] or not lifecycle_active:
+                mon_r, work_r = _get_monitor_rects_for_hwnd(user32)
+                dpi_now = float(user32.GetDpiForWindow(hwnd) or 96) / 96.0 if hasattr(user32, "GetDpiForWindow") else 1.0
+                anchor_mon_rect[0] = mon_r
+                anchor_work_rect[0] = work_r
+                anchor_dpi[0] = dpi_now
+                if lifecycle_active:
+                    anchor_locked[0] = True
+            dpi = anchor_dpi[0]
+            last_dpi[0] = dpi
+            top_rect = anchor_mon_rect[0]
+            work_rect = anchor_work_rect[0]
+
+            is_compact_style = (normalize_hud_style(raw_model.hud_style) == HUD_STYLE_COMPACT_BOTTOM)
+            error_fallback_bottom = bool(
+                is_compact_style
+                and _is_dictation_model(raw_model)
+                and _is_readable_dictation_error(raw_model)
+                and ans_open
+            )
+            route_to_bottom = _use_compact_bottom_style(raw_model) or error_fallback_bottom
             if route_to_bottom:
-                bottom_raw = raw_model
+                bottom_raw = replace(
+                    raw_model,
+                    bottom_error_fallback=error_fallback_bottom,
+                    hud_style=HUD_STYLE_COMPACT_BOTTOM,
+                )
                 top_raw = replace(
                     raw_model,
                     visible=False,
@@ -6661,56 +7968,88 @@ def run_hud_loop(
                 )
                 top_raw = replace(raw_model, hud_style=HUD_STYLE_PLASMA)
 
-            # --- Expanded answer springs on top pill ---
-            ans_open = controller.answer_open
-            ans_doc = controller.answer_doc
-            if ans_doc is not None and ans_doc.answer_id != last_answer_id[0]:
+            if ans_doc is not None and (ans_doc.answer_id != last_answer_id[0] or (ans_open and ans_doc_rev != last_answer_doc_rev[0])):
+                if ans_doc.answer_id != last_answer_id[0]:
+                    _hide_followup_popup(preserve_draft=False)
+                    followup_state.invalidate_for_new_answer()
+                    scroll_y[0] = 0.0
+                    scroll_fade[0] = 0.0
+                    copied_flash_until[0] = 0.0
                 last_answer_id[0] = ans_doc.answer_id
-                scroll_y[0] = 0.0
-                scroll_fade[0] = 0.0
-                copied_flash_until[0] = 0.0
+                last_answer_doc_rev[0] = ans_doc_rev
 
             compact_target_w = compute_target_pill_width(top_raw, top_rect, dpi_scale=dpi)
+            prev_display_w = float(top_animator.current_width) if top_animator.current_width is not None else float(compact_target_w)
             top_model_compact = top_animator.update(top_raw, float(compact_target_w), dt, dpi_scale=dpi)
-            if ans_doc is not None and (ans_open or top_animator.expand_t > 0.002):
-                exp_pw, exp_ph, _ = compute_expanded_card_size(ans_doc, work_rect, dpi_scale=dpi)
+            if ans_doc is not None and (ans_open or top_animator.expand_t > 0.002 or abs(top_animator.expand_t_vel) > 0.01) and _PILLOW_AVAILABLE:
+                exp_pw, exp_ph, exp_max_scroll_hint = compute_expanded_card_size(ans_doc, work_rect, dpi_scale=dpi)
+                if top_animator.expand_w is None:
+                    top_animator.expand_w = prev_display_w
+                    top_animator.expand_h = float(round(PILL_HEIGHT_PX * dpi))
+                    expand_return_w[0] = prev_display_w
+                    try:
+                        pad_x_r = int(round(SHADOW_PAD_X * dpi))
+                        pad_t_r = int(round(SHADOW_PAD_TOP * dpi))
+                        pad_b_r = int(round(SHADOW_PAD_BOTTOM * dpi))
+                        top_renderer._ensure_dib(exp_pw + 2 * pad_x_r, exp_ph + pad_t_r + pad_b_r)
+                    except Exception:
+                        pass
+                ret_w = expand_return_w[0] if expand_return_w[0] is not None else float(compact_target_w)
                 cur_ew, cur_eh, cur_et = top_animator.update_expand(
                     want_expanded=ans_open,
-                    compact_w=float(compact_target_w),
+                    compact_w=ret_w,
                     compact_h=float(round(PILL_HEIGHT_PX * dpi)),
                     expanded_w=float(exp_pw),
                     expanded_h=float(exp_ph),
                     dt=dt,
                 )
+                exp_size_hint: Optional[tuple[int, int, float]] = (exp_pw, exp_ph, exp_max_scroll_hint)
             else:
                 cur_ew, cur_eh, cur_et = (float(compact_target_w), float(round(PILL_HEIGHT_PX * dpi)), 0.0)
-                if not ans_open:
+                exp_size_hint = None
+                if (not ans_open) and top_animator.expand_t <= 0.002 and abs(top_animator.expand_t_vel) <= 0.01:
                     top_animator.reset_expand()
+                    expand_return_w[0] = None
+                    last_active_exp_doc[0] = None
+            cur_expand_t[0] = cur_et
 
-            # Immediate click-through restore + hide follow-up on retraction start
-            want_interactive = bool(ans_open and ans_doc is not None and cur_et > EXPANDED_INTERACTIVE_T)
+            want_interactive = bool(ans_open and ans_doc is not None and cur_et > EXPANDED_INTERACTIVE_T and _PILLOW_AVAILABLE)
             if want_interactive != top_interactive[0]:
                 top_interactive[0] = want_interactive
                 _set_click_through(hwnd, not want_interactive)
                 if not want_interactive:
-                    _hide_followup_popup()
+                    if int(user32.GetCapture() or 0) == int(hwnd):
+                        user32.ReleaseCapture()
+                    _hide_followup_popup(preserve_draft=True)
                     hover_id[0] = ""
                     pressed_id[0] = ""
 
-            # --- Render TOP HWND ---
-            show_expanded = bool(ans_doc is not None and (ans_open or cur_et > 0.002) and not raw_model.suppressed_fullscreen)
+            show_expanded = bool(
+                _PILLOW_AVAILABLE
+                and ans_doc is not None
+                and (ans_open or cur_et > 0.002)
+                and not raw_model.suppressed_fullscreen
+            )
             if show_expanded and ans_doc is not None:
                 if not top_zorder.is_shown:
                     controller.refresh_y_offset()
-                _dom_key, ans_accent, ans_badge, ans_rev = controller.answer_meta
                 copied_flash = 1.0 if now_mono < copied_flash_until[0] else 0.0
                 show_stop = bool(answer_view_win._has_active_circle_attachment(ans_doc))
+                is_steady_hdr = (
+                    str(getattr(ans_doc, "domain", "") or "").strip().lower() == "codex"
+                    or float(top_animator.audio_level) <= 0.05
+                )
+                header_animates = (not is_steady_hdr) or (cur_et < 0.998)
+                fu_status = followup_state.status_text
+                fu_err = followup_state.status_is_error
                 exp_sig = (
                     "expanded",
                     ans_doc.answer_id,
-                    ans_rev,
+                    ans_doc_rev,
                     ans_accent,
                     ans_badge,
+                    work_rect,
+                    controller.y_offset,
                     int(round(cur_ew)),
                     int(round(cur_eh)),
                     round(cur_et, 3),
@@ -6720,7 +8059,10 @@ def run_hud_loop(
                     pressed_id[0],
                     copied_flash > 0.0,
                     show_stop,
-                    round(top_animator.plasma_phase, 2),
+                    fu_status,
+                    fu_err,
+                    round(top_animator.audio_level, 2),
+                    round(top_animator.plasma_phase, 2) if header_animates else None,
                     round(dpi, 2),
                 )
                 if (not top_zorder.is_shown) or (exp_sig != last_top_sig):
@@ -6737,15 +8079,15 @@ def run_hud_loop(
                         pressed_id=pressed_id[0],
                         show_followup=True,
                         show_stop=show_stop,
+                        followup_status=fu_status,
+                        followup_status_error=fu_err,
                         copied_flash=copied_flash,
                         audio_level=top_animator.audio_level,
                         phase=top_animator.plasma_phase,
                         dpi_scale=dpi,
                         screen_rect=work_rect,
+                        final_size_hint=exp_size_hint,
                     )
-                    max_scroll_y[0] = exp_max_scroll
-                    scroll_y[0] = max(0.0, min(exp_max_scroll, scroll_y[0]))
-                    expanded_hitboxes[0] = exp_hb
                     pad_x = int(round(SHADOW_PAD_X * dpi))
                     pad_top = int(round(SHADOW_PAD_TOP * dpi))
                     pad_bot = int(round(SHADOW_PAD_BOTTOM * dpi))
@@ -6754,29 +8096,34 @@ def run_hud_loop(
                     eg = compute_expanded_geometry(
                         vis_pw, vis_ph, work_rect, y_offset=controller.y_offset, dpi_scale=dpi
                     )
-                    last_top_geom[0] = eg
-                    last_top_radius[0] = (EXPANDED_RADIUS_START_PX + (EXPANDED_RADIUS_END_PX - EXPANDED_RADIUS_START_PX) * cur_et) * dpi
                     top_renderer.render_image_to_hwnd(hwnd, eg, exp_img, master_alpha=255)
-                    last_top_sig = exp_sig
+                    if top_renderer.last_present_ok:
+                        max_scroll_y[0] = exp_max_scroll
+                        scroll_y[0] = max(0.0, min(exp_max_scroll, scroll_y[0]))
+                        expanded_hitboxes[0] = exp_hb
+                        last_top_geom[0] = eg
+                        last_top_radius[0] = (EXPANDED_RADIUS_START_PX + (EXPANDED_RADIUS_END_PX - EXPANDED_RADIUS_START_PX) * cur_et) * dpi
+                        last_top_sig = exp_sig
+                        _reposition_followup_popup()
                 _apply_zorder(hwnd, top_zorder)
             elif top_model_compact.visible and top_model_compact.opacity > 0.01:
                 if not top_zorder.is_shown:
                     controller.refresh_y_offset()
                 geom = compute_pill_geometry(top_model_compact, top_rect, y_offset=controller.y_offset, dpi_scale=dpi)
-                last_top_geom[0] = geom
                 top_sig = _hud_visual_signature(geom, top_model_compact)
                 if (not top_zorder.is_shown) or (top_sig != last_top_sig):
                     top_renderer.render_to_hwnd(hwnd, geom, top_model_compact, morphing=top_animator.is_width_morphing)
-                    last_top_sig = top_sig
+                    if top_renderer.last_present_ok:
+                        last_top_geom[0] = geom
+                        last_top_sig = top_sig
                 _apply_zorder(hwnd, top_zorder)
             else:
                 if top_zorder.is_shown:
-                    _hide_followup_popup()
+                    _hide_followup_popup(preserve_draft=True)
                     user32.ShowWindow(hwnd, SW_HIDE)
                     top_zorder.mark_hidden()
                     last_top_sig = None
 
-            # --- Render BOTTOM HWND (minimal dictation-only pill) ---
             b_dpi = float(user32.GetDpiForWindow(bottom_hwnd) or 96) / 96.0 if hasattr(user32, "GetDpiForWindow") else dpi
             b_target_w = compute_target_pill_width(bottom_raw, work_rect, dpi_scale=b_dpi)
             bottom_model = bottom_animator.update(bottom_raw, float(b_target_w), dt, dpi_scale=b_dpi)
@@ -6784,8 +8131,9 @@ def run_hud_loop(
                 b_geom = compute_pill_geometry(bottom_model, work_rect, y_offset=controller.y_offset, dpi_scale=b_dpi)
                 b_sig = _hud_visual_signature(b_geom, bottom_model)
                 if (not bottom_zorder.is_shown) or (b_sig != last_bottom_sig):
-                    bottom_renderer.render_to_hwnd(bottom_hwnd, b_geom, bottom_model, morphing=False)
-                    last_bottom_sig = b_sig
+                    bottom_renderer.render_to_hwnd(bottom_hwnd, b_geom, bottom_model, morphing=bottom_animator.is_width_morphing)
+                    if bottom_renderer.last_present_ok:
+                        last_bottom_sig = b_sig
                 _apply_zorder(bottom_hwnd, bottom_zorder)
             else:
                 if bottom_zorder.is_shown:
@@ -6793,10 +8141,18 @@ def run_hud_loop(
                     bottom_zorder.mark_hidden()
                     last_bottom_sig = None
 
+            expanded_needs_frames = bool(
+                show_expanded
+                and (
+                    cur_et < 0.998
+                    or (top_animator.is_expanding and not ans_open)
+                    or (ans_doc is not None and str(getattr(ans_doc, "domain", "") or "").strip().lower() != "codex" and float(top_animator.audio_level) >= 0.05)
+                )
+            )
             active_loop = (
                 top_model_compact.visible
                 or bottom_model.visible
-                or show_expanded
+                or expanded_needs_frames
                 or top_animator.is_animating
                 or bottom_animator.is_animating
                 or scroll_fade[0] > 0.01
@@ -6823,19 +8179,19 @@ def run_hud_loop(
         stop_event.set()
         if pipe_thread is not None:
             pipe_thread.join(timeout=0.5)
-        for h_win in (followup_edit_hwnd, followup_popup_hwnd, bottom_hwnd, hwnd):
-            if h_win:
+        _destroy_followup_controls()
+        for h_win in (bottom_hwnd, hwnd):
+            if _is_valid_hwnd(h_win):
                 try:
                     user32.DestroyWindow(h_win)
                 except Exception:
                     pass
-        for obj in (edit_font, dark_brush):
-            if obj:
-                try:
-                    gdi32.DeleteObject(obj)
-                except Exception:
-                    pass
-        for c_name in (popup_cls_name, bottom_cls_name, cls_name):
+        if dark_brush:
+            try:
+                gdi32.DeleteObject(dark_brush)
+            except Exception:
+                pass
+        for c_name in reversed(registered_classes):
             try:
                 user32.UnregisterClassW(c_name, hinst)
             except Exception:

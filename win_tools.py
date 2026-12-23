@@ -1150,6 +1150,26 @@ def copy_to_clipboard(text: str) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "error": f"Win32 clipboard unavailable: {exc}", "chars": len(payload)}
 
+    encoded = payload.encode("utf-16-le") + b"\x00\x00"
+    hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
+    if not hmem:
+        err = ctypes.get_last_error()
+        return {"ok": False, "error": f"GlobalAlloc failed (err={err})", "chars": len(payload)}
+
+    ptr = kernel32.GlobalLock(hmem)
+    if not ptr:
+        err = ctypes.get_last_error()
+        kernel32.GlobalFree(hmem)
+        return {"ok": False, "error": f"GlobalLock failed (err={err})", "chars": len(payload)}
+
+    try:
+        ctypes.memmove(ptr, encoded, len(encoded))
+    except Exception as exc:
+        kernel32.GlobalUnlock(hmem)
+        kernel32.GlobalFree(hmem)
+        return {"ok": False, "error": str(exc), "chars": len(payload)}
+    kernel32.GlobalUnlock(hmem)
+
     opened = False
     for attempt in range(6):
         if user32.OpenClipboard(None):
@@ -1159,49 +1179,29 @@ def copy_to_clipboard(text: str) -> dict[str, Any]:
             time.sleep(0.015)
     if not opened:
         err = ctypes.get_last_error()
+        kernel32.GlobalFree(hmem)
         return {"ok": False, "error": f"OpenClipboard failed (err={err})", "chars": len(payload)}
 
-    hmem = None
     try:
         if not user32.EmptyClipboard():
             err = ctypes.get_last_error()
             return {"ok": False, "error": f"EmptyClipboard failed (err={err})", "chars": len(payload)}
 
-        encoded = payload.encode("utf-16-le") + b"\x00\x00"
-        hmem = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(encoded))
-        if not hmem:
-            err = ctypes.get_last_error()
-            return {"ok": False, "error": f"GlobalAlloc failed (err={err})", "chars": len(payload)}
-
-        ptr = kernel32.GlobalLock(hmem)
-        if not ptr:
-            err = ctypes.get_last_error()
-            kernel32.GlobalFree(hmem)
-            hmem = None
-            return {"ok": False, "error": f"GlobalLock failed (err={err})", "chars": len(payload)}
-
-        try:
-            ctypes.memmove(ptr, encoded, len(encoded))
-        finally:
-            kernel32.GlobalUnlock(hmem)
-
         if not user32.SetClipboardData(_CF_UNICODETEXT, hmem):
             err = ctypes.get_last_error()
-            kernel32.GlobalFree(hmem)
-            hmem = None
             return {"ok": False, "error": f"SetClipboardData failed (err={err})", "chars": len(payload)}
 
         # Windows owns hmem once SetClipboardData succeeds.
         hmem = None
         return {"ok": True, "action": "copied", "chars": len(payload), "text": payload}
     except Exception as exc:
+        return {"ok": False, "error": str(exc), "chars": len(payload)}
+    finally:
         if hmem:
             try:
                 kernel32.GlobalFree(hmem)
             except Exception:
                 pass
-        return {"ok": False, "error": str(exc), "chars": len(payload)}
-    finally:
         try:
             user32.CloseClipboard()
         except Exception:

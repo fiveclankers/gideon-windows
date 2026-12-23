@@ -2136,18 +2136,55 @@ class TestHudStateController(unittest.TestCase):
             im_fin_b = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="cleaning up", audio_level=0.0, phase=0.9))
             self.assertNotEqual(im_fin_a.tobytes(), im_fin_b.tobytes())
 
-            # Pasted/copied settles smoothly over 90ms and fades over 160ms
-            im_ack_0 = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="pasted", audio_level=0.5, settle_t=0.0))
-            im_ack_1 = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="pasted", audio_level=0.5, settle_t=1.0))
-            self.assertNotEqual(im_ack_0.tobytes(), im_ack_1.tobytes())
+            # Pasted/copied/audio saved/error morph cleanly in Pillow & GDI+ with exact widths
+            ack_models = (
+                ("pasted", 108, 136, _mk_model(dictation_mode="pasted", audio_level=0.0, ack_mix=1.0, settle_t=1.0)),
+                ("copied", 116, 144, _mk_model(dictation_mode="copied", audio_level=0.0, ack_mix=1.0, settle_t=1.0)),
+                ("audio saved", 138, 166, _mk_model(dictation_mode="audio saved", audio_level=0.0, ack_mix=1.0, settle_t=1.0)),
+                ("error", None, None, _mk_model(dictation_mode="copy failed", primary_text="Copy failed", audio_level=0.0, ack_mix=1.0, bottom_error_fallback=True)),
+            )
+            ack_bytes = {}
+            for name, exp_pw, exp_cw, m_ack in ack_models:
+                im_ack = hud_win.render_minimal_bottom_dictation_frame(m_ack, dpi_scale=1.0)
+                self.assertEqual(im_ack.height, 56)
+                if exp_cw is not None:
+                    self.assertEqual(im_ack.width, exp_cw, f"{name} canvas width mismatch")
+                g_ack = hud_win.compute_pill_geometry(m_ack, work_area)
+                if exp_pw is not None:
+                    self.assertEqual(g_ack.pill_w, exp_pw, f"{name} pill width mismatch")
+                    self.assertEqual(g_ack.width, exp_cw)
+                self.assertEqual(g_ack.pill_h, 28)
+                self.assertEqual(g_ack.y + g_ack.pill_y, work_area[3] - 28 - hud_win.DEFAULT_BOTTOM_MARGIN_PX)
+                ack_bytes[name] = im_ack.tobytes()
+                bgra_ack = renderer.paint_to_dib(m_ack, g_ack.width, g_ack.height)
+                self.assertEqual(len(bgra_ack), g_ack.width * g_ack.height * 4)
+                gdip.paint_to_dib(m_ack, g_ack.width, g_ack.height)
 
-            # Both Pillow and GDI+ paint all motion states cleanly with zero extra persistent cache
+            # Distinct readable visual outcomes for Pasted vs Copied vs Audio saved vs Copy failed
+            self.assertNotEqual(ack_bytes["pasted"], ack_bytes["copied"])
+            self.assertNotEqual(ack_bytes["copied"], ack_bytes["audio saved"])
+            self.assertNotEqual(ack_bytes["audio saved"], ack_bytes["error"])
+
+            # Crossfade 0.0 -> 0.5 -> 1.0 produces distinct frames (plasma fades out, icon+label fades in)
+            im_ack_0 = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="pasted", audio_level=0.5, ack_mix=0.0, settle_t=0.0))
+            im_ack_mid = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="pasted", audio_level=0.5, ack_mix=0.5, settle_t=0.5))
+            im_ack_1 = hud_win.render_minimal_bottom_dictation_frame(_mk_model(dictation_mode="pasted", audio_level=0.5, ack_mix=1.0, settle_t=1.0))
+            self.assertNotEqual(im_ack_0.tobytes(), im_ack_mid.tobytes())
+            self.assertNotEqual(im_ack_mid.tobytes(), im_ack_1.tobytes())
+
+            # Animated width override honored while bottom center remains fixed
+            g_w92 = hud_win.compute_pill_geometry(_mk_model(pill_width_override=92), work_area)
+            g_w108 = hud_win.compute_pill_geometry(_mk_model(dictation_mode="pasted", pill_width_override=108), work_area)
+            self.assertEqual(g_w92.pill_w, 92)
+            self.assertEqual(g_w108.pill_w, 108)
+            self.assertEqual(g_w92.x + g_w92.width // 2, g_w108.x + g_w108.width // 2)
+            self.assertEqual(g_w92.y + g_w92.pill_y, g_w108.y + g_w108.pill_y)
+
+            # Both Pillow and GDI+ paint all non-ack motion states cleanly at 120x56 with zero extra persistent cache
             for overrides in (
                 dict(dictation_mode="held", audio_level=0.45),
                 dict(dictation_mode="locked", listen_locked=True, lock_boost=0.6),
                 dict(dictation_mode="cleaning up", motion_kind="indeterminate", audio_level=0.0, phase=0.4),
-                dict(dictation_mode="pasted", audio_level=0.0, settle_t=0.8),
-                dict(dictation_mode="copied", audio_level=0.0, settle_t=1.0, opacity=0.5),
             ):
                 m_item = _mk_model(**overrides)
                 g_item = hud_win.compute_pill_geometry(m_item, work_area)
@@ -2166,7 +2203,6 @@ class TestHudStateController(unittest.TestCase):
             gdip.close()
 
     def test_minimal_bottom_animator_lock_lift_and_ack_settle_fade(self) -> None:
-        mono = [100.0]
         dt = 1.0 / 60.0
         with tempfile.TemporaryDirectory() as td:
             reader = hud_win.AudioLevelReader(path=Path(td) / "missing.bin")
@@ -2187,36 +2223,76 @@ class TestHudStateController(unittest.TestCase):
                 hud_style="compact_bottom",
             )
             # Held listening fades in over ~60ms
-            m_held = hud_win.HudRenderModel(**base_kw, dictation_mode="held", listen_locked=False)
+            m_held = hud_win.HudRenderModel(**base_kw, dictation_mode="held", listen_locked=False, recording_id="rec-1")
             r0 = anim.update(m_held, 92.0, dt)
             self.assertGreater(r0.opacity, 0.1)
             for _ in range(5):
-                mono[0] += dt
                 r0 = anim.update(m_held, 92.0, dt)
             self.assertAlmostEqual(r0.opacity, 1.0, places=2)
 
             # Transition to locked triggers 140ms brightness lift, then settles to 0.0
-            m_locked = hud_win.HudRenderModel(**base_kw, dictation_mode="locked", listen_locked=True)
+            m_locked = hud_win.HudRenderModel(**base_kw, dictation_mode="locked", listen_locked=True, recording_id="rec-1")
             r_lock_start = anim.update(m_locked, 92.0, dt)
             self.assertGreater(r_lock_start.lock_boost, 0.0)
             for _ in range(12):
                 r_lock_end = anim.update(m_locked, 92.0, dt)
             self.assertEqual(r_lock_end.lock_boost, 0.0)
 
-            # Transition to pasted settles over 90ms then fades out over 160ms
-            m_pasted = hud_win.HudRenderModel(**base_kw, dictation_mode="pasted", listen_locked=False)
-            for _ in range(3):
-                r_settle = anim.update(m_pasted, 92.0, dt)
-            self.assertGreater(r_settle.settle_t, 0.0)
-            self.assertLess(r_settle.settle_t, 1.0)
-            self.assertAlmostEqual(r_settle.opacity, 1.0, places=2)
-            for _ in range(8):
-                r_fade = anim.update(m_pasted, 92.0, dt)
-            self.assertEqual(r_fade.settle_t, 1.0)
-            self.assertLess(r_fade.opacity, 0.9)
-            for _ in range(10):
-                r_done = anim.update(m_pasted, 92.0, dt)
-            self.assertEqual(r_done.opacity, 0.0)
+            # Exact ack deadlines & widths: Pasted (108px, 850ms + 180ms), Copied (116px, 1400ms), Audio saved (138px, 1600ms)
+            for mode_name, target_w, hold_s, rec_id in (
+                ("pasted", 108.0, 0.85, "rec-p1"),
+                ("copied", 116.0, 1.40, "rec-c1"),
+                ("audio saved", 138.0, 1.60, "rec-a1"),
+            ):
+                a = hud_win.HudSpringAnimator(audio_reader=reader)
+                m_ack = hud_win.HudRenderModel(**base_kw, dictation_mode=mode_name, listen_locked=False, recording_id=rec_id)
+                # Crossfade + expand over first 120ms (8 frames ~ 133ms)
+                for _ in range(8):
+                    rf = a.update(m_ack, target_w, dt)
+                self.assertEqual(rf.ack_kind, mode_name)
+                self.assertAlmostEqual(rf.ack_mix, 1.0, places=2)
+                self.assertAlmostEqual(rf.opacity, 1.0, places=2)
+                self.assertGreater(rf.pill_width_override, 92)
+                # Hold at full opacity and settled target width until just before hold_s
+                hold_frames_left = int((hold_s - 0.16) / dt)
+                for _ in range(hold_frames_left):
+                    rf = a.update(m_ack, target_w, dt)
+                self.assertAlmostEqual(rf.opacity, 1.0, places=2)
+                self.assertAlmostEqual(rf.pill_width_override, int(target_w), delta=1)
+                # After hold_s + 180ms fade, pill contracts and reaches opacity 0.0
+                for _ in range(25):
+                    rf = a.update(m_ack, target_w, dt)
+                self.assertEqual(rf.opacity, 0.0)
+                # Repeated snapshots with SAME (recording_id, ack_kind) MUST NOT restart or reopen!
+                for _ in range(10):
+                    rf_dup = a.update(m_ack, target_w, dt)
+                    self.assertEqual(rf_dup.opacity, 0.0)
+                    self.assertFalse(rf_dup.visible)
+
+            # New recording immediately interrupts ack & retargets width spring back to 92px
+            a_int = hud_win.HudSpringAnimator(audio_reader=reader)
+            m_pasted = hud_win.HudRenderModel(**base_kw, dictation_mode="pasted", recording_id="rec-old")
+            for _ in range(25):
+                r_hold = a_int.update(m_pasted, 108.0, dt)
+            self.assertEqual(r_hold.pill_width_override, 108)
+            self.assertAlmostEqual(r_hold.ack_mix, 1.0, places=2)
+            m_new_rec = hud_win.HudRenderModel(**base_kw, dictation_mode="held", recording_id="rec-new")
+            r_int = a_int.update(m_new_rec, 92.0, dt)
+            self.assertEqual(r_int.ack_mix, 0.0)
+            self.assertEqual(r_int.ack_kind, "")
+            self.assertLess(r_int.pill_width_override, 108)
+            for _ in range(20):
+                r_int = a_int.update(m_new_rec, 92.0, dt)
+            self.assertEqual(r_int.pill_width_override, 92)
+
+            # Bottom error fallback renders when explicitly enabled (open expanded answer occupies top)
+            m_err_fb = hud_win.HudRenderModel(**{**base_kw, "primary_text": "Copy failed"}, dictation_mode="copy failed", bottom_error_fallback=True, recording_id="rec-err")
+            self.assertTrue(hud_win._use_compact_bottom_style(m_err_fb))
+            spec = hud_win._minimal_bottom_ack_spec(m_err_fb)
+            self.assertIsNotNone(spec)
+            self.assertEqual(spec[0], "error")
+            self.assertEqual(spec[3], hud_win.COMPACT_BOTTOM_ACK_ERROR_HOLD_S)
+            self.assertEqual(spec[4], "#FB7185")
 
 
 class TestExpandedAnswerIsland(unittest.TestCase):
@@ -2458,8 +2534,268 @@ class TestExpandedAnswerIsland(unittest.TestCase):
             # Stride-aware blit copies without overflow
             fake_bgra = b"\x01\x02\x03\xff" * (120 * 56)
             r._blit_bgra_to_dib(fake_bgra, 120, 56)
+            # Wrong buffer length is rejected before memmove
+            with self.assertRaises(ValueError):
+                r._blit_bgra_to_dib(b"\x00" * 10, 120, 56)
         finally:
             r.close()
+
+    def test_expanded_answer_survives_compact_idle_and_dictation_transitions(self) -> None:
+        dt = 1.0 / 60.0
+        with tempfile.TemporaryDirectory() as td:
+            av_path = Path(td) / "answer_view.json"
+            mono = [10.0]
+            wall = [1000.0]
+            hud_win.answer_view_win.write_answer_state(
+                {"answer_id": "open_survive", "title": "Stay Open", "prose": "Keep this card open."},
+                path=av_path,
+            )
+            ctrl = hud_win.HudStateController(
+                answer_state_path=av_path,
+                fullscreen_checker=lambda: False,
+                pid_alive_checker=lambda _pid: True,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            reader = hud_win.AudioLevelReader(path=Path(td) / "no_audio.bin")
+            anim = hud_win.HudSpringAnimator(audio_reader=reader)
+
+            # Open expanded answer and drive it to settled ~540x320
+            ctrl.ingest_payload({"state": "thinking", "answer_active": True, "answer_revision": 1, "ts": wall[0]})
+            for _ in range(45):
+                mono[0] += dt
+                wall[0] += dt
+                m = ctrl.step()
+                anim.update(m, 240.0, dt)
+                ew, eh, et = anim.update_expand(
+                    want_expanded=ctrl.answer_open, compact_w=240.0, compact_h=42.0, expanded_w=540.0, expanded_h=320.0, dt=dt
+                )
+            self.assertAlmostEqual(ew, 540.0, delta=1.0)
+            self.assertAlmostEqual(eh, 320.0, delta=1.0)
+            self.assertAlmostEqual(et, 1.0, delta=0.01)
+
+            # Transition thinking -> speaking -> idle (compact fades completely to 0.0!) -> dictation -> idle
+            for payload in (
+                {"state": "speaking", "reply": "Reading summary"},
+                {"state": "idle"},
+                {"state": "transcribing", "detail": "Transcribing", "engine": "dictation"},
+                {"state": "idle"},
+            ):
+                wall[0] += 0.1
+                ctrl.ingest_payload({**payload, "ts": wall[0]})
+                for _ in range(180 if payload["state"] == "idle" else 20):
+                    mono[0] += dt
+                    wall[0] += dt
+                    m = ctrl.step()
+                    anim.update(m, 240.0, dt)
+                    ew, eh, et = anim.update_expand(
+                        want_expanded=ctrl.answer_open, compact_w=240.0, compact_h=42.0, expanded_w=540.0, expanded_h=320.0, dt=dt
+                    )
+                    self.assertTrue(ctrl.answer_open)
+                    self.assertAlmostEqual(ew, 540.0, delta=1.0, msg=f"Expanded width reset during {payload}")
+                    self.assertAlmostEqual(eh, 320.0, delta=1.0, msg=f"Expanded height reset during {payload}")
+                    self.assertAlmostEqual(et, 1.0, delta=0.01, msg=f"expand_t reset during {payload}")
+
+            # Fullscreen suppression preserves expansion state via reset_compact()
+            m_fs = hud_win.HudRenderModel(
+                visible=False, opacity=0.0, state="idle", accent_hex="#94A3B8",
+                primary_text="", secondary_text="", hot_mic=False, show_bars=False,
+                show_pulse_dot=False, phase=0.0, suppressed_fullscreen=True, poll_interval_s=0.1,
+            )
+            anim.update(m_fs, 240.0, dt)
+            self.assertAlmostEqual(anim.expand_w, 540.0, delta=1.0)
+            self.assertAlmostEqual(anim.expand_h, 320.0, delta=1.0)
+            self.assertAlmostEqual(anim.expand_t, 1.0, delta=0.01)
+
+            # reset_all() clears expansion cleanly
+            anim.reset_all()
+            self.assertIsNone(anim.expand_w)
+            self.assertEqual(anim.expand_t, 0.0)
+
+            # Stale snapshots (older ts OR lower answer_revision) NEVER retract newer answer or reopen dismissed
+            wall[0] += 1.0
+            hud_win.answer_view_win.write_answer_state({"answer_id": "newer_2", "title": "Newer"}, path=av_path)
+            ctrl.ingest_payload({"state": "idle", "answer_active": True, "answer_revision": 2, "ts": wall[0]})
+            self.assertTrue(ctrl.answer_open)
+            self.assertEqual(ctrl.answer_doc.answer_id, "newer_2")
+            # Older timestamp with answer_active=False -> rejected before mutating answer state!
+            ctrl.ingest_payload({"state": "idle", "answer_active": False, "answer_revision": 2, "ts": wall[0] - 5.0})
+            self.assertTrue(ctrl.answer_open)
+            # Newer timestamp with lower answer_revision=1 and answer_active=False -> rejected!
+            ctrl.ingest_payload({"state": "idle", "answer_active": False, "answer_revision": 1, "ts": wall[0] + 1.0})
+            self.assertTrue(ctrl.answer_open)
+            # Dismiss rev 2, then late rev 1 answer_active=True MUST NOT reopen!
+            ctrl.dismiss_answer()
+            self.assertFalse(ctrl.answer_open)
+            ctrl.ingest_payload({"state": "idle", "answer_active": True, "answer_revision": 1, "ts": wall[0] + 2.0})
+            self.assertFalse(ctrl.answer_open)
+
+    def test_followup_state_machine_stop_cmd_and_win64_ctypes(self) -> None:
+        self.assertEqual(hud_win.FOLLOWUP_POPUP_CLASS_NAME, "GideonHudFollowupPopup")
+        src = (REPO_ROOT / "hud_win.py").read_text(encoding="utf-8")
+        self.assertNotIn('"circle_stop"', src)
+        self.assertIn('"answer_stop"', src)
+        self.assertIn("WM_CAPTURECHANGED", src)
+        self.assertIn("WM_CANCELMODE", src)
+        self.assertIn("WM_APP_OPEN_FOLLOWUP", src)
+        self.assertIn("WM_APP_CHECK_FOCUS", src)
+
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            u32, k32, g32 = hud_win._get_win32_dlls()
+            self.assertEqual(k32.GetModuleHandleW.restype, wintypes.HMODULE)
+            self.assertEqual(k32.OpenProcess.restype, wintypes.HANDLE)
+            self.assertEqual(k32.CloseHandle.argtypes, [wintypes.HANDLE])
+            self.assertEqual(u32.MonitorFromWindow.restype, wintypes.HMONITOR)
+            self.assertEqual(u32.DispatchMessageW.restype, ctypes.c_ssize_t)
+            self.assertEqual(u32.DestroyWindow.restype, wintypes.BOOL)
+            self.assertEqual(u32.UnregisterClassW.restype, wintypes.BOOL)
+            self.assertEqual(u32.GetForegroundWindow.restype, wintypes.HWND)
+            self.assertEqual(u32.GetFocus.restype, wintypes.HWND)
+            self.assertEqual(u32.IsWindow.restype, wintypes.BOOL)
+            self.assertEqual(u32.PostMessageW.restype, wintypes.BOOL)
+            if hasattr(u32, "GetDpiForWindow"):
+                self.assertEqual(u32.GetDpiForWindow.restype, wintypes.UINT)
+
+        # State machine & submission binding
+        fu = hud_win.FollowupEditorState()
+        self.assertEqual(fu.state, "CLOSED")
+        plain_doc = hud_win.answer_view_win.AnswerDocument(
+            answer_id="ans_plain", title="Files", revision=12, attachment=None
+        )
+        self.assertTrue(fu.begin_open(plain_doc, bus_revision=3))
+        self.assertEqual(fu.state, "OPENING")
+        fu.mark_editing()
+        self.assertEqual(fu.state, "EDITING")
+        gen1, p1 = fu.build_submission_payload("Which one is newest?")
+        self.assertEqual(fu.state, "SUBMITTING")
+        self.assertEqual(fu.status_text, "Sending...")
+        self.assertEqual(fu.draft_text, "Which one is newest?")
+        self.assertEqual(p1["cmd"], "answer_followup")
+        self.assertEqual(p1["answer_id"], "ans_plain")
+        self.assertEqual(p1["revision"], 12)
+        self.assertEqual(p1["question"], "Which one is newest?")
+        self.assertNotIn("crop_id", p1)
+
+        # Error preserves draft & surfaces inline error status
+        self.assertEqual(fu.apply_result(gen1, {"ok": False, "error": "Pipe busy"}), "error")
+        self.assertEqual(fu.state, "EDITING")
+        self.assertEqual(fu.draft_text, "Which one is newest?")
+        self.assertTrue(fu.status_is_error)
+        self.assertIn("Pipe busy", fu.status_text)
+
+        # Stale submit_gen is ignored
+        self.assertEqual(fu.apply_result(gen1 - 1, {"ok": True}), "stale")
+        self.assertEqual(fu.draft_text, "Which one is newest?")
+
+        # Accepted clears draft & enters CLOSING
+        gen2, _ = fu.build_submission_payload("Retry newest")
+        self.assertEqual(fu.apply_result(gen2, {"ok": True}), "accepted")
+        self.assertEqual(fu.draft_text, "")
+        self.assertEqual(fu.state, "CLOSING")
+        fu.mark_closed()
+        self.assertEqual(fu.state, "CLOSED")
+
+        # Active circle attachment WITHOUT crop_id uses answer_followup
+        att_no_id = hud_win.answer_view_win.AnswerDocument(
+            answer_id="ans_no_crop_id",
+            title="Legacy Circle",
+            revision=4,
+            expires_at=time.time() + 60.0,
+            attachment={"kind": "circle_crop", "active": True},
+        )
+        fu.begin_open(att_no_id)
+        _, p_no_id = fu.build_submission_payload("Explain")
+        self.assertEqual(p_no_id["cmd"], "answer_followup")
+
+        # Expired circle attachment WITH crop_id uses answer_followup
+        att_exp = hud_win.answer_view_win.AnswerDocument(
+            answer_id="ans_exp",
+            title="Expired Circle",
+            revision=5,
+            expires_at=time.time() - 5.0,
+            attachment={"kind": "circle_crop", "active": True, "crop_id": "crop_old"},
+        )
+        fu.begin_open(att_exp)
+        _, p_exp = fu.build_submission_payload("Explain")
+        self.assertEqual(p_exp["cmd"], "answer_followup")
+
+        # Active non-expired circle attachment WITH crop_id routes through answer_followup bound to crop_id
+        att_live = hud_win.answer_view_win.AnswerDocument(
+            answer_id="ans_live",
+            title="Live Circle",
+            revision=6,
+            expires_at=time.time() + 60.0,
+            attachment={"kind": "circle_crop", "active": True, "crop_id": "crop_xyz"},
+        )
+        fu.begin_open(att_live)
+        _, p_live = fu.build_submission_payload("Simplify step 2")
+        self.assertEqual(p_live["cmd"], "answer_followup")
+        self.assertEqual(p_live["crop_id"], "crop_xyz")
+        self.assertEqual(p_live["answer_id"], "ans_live")
+        self.assertEqual(p_live["revision"], 6)
+
+    @unittest.skipUnless(hud_win._PILLOW_AVAILABLE, "Requires Pillow")
+    def test_expanded_body_cache_reuse_dpi_negative_origin_and_clamping(self) -> None:
+        long_doc = {
+            "answer_id": "cache_perf_1",
+            "title": "Long Performance Document",
+            "revision": 3,
+            "prose": "\n\n".join(
+                f"Paragraph {i}: The gradient of a scalar field points in the direction of greatest rate of increase."
+                for i in range(1, 14)
+            ),
+            "items": [
+                {"index": i, "name": f"Very_Long_File_Name_Document_{i:02d}.pdf", "size": "1234567890_ULTRA_LONG_META_VALUE_KB"}
+                for i in range(1, 10)
+            ],
+            "equations": [{"latex": r"\nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t}", "label": "Very_Long_Equation_Label_That_Must_Stay_Bounded"}],
+        }
+        hud_win._EXPANDED_LAYOUT_CACHE.clear()
+        hud_win._EXPANDED_BODY_CANVAS_CACHE.clear()
+
+        # First call populates layout + body canvas cache; subsequent scroll/hover calls reuse BOTH!
+        im_a, _ = hud_win.render_expanded_answer_frame(long_doc, scroll_y=0.0, dpi_scale=1.5, expand_t=1.0)
+        self.assertEqual(len(hud_win._EXPANDED_LAYOUT_CACHE), 1)
+        self.assertEqual(len(hud_win._EXPANDED_BODY_CANVAS_CACHE), 1)
+        t0 = time.perf_counter()
+        for sy in (24.0, 48.0, 72.0, 96.0, 120.0):
+            hud_win.render_expanded_answer_frame(long_doc, scroll_y=sy, scroll_fade=1.0, hover_id="copy", dpi_scale=1.5, expand_t=0.80)
+        avg_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
+        self.assertEqual(len(hud_win._EXPANDED_LAYOUT_CACHE), 1)
+        self.assertEqual(len(hud_win._EXPANDED_BODY_CANVAS_CACHE), 1)
+        self.assertLess(avg_ms, 120.0, f"Expanded cached render too slow: {avg_ms:.1f}ms/frame")
+
+        # Mutating doc content with same answer_id invalidates cache via doc_sig (never stale pixels!)
+        mutated = {**long_doc, "prose": "Completely replaced text body."}
+        im_mut, _ = hud_win.render_expanded_answer_frame(mutated, scroll_y=0.0, dpi_scale=1.5, expand_t=1.0)
+        self.assertGreaterEqual(len(hud_win._EXPANDED_BODY_CANVAS_CACHE), 2)
+        self.assertNotEqual(im_a.tobytes(), im_mut.tobytes())
+
+        # DPI matrix (100%, 125%, 150%, 200%) + negative monitor origin + tiny work area clamping
+        for scale in (1.0, 1.25, 1.5, 2.0):
+            pw, ph, _ms = hud_win.compute_expanded_card_size(long_doc, (-1920, -100, 0, 980), dpi_scale=scale)
+            eg = hud_win.compute_expanded_geometry(pw, ph, (-1920, -100, 0, 980), dpi_scale=scale)
+            self.assertLess(eg.x, 0)
+            self.assertGreaterEqual(eg.x + eg.pill_x, -1920)
+            self.assertLessEqual(eg.x + eg.pill_x + eg.pill_w, 0)
+
+        tiny_rect = (0, 0, 260, 180)
+        t_pw, t_ph, _ = hud_win.compute_expanded_card_size(long_doc, tiny_rect, dpi_scale=1.0)
+        self.assertLessEqual(t_pw, 260)
+        self.assertLessEqual(t_ph, 180)
+
+        # Safe clipboard allocation occurs BEFORE EmptyClipboard in both win_tools.py and hud_win.py
+        hud_src = (REPO_ROOT / "hud_win.py").read_text(encoding="utf-8")
+        clip_idx_hud = hud_src.index("def _copy_text_to_clipboard_win32")
+        clip_body_hud = hud_src[clip_idx_hud:clip_idx_hud + 2200]
+        self.assertLess(clip_body_hud.index("k32.GlobalAlloc("), clip_body_hud.index("u32.EmptyClipboard()"))
+
+        wt_src = (REPO_ROOT / "win_tools.py").read_text(encoding="utf-8")
+        clip_idx_wt = wt_src.index("def copy_to_clipboard")
+        clip_body_wt = wt_src[clip_idx_wt:clip_idx_wt + 2200]
+        self.assertLess(clip_body_wt.index("kernel32.GlobalAlloc("), clip_body_wt.index("user32.EmptyClipboard()"))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Named Pipe tests require win32")

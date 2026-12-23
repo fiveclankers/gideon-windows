@@ -457,6 +457,7 @@ def write_answer_state(
     global _LAST_ANSWER_REVISION
     target = resolve_answer_state_path(path)
     doc = parse_answer_payload(doc_or_payload)
+    target.parent.mkdir(parents=True, exist_ok=True)
     with _REVISION_LOCK:
         if doc.revision and doc.revision > 0:
             doc.revision = int(doc.revision)
@@ -467,35 +468,34 @@ def write_answer_state(
             next_rev = max(prev_file_rev, _LAST_ANSWER_REVISION) + 1
             doc.revision = next_rev
             _LAST_ANSWER_REVISION = next_rev
-    target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(doc.to_dict(), ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f".{target.stem}_",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-            fh.flush()
+        serialized = json.dumps(doc.to_dict(), ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.stem}_",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_name, target)
+                    break
+                except PermissionError:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(0.015)
+        except Exception:
             try:
-                os.fsync(fh.fileno())
+                os.unlink(tmp_name)
             except OSError:
                 pass
-        for attempt in range(4):
-            try:
-                os.replace(tmp_name, target)
-                break
-            except PermissionError:
-                if attempt >= 3:
-                    raise
-                time.sleep(0.015)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            raise
     return target
 
 
@@ -1072,8 +1072,11 @@ def send_daemon_cmd(
         if err == _ERROR_FILE_NOT_FOUND:
             raise RuntimeError(f"GIDEON daemon is not running (pipe {target_pipe} unavailable).")
         if err == _ERROR_PIPE_BUSY:
-            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
-            if remaining_ms <= 0 or not k32.WaitNamedPipeW(target_pipe, min(500, remaining_ms)):
+            remaining_ms = (deadline - time.monotonic()) * 1000.0
+            if remaining_ms <= 0.0:
+                raise RuntimeError(f"GIDEON command pipe {target_pipe} is busy.")
+            wait_ms = int(min(500.0, max(1.0, remaining_ms)))
+            if not k32.WaitNamedPipeW(target_pipe, wait_ms):
                 raise RuntimeError(f"GIDEON command pipe {target_pipe} is busy.")
             continue
         raise RuntimeError(f"Failed to open pipe {target_pipe} (WinError {err}).")

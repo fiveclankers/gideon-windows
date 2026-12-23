@@ -359,6 +359,44 @@ class TestAnswerStatePersistence(unittest.TestCase):
         self.assertFalse(av._has_active_circle_attachment(expired_doc))
         self.assertFalse(av._has_active_circle_attachment(expired_att))
 
+    def test_concurrent_write_answer_state_serializes_monotonic_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "concurrent_answer_view.json"
+            errors: list[Exception] = []
+            written_paths: list[Path] = []
+            lock = threading.Lock()
+
+            def _writer(idx: int) -> None:
+                try:
+                    for j in range(5):
+                        p = av.write_answer_state(
+                            av.AnswerDocument(answer_id=f"ans_{idx}_{j}", title=f"T-{idx}-{j}"),
+                            path=state_path,
+                        )
+                        with lock:
+                            written_paths.append(p)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(written_paths), 20)
+            self.assertTrue(all(p == state_path for p in written_paths))
+            final_doc = av.read_answer_state(path=state_path)
+            self.assertIsNotNone(final_doc)
+            self.assertEqual(final_doc.revision, av._LAST_ANSWER_REVISION)
+
+    def test_send_daemon_cmd_busy_pipe_checks_deadline_before_clamping(self) -> None:
+        src = (ROOT / "answer_view_win.py").read_text(encoding="utf-8")
+        idx = src.index("if err == _ERROR_PIPE_BUSY:")
+        snippet = src[idx:idx + 350]
+        self.assertLess(snippet.index("remaining_ms <= 0.0"), snippet.index("max(1.0, remaining_ms)"))
+
 
 class TestMathAndHtmlRendering(unittest.TestCase):
     def test_unicode_and_mathml_formatting(self) -> None:
